@@ -2044,7 +2044,7 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | D112 | **评测运行与其子运行是问责记录，成组保留。** `DeleteThread` 对含评测运行（或其下的运行）的线程答 404，与"不是你的"同一个正文；主体擦除的屏障与验证把评测运行连同它下面所有运行（递归 `evalset`）一起排除。 | 第 9 节 |
 | D113 | **路由模板真正传到跨度与指标。** 认证给 mux 的是请求的副本，外层拿不到 `r.Pattern`，跨度叫 `GET (unmatched)`，指标标签是 `unmatched`。现在外层中间件在上下文里放一个持有者，包在 mux 外面的 `observability.RecordRoute` 在路由之后填入模板，`HTTPMiddleware` 与 `HTTPMetrics` 都读它；500 日志写模板不写原始路径（`routePattern`）。测试走真实的处理器栈（`TestTheRoutePatternReachesTheSpanAndTheMetricThroughTheRealStack`）。 | 评审复现 |
 | D114 | **事实与 409。** 事实的来源引用是 `run:<id>/fact/<key>`，HOST 继续只发 `run:<id>`（CMI 匹配 `run:<id>` 及其下），每个运行（含子运行）都有一条，测试 `TestH6EveryRunOfAThreadIsSentAsARunRef`。擦除中的主体的 409 按稳定错误码 `SUBJECT_ERASING` 认，"being erased" 文字只作后备。 | CMI 一侧的约定 |
-| D115 | **墓碑 id 的回答按调用者区分。** 只有墓碑的本人（`deleted` 且属主相同）得 410；别的成员得活着的别人线程一向会得的回答（创建运行 403，创建线程 409），不暗示它被删过；主体擦除掉的墓碑属主已不可知，对所有人都是这个回答。`DELETE` 一个已经随主体擦除的线程是 204（设计：对已擦除部分直接返回成功；这让陌生人能分辨"已擦除的 id"与"不存在的 id"，只泄露这一点）。 | 评审 |
+| D115 | **墓碑 id 的回答按调用者区分。** 只有墓碑的本人（`deleted` 且属主相同）得 410；别的成员得活着的别人线程一向会得的回答（创建运行 403，创建线程 409），不暗示它被删过；主体擦除掉的墓碑属主已不可知，对所有人都是这个回答。**修订（D119）：**`DELETE` 一个随主体擦除的线程对所有人都是 404（属主已不可知，另一种回答会告诉任何成员这个 id 属于一个被擦除的主体）；只有调用者自己删除过的线程，再删才是 204。设计第 10 节第 1 行（跨租户、删别人的会话一律 404、不区分原因）因此成立，没有例外。 | 评审 |
 | D116 | **小修。** 刷新令牌连同签发它的网关名（发布件的 `tools.gateway`）一起入队，只在那一个授权服务器注销（kind `gateway:<名>`，不再逐个网关试到第一个 2xx）；验证也搜主体的 JSON 转义写法；擦除角色去掉用不上的 SELECT（只留 `run_steps`、`agent_releases`、`schema_migrations`）；`Open()` 发现服务登录是 `idp_host_eraser` 的成员就拒绝启动。 | 评审 |
 
 **移除行（D108–D116）——每一行都跑过：拿掉控制，指定的测试变红。**
@@ -2069,3 +2069,31 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | 按租户用凭据、缺凭据不算完成 | （由 `Eraser.Redact` 带租户保证）| `TestH6RedactionsUseTheirTenantsCredential`（改前 `Redact` 不带租户，测试按新签名写成） |
 
 没有单独变红的：CMI 域"no CMI configured"的显式分支（没有行时本来就是完成，只是文字）、`treeRuns` 递归里对 `evalset` 的第二处排除（根上的排除已挡住，层层设防）。
+
+## 53. D117–D122：第二轮评审后的修订（2026-12-02，决策人委托维护方决定）
+
+迁移 0018 仍未推送，原地增加 `run_steps.usage_estimated` 与 `cmi_redaction_outbox.subject`。
+
+| # | 决策 | 理由 |
+|---|---|---|
+| D117 | **被切断的模型调用在围栏路径上也计入配额（修正 D110）。** 真实 worker 的路径是：取消轮询或心跳发现被围栏，调用的上下文被切断，`FinishStep` 因 `t.ours()` 为假根本不会被调用。现在 harness 对**被切断的调用**（围栏的，以及属主取消的）都结束这一步：完成词元按已流出的文字估算，提示词元用 harness 已有的估算器（`model.EstimateTokens`，发送前对请求的估算），步骤标 `usage_estimated`（只在调用被切断、没有用量时）；围栏时 `recordSpentStep` 用一个与 worker 无关的上下文写（心跳可能已取消 worker 的上下文），存储仍只对已被擦除的运行、且只对该 worker 开着的那一行写。测试走真实 worker（`TestH6ARealWorkersFencedModelCallStillCountsForTheQuota`，慢模型替身，删除与取消各一次）。 | 评审复现：真实 worker 中途被删，步骤 0 词元、`finished_at` 为空 |
+| D118 | **租户不符不算完成。** 没有自己凭据的租户会用默认凭据；CMI 从令牌取租户，id 全部回 `not_found`/`none`，以前被当成完成。CMI 在应答里回显令牌的租户（顶层 `tenant`），HOST 与外发行的租户比较，不符就报配置错误（日志、退避重试），**不算完成**（`TestH6ARedactionWithAnotherTenantsCredentialIsNotDone`）。没有回显的（还没升级的 CMI）暂时放行。凭据回退链再加一级：`cmi.auth` 为 static 或 client_credentials 时是最后的回退，所以 kind 的配置（`cmi.auth: static`、没有 remember）在启用擦除后仍能启动。**静态密钥轮换要重启 HOST**（密钥在启动时读入；client_credentials 的令牌自己刷新）。 | 评审 |
+| D119 | **随主体擦除的线程，`DELETE` 对所有人 404。** 见 D115 的修订。 | 评审 |
+| D120 | **验证按目录枚举全部表。** `verify` 以前列 `information_schema.tables`，它只显示擦除角色有权限的表，新表没授权就被悄悄跳过。现在从 `pg_class` 枚举（扣除声明的），读不了（没有 SELECT）的表让验证失败并点名（"not readable by the erasure role: grant it SELECT, or declare it"，`TestH6AnUnreadableTableFailsTheVerificationByName`）。 | 评审 |
+| D121 | **每个删除或擦除的外发请求带 `subject`。** CMI 的 HOST 路由多了可选的 `subject`，用来解除 HOST 以自己名义请求、挂在成员范围下的包。删除会话：线程的属主；主体擦除：被擦除的主体；**一批一个主体、不混**（外发行带 `subject`，送达后与 id 一起抹掉）。 | CMI 一侧的约定 |
+
+**移除行（D117–D121）——每一行都跑过：拿掉控制，指定的测试变红。**
+
+| 行为 | 移除 | 测试（变红的） |
+|---|---|---|
+| 围栏时记录这一步 | `recordSpentStep` 不写 | `TestH6ARealWorkersFencedModelCallStillCountsForTheQuota` |
+| 被切断的调用估算用量 | `callModel` 里不估算 | 同上 |
+| 租户回显核对 | 不比较 | `TestH6ARedactionWithAnotherTenantsCredentialIsNotDone`、`TestRedactSendsTheSubjectAndChecksTheEchoedTenant` |
+| 外发带属主或主体 | 写空串 | `TestH6TheRedactionRequestCarriesTheSubject` |
+| 送达后抹掉 `subject` | 不抹 | 同上 |
+| 请求里的 `subject` 字段 | 不发 | `TestRedactSendsTheSubjectAndChecksTheEchoedTenant` |
+| 随主体擦除的线程 `DELETE` 是 404 | 恢复"已擦除即成功" | `TestH6DeleteOfAThreadErasedWithItsSubjectIsA404` |
+| 验证读不了的表要点名 | 去掉可读检查 | `TestH6AnUnreadableTableFailsTheVerificationByName` |
+| `cmi.auth` 是服务凭据的最后回退 | 去掉 | `TestTheCMIAuthIsTheLastFallbackOfTheServiceCredential` |
+
+没有单独变红的：`callModel` 里"流式写入时被围栏"那一处估算（慢模型替身不流式输出，围栏由轮询切断；该处是同一规则的第二个入口，没有单独的测试）。

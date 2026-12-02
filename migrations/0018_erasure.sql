@@ -16,6 +16,9 @@
 -- run_steps.worker: the worker that started the step. A model call that ends after its conversation was deleted records its tokens and timings on
 -- its own step row, matched by run, step and worker (the usage tombstone cannot be dodged by deleting while a call is in flight).
 ALTER TABLE run_steps ADD COLUMN worker text;
+-- usage_estimated: a call cut short (the owner's cancel, the deletion of its conversation) reports no usage; the step records the completion tokens
+-- counted from what was streamed and the prompt tokens as the harness estimates them, and says so.
+ALTER TABLE run_steps ADD COLUMN usage_estimated boolean NOT NULL DEFAULT false;
 
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'idp_host_eraser') THEN
@@ -103,6 +106,7 @@ CREATE TABLE cmi_redaction_outbox (
   source_id   uuid NOT NULL,
   package_ids text[] NOT NULL DEFAULT '{}',
   run_refs    text[] NOT NULL DEFAULT '{}',
+  subject     text,           -- cmi: the thread's owner or the erased subject, sent with the ids (one batch, one subject); scrubbed with them
   token_kind  text,           -- revoke: which authorization server ('gateway' or 'cmi')
   sealed      bytea,          -- revoke: the sealed refresh token (or, for the CMI credential, the sealed token document)
   not_before  timestamptz NOT NULL DEFAULT now(),

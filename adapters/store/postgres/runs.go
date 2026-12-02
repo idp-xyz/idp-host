@@ -952,11 +952,11 @@ func stepUsage(ctx context.Context, tx pgx.Tx, c *run.Claim, st run.Step, fenced
 	}
 	cond := ``
 	if fenced {
-		cond = ` AND worker = $21 AND finished_at IS NULL`
+		cond = ` AND worker = $22 AND finished_at IS NULL`
 	}
 	args := []any{c.RunID, st.Step, st.Provider, st.Model, st.PromptTokens, st.CompletionTokens, st.Latency.Milliseconds(), stop, code,
 		durMs(st.FirstOutput), durMs(st.FirstText), durMs(st.AfterFirst), st.CachedTokens, st.CacheCreationTokens,
-		sv.PromptN, sv.PromptMs, sv.CacheN, sv.PredictedN, sv.PredictedMs, failedJSON(st.Failed)}
+		sv.PromptN, sv.PromptMs, sv.CacheN, sv.PredictedN, sv.PredictedMs, failedJSON(st.Failed), st.UsageEstimated}
 	if fenced {
 		args = append(args, c.WorkerID)
 	}
@@ -964,7 +964,7 @@ func stepUsage(ctx context.Context, tx pgx.Tx, c *run.Claim, st run.Step, fenced
 	_, err := tx.Exec(ctx, `UPDATE run_steps SET provider = $3, model = $4, prompt_tokens = $5, completion_tokens = $6, latency_ms = $7, stop_reason = $8, error_code = $9, finished_at = now(),
 		first_output_ms = $10, first_text_ms = $11, after_first_ms = $12, cached_tokens = $13, cache_creation_tokens = $14,
 		server_prompt_n = $15, server_prompt_ms = $16, server_cache_n = $17, server_predicted_n = $18, server_predicted_ms = $19,
-		failed_candidates = $20
+		failed_candidates = $20, usage_estimated = $21
 		WHERE run_id = $1 AND step = $2`+cond, args...)
 	return err
 }

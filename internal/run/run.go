@@ -355,6 +355,8 @@ type Step struct {
 	Latency          time.Duration `json:"-"`
 	StopReason       string        `json:"stopReason,omitempty"`
 	ErrorCode        string        `json:"errorCode,omitempty"`
+	// UsageEstimated: the call was cut short and reported no usage; the tokens are an estimate (H6, D110)
+	UsageEstimated bool `json:"-"`
 	// D54: what is known of the successful attempt's timing and of the provider's account of reuse; nil is "not known".
 	FirstOutput         *time.Duration       `json:"-"` // request sent to the first output of any kind
 	FirstText           *time.Duration       `json:"-"` // request sent to the first text fragment

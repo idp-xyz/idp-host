@@ -59,3 +59,17 @@ func TestTheCMIServiceCredentialIsResolvedPerTenantAndRequiredOtherwise(t *testi
 		t.Errorf("t1: %q %v", tok, err)
 	}
 }
+
+// cmi.auth in static or client_credentials mode (the kind config) is the last fallback.
+func TestTheCMIAuthIsTheLastFallbackOfTheServiceCredential(t *testing.T) {
+	f, err := cmiService(&config.CMI{Auth: config.GatewayAuth{Mode: "static", APIKey: "kk"}}, staticMint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tok, err := f(context.Background(), "t1"); err != nil || tok != "tok:kk" {
+		t.Fatalf("%q %v", tok, err)
+	}
+	if _, err := cmiService(&config.CMI{Auth: config.GatewayAuth{Mode: "delegation"}}, staticMint); err == nil {
+		t.Fatal("delegation is not a service credential")
+	}
+}

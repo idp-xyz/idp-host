@@ -105,7 +105,7 @@ type Eraser struct {
 	Keys *ErasureKeys
 	Box  *credential.Box // opens the sealed credentials the revocation needs
 	// Redact tells the CMI to redact these package ids and "run:<id>" refs (HOST's own service credential); nil: the outbox keeps the entries.
-	Redact func(ctx context.Context, tenant string, packageIDs, runRefs []string) error
+	Redact func(ctx context.Context, tenant, subject string, packageIDs, runRefs []string) error
 	// Revoke revokes a refresh token ("gateway" or "cmi" says at which authorization server); nil: the entries stay.
 	Revoke func(ctx context.Context, kind, refreshToken string) error
 	Now    func() time.Time
@@ -252,6 +252,7 @@ func retried(fn func() error) error {
 
 type scope struct {
 	rootThread string // a conversation deletion: the thread and the tree under it
+	subject    string // a conversation deletion: its owner, sent to the CMI with the ids
 	owner      string // a subject erasure: everything of the subject
 }
 
@@ -411,6 +412,10 @@ func (e *Eraser) barrier(ctx context.Context, tx pgx.Tx, tenant string, sc scope
 	for _, id := range res.runs {
 		refs = append(refs, "run:"+id)
 	}
+	subj := sc.subject // one batch, one subject: a deletion has the thread's owner, an erasure the erased subject
+	if sc.owner != "" {
+		subj = sc.owner
+	}
 	source := "deletion"
 	if erased {
 		source = "erasure"
@@ -469,8 +474,8 @@ func (e *Eraser) barrier(ctx context.Context, tx pgx.Tx, tenant string, sc scope
 		}
 		// twice: at once, and again after the settling delay, for a memory write that was in flight when the barrier landed
 		for _, nb := range []time.Time{now, now.Add(e.settle())} {
-			if _, err := tx.Exec(ctx, `INSERT INTO cmi_redaction_outbox (tenant_id, kind, source_kind, source_id, package_ids, run_refs, not_before) VALUES ($1, 'cmi', $2, $3, $4, $5, $6)`,
-				tenant, source, by, nz(cp), nz(cr), nb); err != nil {
+			if _, err := tx.Exec(ctx, `INSERT INTO cmi_redaction_outbox (tenant_id, kind, source_kind, source_id, package_ids, run_refs, not_before, subject) VALUES ($1, 'cmi', $2, $3, $4, $5, $6, $7)`,
+				tenant, source, by, nz(cp), nz(cr), nb, subj); err != nil {
 				return nil, err
 			}
 		}
@@ -577,10 +582,9 @@ func (e *Eraser) DeleteThread(ctx context.Context, tenant, owner, threadID strin
 			var o, kind *string
 			var by *string
 			err := tx.QueryRow(ctx, `SELECT owner, erased_kind, erased_by::text FROM threads WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, tenant, threadID).Scan(&o, &kind, &by)
-			if err == nil && kind != nil && *kind == "erased" {
-				return nil // erased with its subject already: nothing is left to delete (design 5.2: what is erased already is a success)
-			}
-			if errors.Is(err, pgx.ErrNoRows) || err == nil && *o != owner {
+			// a thread erased with its subject is a 404 for everyone (its owner is no longer known, and an answer that differed would tell any member
+			// that the id belonged to an erased subject); only the owner's own deleted thread is a success when asked again
+			if errors.Is(err, pgx.ErrNoRows) || err == nil && (*o != owner || kind != nil && *kind != "deleted") {
 				return fail("NOT_FOUND", "thread not found")
 			}
 			if err != nil {
@@ -612,7 +616,7 @@ func (e *Eraser) DeleteThread(ctx context.Context, tenant, owner, threadID strin
 			if _, err := tx.Exec(ctx, `INSERT INTO thread_deletions (id, tenant_id, thread_id, owner_hmac, status) VALUES ($1, $2, $3, $4, 'purging')`, delID, tenant, threadID, hm); err != nil {
 				return err
 			}
-			_, err = e.barrier(ctx, tx, tenant, scope{rootThread: threadID}, "deleted", delID)
+			_, err = e.barrier(ctx, tx, tenant, scope{rootThread: threadID, subject: owner}, "deleted", delID)
 			return err
 		})
 	})
@@ -1004,7 +1008,9 @@ func (e *Eraser) verify(ctx context.Context, tenant, id, subject string) ([]stri
 			return err
 		}
 		needles := verifyNeedles(subject, ids)
-		trows, err := tx.Query(ctx, `SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' ORDER BY 1`)
+		// every ordinary table of the schema from the catalogue (information_schema shows only what the role may use, so a new table without a grant
+		// would be skipped without a word)
+		trows, err := tx.Query(ctx, `SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') ORDER BY 1`)
 		if err != nil {
 			return err
 		}
@@ -1039,6 +1045,14 @@ func (e *Eraser) verify(ctx context.Context, tenant, id, subject string) ([]stri
 				filter = ` AND t.` + col + ` NOT IN (` + evThreads + `)`
 			case "run_events", "tool_calls", "run_sources", "run_steps":
 				filter = ` AND t.run_id NOT IN (` + ev + `)`
+			}
+			var readable bool
+			if err := tx.QueryRow(ctx, `SELECT has_table_privilege(current_user, $1, 'SELECT')`, pgx.Identifier{t}.Sanitize()).Scan(&readable); err != nil {
+				return err
+			}
+			if !readable {
+				leaks = append(leaks, t+" (not readable by the erasure role: grant it SELECT, or declare it)")
+				continue
 			}
 			keys := keyColumns[t]
 			if keys == nil {
@@ -1122,6 +1136,7 @@ type outboxItem struct {
 	tenant    string
 	kind      string
 	pk, refs  []string
+	subject   string
 	tokenKind string
 	sealed    []byte
 	attempts  int
@@ -1135,14 +1150,14 @@ func (e *Eraser) deliver(ctx context.Context) (int, error) {
 	err := e.inSweep(ctx, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `UPDATE cmi_redaction_outbox SET lease_until = $2 WHERE id IN (SELECT id FROM cmi_redaction_outbox WHERE done_at IS NULL AND not_before <= $1
 			AND (lease_until IS NULL OR lease_until < $1) ORDER BY id LIMIT 20 FOR UPDATE SKIP LOCKED)
-			RETURNING id, tenant_id::text, kind, package_ids, run_refs, coalesce(token_kind, ''), sealed, attempts`, now, now.Add(2*time.Minute))
+			RETURNING id, tenant_id::text, kind, package_ids, run_refs, coalesce(subject, ''), coalesce(token_kind, ''), sealed, attempts`, now, now.Add(2*time.Minute))
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
 			var it outboxItem
-			if err := rows.Scan(&it.id, &it.tenant, &it.kind, &it.pk, &it.refs, &it.tokenKind, &it.sealed, &it.attempts); err != nil {
+			if err := rows.Scan(&it.id, &it.tenant, &it.kind, &it.pk, &it.refs, &it.subject, &it.tokenKind, &it.sealed, &it.attempts); err != nil {
 				return err
 			}
 			items = append(items, it)
@@ -1158,7 +1173,7 @@ func (e *Eraser) deliver(ctx context.Context) (int, error) {
 		attempts := it.attempts + 1
 		err := e.inTenant(ctx, it.tenant, func(tx pgx.Tx) error {
 			if derr == nil {
-				_, err := tx.Exec(ctx, `UPDATE cmi_redaction_outbox SET done_at = $3, attempts = $4, lease_until = NULL, package_ids = '{}', run_refs = '{}', sealed = NULL WHERE tenant_id = $1 AND id = $2`, it.tenant, it.id, e.now(), attempts)
+				_, err := tx.Exec(ctx, `UPDATE cmi_redaction_outbox SET done_at = $3, attempts = $4, lease_until = NULL, package_ids = '{}', run_refs = '{}', subject = NULL, sealed = NULL WHERE tenant_id = $1 AND id = $2`, it.tenant, it.id, e.now(), attempts)
 				return err
 			}
 			_, err := tx.Exec(ctx, `UPDATE cmi_redaction_outbox SET attempts = $3, lease_until = NULL, not_before = $4 WHERE tenant_id = $1 AND id = $2`, it.tenant, it.id, attempts, e.now().Add(e.backoff(attempts)))
@@ -1181,7 +1196,7 @@ func (e *Eraser) deliverOne(ctx context.Context, it outboxItem) error {
 		if e.Redact == nil {
 			return errors.New("no CMI is configured")
 		}
-		return e.Redact(ctx, it.tenant, it.pk, it.refs)
+		return e.Redact(ctx, it.tenant, it.subject, it.pk, it.refs)
 	case "revoke":
 		if e.Revoke == nil {
 			return errors.New("no revocation is configured")

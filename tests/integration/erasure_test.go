@@ -31,6 +31,7 @@ import (
 	"idp-host/internal/authorization"
 	"idp-host/internal/cmiclient"
 	"idp-host/internal/run"
+	"idp-host/tests/fixtures/fakemodel"
 )
 
 // redactCMI is the CMI's route for the HOST: POST /internal/v1/hosts/redactions.
@@ -38,9 +39,11 @@ type redactCMI struct {
 	mu       sync.Mutex
 	requests []redactRequest
 	failing  atomic.Bool
+	tenantOf func(bearer string) string // the tenant the CMI takes from a token
 }
 
 type redactRequest struct {
+	Subject    string `json:"subject"`
 	Bearer     string
 	PackageIDs []string `json:"packageIds"`
 	RunRefs    []string `json:"runRefs"`
@@ -68,8 +71,12 @@ func (c *redactCMI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for _, id := range in.RunRefs {
 		rr = append(rr, map[string]any{"ref": id, "status": "erased", "records": 1})
 	}
+	tenant := ""
+	if c.tenantOf != nil {
+		tenant = c.tenantOf(in.Bearer)
+	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"packages": pk, "runRefs": rr})
+	_ = json.NewEncoder(w).Encode(map[string]any{"tenant": tenant, "packages": pk, "runRefs": rr})
 }
 
 func (c *redactCMI) seen() (packages, refs map[string]bool, requests int) {
@@ -112,7 +119,7 @@ func (x *eenv) openEraser() *postgres.Eraser {
 	}
 	x.t.Cleanup(er.Close)
 	client := &cmiclient.Client{Endpoint: x.cmiSrv.URL, HTTP: x.cmiSrv.Client()}
-	er.Redact = func(ctx context.Context, tenant string, pk, refs []string) error {
+	er.Redact = func(ctx context.Context, tenant, subject string, pk, refs []string) error {
 		x.tokMu.Lock()
 		tok, ok := x.cmiTokens[tenant]
 		x.tokMu.Unlock()
@@ -120,7 +127,7 @@ func (x *eenv) openEraser() *postgres.Eraser {
 			return errors.New("no CMI service credential for this tenant")
 		}
 		x.redactTenants.Store(tenant, true)
-		return client.Redact(ctx, tok, pk, refs)
+		return client.Redact(ctx, tok, tenant, subject, pk, refs)
 	}
 	er.Revoke = func(_ context.Context, kind, token string) error {
 		if x.revokeFail.Load() {
@@ -155,6 +162,15 @@ func newEraseEnv(t *testing.T) *eenv {
 		e.tokens[name] = tok
 	}
 	x := &eenv{env: e, cmi: &redactCMI{}, cmiTokens: map[string]string{e.tenantA: "host-service-token"}}
+	x.cmi.tenantOf = func(bearer string) string {
+		switch { // the tenant a token was issued for
+		case bearer == "host-service-token":
+			return x.tenantA
+		case strings.HasPrefix(bearer, "tok-B"):
+			return x.tenantB
+		}
+		return "unknown"
+	}
 	x.cmiSrv = httptest.NewServer(x.cmi)
 	t.Cleanup(x.cmiSrv.Close)
 	if err := postgres.EnsureEraserLogin(context.Background(), e.ownerURL, "idp_host_it_eraser", "it-eraser-password"); err != nil {
@@ -1268,16 +1284,159 @@ func TestH6TheServiceStoreRefusesTheErasureLogin(t *testing.T) {
 
 // Another member is told what a live foreign thread id has always told them; the owner of a deleted thread asking again gets 204; a thread
 // already erased with its subject is a 204 too.
-func TestH6DeleteOfAnAlreadyErasedThreadIsSuccess(t *testing.T) {
+func TestH6DeleteOfAThreadErasedWithItsSubjectIsA404(t *testing.T) {
 	x := newEraseEnv(t)
 	x.seed(x.tenantA, "ta-ae", "run-ae", "carol", "", "COMPLETED", 0, uuid())
 	_, er := x.erase("eve", "carol", "ae")
 	id := er["erasureId"].(string)
 	x.must(200, "POST", "/api/v1/erasures/"+id+"/approve", "frank", nil)
 	x.sweepAll()
-	if st, b := rawStatus(t, "DELETE", x.api.URL+"/v1/threads/ta-ae", x.tokens["carol"], nil); st != 204 {
-		t.Fatalf("%d %s", st, b)
+	// 404 for everybody: a thread erased with its subject says nothing to anyone; 204 only for the owner's own deleted threads
+	for _, who := range []string{"carol", "erin"} {
+		if st, b := rawStatus(t, "DELETE", x.api.URL+"/v1/threads/ta-ae", x.tokens[who], nil); st != 404 {
+			t.Fatalf("%s: %d %s", who, st, b)
+		}
+	}
+	x.seed(x.tenantA, "ta-own", "run-own", "erin", "", "COMPLETED", 0, "")
+	for i := 0; i < 2; i++ {
+		if st, b := rawStatus(t, "DELETE", x.api.URL+"/v1/threads/ta-own", x.tokens["erin"], nil); st != 204 {
+			t.Fatalf("the owner's own deleted thread, try %d: %d %s", i, st, b)
+		}
 	}
 }
 
 var _ = sorted
+
+// The redaction request carries the owner of the deleted thread (one batch per thread, never two owners), and the erased subject for an erasure.
+func TestH6TheRedactionRequestCarriesTheSubject(t *testing.T) {
+	x := newEraseEnv(t)
+	x.seed(x.tenantA, "ta-s1", "run-s1", "carol", "", "COMPLETED", 0, uuid())
+	x.seed(x.tenantA, "ta-s2", "run-s2", "erin", "", "COMPLETED", 0, uuid())
+	for _, d := range [][2]string{{"carol", "ta-s1"}, {"erin", "ta-s2"}} {
+		if err := x.er.DeleteThread(context.Background(), x.tenantA, d[0], d[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	x.seed(x.tenantA, "ta-s3", "run-s3", "dora", "", "COMPLETED", 0, uuid())
+	_, er := x.erase("eve", "dora", "subj")
+	id := er["erasureId"].(string)
+	x.must(200, "POST", "/api/v1/erasures/"+id+"/approve", "frank", nil)
+	time.Sleep(60 * time.Millisecond)
+	x.sweepAll()
+	x.cmi.mu.Lock()
+	reqs := append([]redactRequest(nil), x.cmi.requests...)
+	x.cmi.mu.Unlock()
+	owners := map[string]string{"run:run-s1": "carol", "run:run-s2": "erin", "run:run-s3": "dora"}
+	seen := map[string]bool{}
+	for _, r := range reqs {
+		subjects := map[string]bool{}
+		for _, ref := range r.RunRefs {
+			subjects[owners[ref]] = true
+			seen[ref] = true
+			if r.Subject != owners[ref] {
+				t.Errorf("%s was sent with subject %q, want %q", ref, r.Subject, owners[ref])
+			}
+		}
+		if len(subjects) > 1 {
+			t.Errorf("a batch mixes owners: %v", r.RunRefs)
+		}
+		if len(r.RunRefs) == 0 && r.Subject == "" {
+			t.Errorf("a package batch without a subject: %+v", r)
+		}
+	}
+	if len(seen) != 3 {
+		t.Fatalf("%v", seen)
+	}
+	if x.count(`SELECT count(*) FROM cmi_redaction_outbox WHERE subject IS NOT NULL`) != 0 {
+		t.Error("a delivered row still names the subject")
+	}
+}
+
+// A default credential used for a tenant that has none of its own is a credential of another tenant: the CMI echoes the token's tenant, which is
+// not the row's, so the row is not done (it is retried) and is delivered once the tenant has its own.
+func TestH6ARedactionWithAnotherTenantsCredentialIsNotDone(t *testing.T) {
+	x := newEraseEnv(t)
+	x.cmiTokens[x.tenantB] = x.cmiTokens[x.tenantA] // tenant B falls back to A's credential
+	x.seed(x.tenantB, "tb-mis", "run-tbm", "dave", "", "COMPLETED", 0, uuid())
+	if err := x.er.DeleteThread(context.Background(), x.tenantB, "dave", "tb-mis"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	x.sweepAll()
+	if x.count(`SELECT count(*) FROM cmi_redaction_outbox WHERE tenant_id = $1 AND done_at IS NULL`, x.tenantB) == 0 {
+		t.Fatal("the redaction was counted as done on another tenant's credential")
+	}
+	x.tokMu.Lock()
+	x.cmiTokens[x.tenantB] = "tok-B-own"
+	x.tokMu.Unlock()
+	time.Sleep(200 * time.Millisecond)
+	x.sweepAll()
+	if x.count(`SELECT count(*) FROM cmi_redaction_outbox WHERE done_at IS NULL`) != 0 {
+		t.Fatal("not delivered with the tenant's own credential")
+	}
+}
+
+// The verification enumerates the tables from the catalogue, not from what the erasure role may see: a table it cannot read fails the
+// verification, naming the table.
+func TestH6AnUnreadableTableFailsTheVerificationByName(t *testing.T) {
+	x := newEraseEnv(t)
+	x.exec(`CREATE TABLE h6_new_table (tenant_id uuid, note text)`)
+	x.seed(x.tenantA, "ta-ur", "run-ur", "carol", "", "COMPLETED", 0, "")
+	_, er := x.erase("eve", "carol", "ur")
+	id := er["erasureId"].(string)
+	x.must(200, "POST", "/api/v1/erasures/"+id+"/approve", "frank", nil)
+	x.sweepAll()
+	got := x.must(200, "GET", "/api/v1/erasures/"+id, "eve", nil)
+	v := got["domains"].(map[string]any)["verification"].(map[string]any)
+	if got["status"] == "verified" || !strings.Contains(fmt.Sprint(v["error"]), "h6_new_table") {
+		t.Fatalf("%v", got)
+	}
+}
+
+// ---- the real worker ----------------------------------------------------------------------------------------------------------------------
+
+func (x *eenv) stepRow(runID string) (prompt, completion int, estimated, finished bool) {
+	x.t.Helper()
+	conn, err := pgx.Connect(context.Background(), x.ownerURL)
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	defer conn.Close(context.Background())
+	if err := conn.QueryRow(context.Background(), `SELECT prompt_tokens, completion_tokens, usage_estimated, finished_at IS NOT NULL FROM run_steps WHERE run_id = $1 ORDER BY step LIMIT 1`, runID).Scan(&prompt, &completion, &estimated, &finished); err != nil {
+		x.t.Fatal(err)
+	}
+	return
+}
+
+// A real worker whose model call is cut because the conversation was deleted records the call's usage (estimated) on its step: deleting
+// mid-call cannot refund the budget. The same rule for the owner's cancel.
+func TestH6ARealWorkersFencedModelCallStillCountsForTheQuota(t *testing.T) {
+	x := newEraseEnv(t)
+	x.worker.Lease = 3 * time.Second
+	x.model.Script = func(m []fakemodel.Message, tools []string) fakemodel.Turn {
+		time.Sleep(3 * time.Second)
+		return fakemodel.DefaultScript(m, tools)
+	}
+	for _, how := range []string{"delete", "cancel"} {
+		r := x.must(202, "POST", "/v1/agents/assistant/runs", "carol", runBody("ta-real-"+how, "a question with some length to it, "+how), "Idempotency-Key", "real-"+how)
+		id := r["runId"].(string)
+		served := make(chan struct{})
+		go func() { defer close(served); _, _ = x.worker.Once(context.Background()) }()
+		if got := x.waitStatus(id, run.StatusRunning, 3*time.Second); got["status"] != run.StatusRunning {
+			t.Fatalf("%s: the run did not start: %v", how, got)
+		}
+		time.Sleep(400 * time.Millisecond) // inside the model call
+		if how == "delete" {
+			if err := x.er.DeleteThread(context.Background(), x.tenantA, "carol", "ta-real-delete"); err != nil {
+				t.Fatal(err)
+			}
+		} else if _, err := x.store.CancelRun(context.Background(), x.tenantA, "carol", id); err != nil {
+			t.Fatal(err)
+		}
+		<-served
+		prompt, completion, estimated, finished := x.stepRow(id)
+		if prompt+completion == 0 || !estimated || !finished {
+			t.Errorf("%s: the step has %d + %d tokens, estimated %v, finished %v", how, prompt, completion, estimated, finished)
+		}
+	}
+}

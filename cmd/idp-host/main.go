@@ -527,12 +527,12 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 			if err != nil {
 				return err
 			}
-			er.Redact = func(ctx context.Context, tenant string, pk, refs []string) error {
+			er.Redact = func(ctx context.Context, tenant, subject string, pk, refs []string) error {
 				tok, err := bearer(ctx, tenant)
 				if err != nil {
 					return err
 				}
-				return cmiClient.Redact(ctx, tok, pk, refs)
+				return cmiClient.Redact(ctx, tok, tenant, subject, pk, refs)
 			}
 		}
 		er.Revoke = func(ctx context.Context, kind, token string) error {

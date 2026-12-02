@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"idp-host/internal/agui"
@@ -250,11 +251,15 @@ const MaxRedactionIDs = 200
 // 6.1): bearer is the HOST's own service credential, packageIds the ids of the packages the conversation made, runRefs the
 // "run:<id>" provenance references of the memories it wrote. The CMI answers a result per id and the call is idempotent, so the outbox
 // repeats it until it succeeds: any non-2xx answer, and a result that says failed, is an error.
-func (c *Client) Redact(ctx context.Context, bearer string, packageIDs, runRefs []string) error {
+func (c *Client) Redact(ctx context.Context, bearer, tenant, subject string, packageIDs, runRefs []string) error {
 	if len(packageIDs)+len(runRefs) == 0 {
 		return nil
 	}
-	body, err := json.Marshal(map[string]any{"packageIds": nz(packageIDs), "runRefs": nz(runRefs)})
+	req0 := map[string]any{"packageIds": nz(packageIDs), "runRefs": nz(runRefs)}
+	if subject != "" {
+		req0["subject"] = subject // the owner of the deleted thread, or the erased subject: the CMI unlinks what the HOST requested as itself under their scope
+	}
+	body, err := json.Marshal(req0)
 	if err != nil {
 		return err
 	}
@@ -286,6 +291,7 @@ func (c *Client) Redact(ctx context.Context, bearer string, packageIDs, runRefs 
 	// idp-cmi 1.9.0: {packages: [{id, status: redacted|not_found}], runRefs: [{ref, status: erased|none, records, erasureId?}]}; not_found and none are
 	// done (nothing there, or erased before). Anything else, and a body that is not this shape, is a failure to retry.
 	var out struct {
+		Tenant   string `json:"tenant"`
 		Packages []struct {
 			Status string `json:"status"`
 		} `json:"packages"`
@@ -295,6 +301,10 @@ func (c *Client) Redact(ctx context.Context, bearer string, packageIDs, runRefs 
 	}
 	if err := json.Unmarshal(raw, &out); err != nil || len(out.Packages) != len(packageIDs) || len(out.RunRefs) != len(runRefs) {
 		return fmt.Errorf("%w: the answer is not the redaction result", ErrCMI)
+	}
+	// the CMI takes the tenant from the token and echoes it: a credential of another tenant gets every id back as not_found, which must not pass for done
+	if out.Tenant != "" && !strings.EqualFold(out.Tenant, tenant) {
+		return fmt.Errorf("%w: the CMI redacted for tenant %q, not %q (a service credential of another tenant: configuration error)", ErrCMI, out.Tenant, tenant)
 	}
 	for _, p := range out.Packages {
 		if p.Status != "redacted" && p.Status != "not_found" {

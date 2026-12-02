@@ -1481,6 +1481,27 @@ type streamer struct {
 	cancel  context.CancelFunc
 }
 
+// recordSpentStep is what a worker whose claim was lost mid-call still does (H6): the store refuses the write but, for a run that was erased,
+// records the call's (estimated) usage on the step this worker opened, so that deleting a conversation cannot refund the budget. The worker's
+// own context may be gone already (the heartbeat saw the fence), so the write has a context of its own.
+func (t *turn) recordSpentStep(st run.Step) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.ctx), 5*time.Second)
+	defer cancel()
+	_ = t.h.Store.FinishStep(ctx, t.claim, st, nil)
+}
+
+// estimate fills the usage of a step whose call was cut short with what is known: the completion tokens counted from the text streamed so far,
+// the prompt tokens as the harness estimated the request before it was sent. The step says so (UsageEstimated). A step that has usage is left alone.
+func (s *streamer) estimate(st *run.Step, prompt int) {
+	if st.PromptTokens+st.CompletionTokens > 0 {
+		return
+	}
+	s.mu.Lock()
+	streamed := s.full.String()
+	s.mu.Unlock()
+	st.PromptTokens, st.CompletionTokens, st.UsageEstimated = prompt, model.EstimateTokens(streamed), true
+}
+
 func (s *streamer) delta(d model.Delta) {
 	if d.Text == "" {
 		return
@@ -1600,10 +1621,15 @@ func (t *turn) loop() error {
 					if h.Metrics != nil {
 						h.Metrics.StepFinished(st.Provider, st.Model, st.ErrorCode, st.Latency, model.Usage{})
 					}
+				} else {
+					t.recordSpentStep(st)
 				}
 				return err
 			}
 			if errors.Is(err, run.ErrFenced) || t.ctx.Err() != nil {
+				if st.UsageEstimated {
+					t.recordSpentStep(st)
+				}
 				return run.ErrFenced
 			}
 			var gb *guardBlock
@@ -1934,9 +1960,13 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 			}
 			endSpan(t.logAttempt(ref, st.Latency, timing, err, s.blocked != "", resp), resp, timing)
 			cut := t.callCtx.Err() != nil // the deadline, a cancel or a stopped worker ended the call (D46)
+			if cut && err != nil {
+				s.estimate(&st, needs.EstimatedInput) // H6: a call cut short reports no usage, and it is still spent
+			}
 			h.Router.Observe(ref, st.Latency, err != nil && s.blocked == "" && !cut)
 			if ferr := s.finish(); ferr != nil {
-				return nil, st, ferr // fenced while streaming
+				s.estimate(&st, needs.EstimatedInput) // fenced while streaming (the conversation was deleted): the call is spent all the same
+				return nil, st, ferr
 			}
 			if s.blocked != "" {
 				st.ErrorCode = "guard_blocked"

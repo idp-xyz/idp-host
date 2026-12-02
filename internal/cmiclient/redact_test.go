@@ -30,7 +30,7 @@ func TestRedactPostsTheIdsAndReportsFailures(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := &Client{Endpoint: srv.URL, HTTP: srv.Client()}
-	if err := c.Redact(context.Background(), "tok", []string{"a"}, []string{"run:r1"}); err != nil {
+	if err := c.Redact(context.Background(), "tok", "t1", "", []string{"a"}, []string{"run:r1"}); err != nil {
 		t.Fatal(err)
 	}
 	if path != "/internal/v1/hosts/redactions" || auth != "Bearer tok" || len(got.PackageIDs) != 1 || got.PackageIDs[0] != "a" || len(got.RunRefs) != 1 || got.RunRefs[0] != "run:r1" {
@@ -38,24 +38,24 @@ func TestRedactPostsTheIdsAndReportsFailures(t *testing.T) {
 	}
 	for _, bad := range []string{`{"packages":[{"id":"a","status":"failed"}],"runRefs":[]}`, `{"results":[{"id":"a","status":"redacted"}]}`, `not json`, `{"packages":[],"runRefs":[]}`} {
 		answer = bad
-		if err := c.Redact(context.Background(), "tok", []string{"a"}, nil); err == nil {
+		if err := c.Redact(context.Background(), "tok", "t1", "", []string{"a"}, nil); err == nil {
 			t.Errorf("%s is not a result to accept", bad)
 		}
 	}
 	answer = `{"packages":[{"id":"a","status":"redacted"}],"runRefs":[{"ref":"run:r1","status":"erased","records":2,"erasureId":"e"}]}`
-	if err := c.Redact(context.Background(), "tok", []string{"a"}, []string{"run:r1"}); err != nil {
+	if err := c.Redact(context.Background(), "tok", "t1", "", []string{"a"}, []string{"run:r1"}); err != nil {
 		t.Errorf("erased: %v", err)
 	}
 	status = 403
-	if err := c.Redact(context.Background(), "tok", []string{"a"}, nil); err == nil || !strings.Contains(err.Error(), "cmi-host") {
+	if err := c.Redact(context.Background(), "tok", "t1", "", []string{"a"}, nil); err == nil || !strings.Contains(err.Error(), "cmi-host") {
 		t.Errorf("a 403 must say what is missing: %v", err)
 	}
 	status = 200
 	answer, status = `{}`, 503
-	if err := c.Redact(context.Background(), "tok", []string{"a"}, nil); err == nil {
+	if err := c.Redact(context.Background(), "tok", "t1", "", []string{"a"}, nil); err == nil {
 		t.Error("a 503 is not an error")
 	}
-	if err := c.Redact(context.Background(), "tok", nil, nil); err != nil {
+	if err := c.Redact(context.Background(), "tok", "t1", "", nil, nil); err != nil {
 		t.Errorf("nothing to redact is not an error: %v", err)
 	}
 }
@@ -132,5 +132,36 @@ func TestTheErasingSubject409IsRecognisedByCodeThenByText(t *testing.T) {
 		if subjectBeingErased([]byte(body)) {
 			t.Errorf("%q is an ordinary 409", body)
 		}
+	}
+}
+
+// The request carries the subject when there is one (the CMI unlinks the packages the HOST requested as itself under the member's scope), and the
+// response's top-level tenant must be the tenant of the row: a credential of another tenant gets ids back as not_found, which is not "done".
+func TestRedactSendsTheSubjectAndChecksTheEchoedTenant(t *testing.T) {
+	var got map[string]any
+	answer := `{"tenant":"T1","packages":[{"id":"a","status":"redacted"}],"runRefs":[]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = map[string]any{}
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		_, _ = w.Write([]byte(answer))
+	}))
+	defer srv.Close()
+	c := &Client{Endpoint: srv.URL, HTTP: srv.Client()}
+	if err := c.Redact(context.Background(), "tok", "t1", "carol", []string{"a"}, nil); err != nil || got["subject"] != "carol" {
+		t.Fatalf("%v %v", err, got)
+	}
+	if err := c.Redact(context.Background(), "tok", "t1", "", []string{"a"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, has := got["subject"]; has {
+		t.Errorf("an empty subject must not be sent: %v", got)
+	}
+	answer = `{"tenant":"another","packages":[{"id":"a","status":"not_found"}],"runRefs":[]}`
+	if err := c.Redact(context.Background(), "tok", "t1", "carol", []string{"a"}, nil); err == nil || !strings.Contains(err.Error(), "tenant") {
+		t.Errorf("a tenant mismatch must be an error: %v", err)
+	}
+	answer = `{"packages":[{"id":"a","status":"redacted"}],"runRefs":[]}`
+	if err := c.Redact(context.Background(), "tok", "t1", "carol", []string{"a"}, nil); err != nil {
+		t.Errorf("a CMI that does not echo the tenant yet: %v", err)
 	}
 }

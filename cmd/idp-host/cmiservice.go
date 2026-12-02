@@ -12,7 +12,7 @@ import (
 // cmiService resolves the HOST's own credential for the CMI's HOST route (redactions after a conversation deletion or a subject erasure), by
 // tenant: the CMI takes the tenant from the token, so a deployment with several tenants needs a token per tenant. Order: cmi.service.tenants
 // for the tenant, else cmi.service.auth, else the credential of cmi.remember.auth (the HOST's service account) when it is client_credentials
-// or static. The delegation the members' calls use is never one. It fails when there is no credential at all, so that the HOST refuses to start
+// or static, else cmi.auth when that is static or client_credentials (the kind configuration). The delegation the members' calls use is never one. It fails when there is no credential at all, so that the HOST refuses to start
 // with deletion or erasure enabled and a CMI configured but nothing to call it with. A tenant for which there is none is an error at the
 // time of the call (the outbox retries it with backoff; it is never counted as done and never sent with an empty bearer).
 func cmiService(c *config.CMI, mint func(config.GatewayAuth) (func(context.Context) (string, error), error)) (func(ctx context.Context, tenant string) (string, error), error) {
@@ -40,8 +40,13 @@ func cmiService(c *config.CMI, mint func(config.GatewayAuth) (func(context.Conte
 			return nil, fmt.Errorf("cmi.remember.auth: %w", err)
 		}
 	}
+	if def == nil && usable(c.Auth) { // the kind configuration: cmi.auth static, no remember
+		if def, err = mint(c.Auth); err != nil {
+			return nil, fmt.Errorf("cmi.auth: %w", err)
+		}
+	}
 	if def == nil && len(byTenant) == 0 {
-		return nil, errors.New("deletion and erasure need the HOST's service credential for the CMI (cmi.service, or cmi.remember.auth as client_credentials or static): the CMI is configured and the members' delegation cannot call its HOST route")
+		return nil, errors.New("deletion and erasure need the HOST's service credential for the CMI (cmi.service, or cmi.remember.auth or cmi.auth as client_credentials or static): the CMI is configured and the members' delegation cannot call its HOST route")
 	}
 	return func(ctx context.Context, tenant string) (string, error) {
 		if f, ok := byTenant[strings.ToLower(tenant)]; ok {
