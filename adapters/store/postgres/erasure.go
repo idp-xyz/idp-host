@@ -16,6 +16,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -113,7 +115,9 @@ type Eraser struct {
 	// redaction); default 60 s. Backoff is the first wait after a failed delivery, doubled each time up to 5 minutes; default 5 s.
 	Settle  time.Duration
 	Backoff time.Duration
-	Log     *slog.Logger
+	// MaxAttempts is how many failed verifications an erasure may have before it is terminally failed; default 5 (the other components' number).
+	MaxAttempts int
+	Log         *slog.Logger
 	// Fault is a test hook: asked before each unit of background work (stage "deletion", "erasure" or "delivery") with the tenant it is for; an
 	// error makes that unit fail as a real error would.
 	Fault func(stage, tenant string) error
@@ -187,22 +191,23 @@ func (e *Eraser) fault(stage, tenant string) error {
 	return e.Fault(stage, tenant)
 }
 
-// reservedSubject says why a string cannot be the subject of an erasure: it is empty, a placeholder or a marker the HOST itself writes
-// ("(none)", "[erased]", "erased-…", "deleted-…"), has control characters or is too long. Such a request is refused (422) before anything is stored,
+// reservedSubject says why a string cannot be the subject of an erasure (the one rule of all four components): empty after trimming Unicode
+// whitespace; exactly "(none)" or "[erased]"; a prefix "erased-" or "deleted-" in any case; a control rune (C0, DEL, C1) or invalid UTF-8; more than
+// 512 runes. Such a request is refused (422) before anything is stored,
 // so that an erasure never "verifies" against nothing by being asked for a name that no member can have.
 func reservedSubject(subject string) string {
-	t := strings.TrimSpace(subject)
-	low := strings.ToLower(t)
 	switch {
-	case t == "":
+	case !utf8.ValidString(subject):
+		return "subject is not valid UTF-8"
+	case strings.TrimSpace(subject) == "":
 		return "subject is required"
-	case len(subject) > 512:
+	case utf8.RuneCountInString(subject) > 512:
 		return "subject is at most 512 characters"
-	case low == "(none)" || low == ErasedMarker || strings.HasPrefix(low, "erased-") || strings.HasPrefix(low, "deleted-"):
+	case subject == "(none)" || subject == ErasedMarker || strings.HasPrefix(strings.ToLower(subject), "erased-") || strings.HasPrefix(strings.ToLower(subject), "deleted-"):
 		return "subject is a reserved word"
 	}
 	for _, r := range subject {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) {
 			return "subject has control characters"
 		}
 	}
@@ -228,6 +233,13 @@ func (e *Eraser) settle() time.Duration {
 		return e.Settle
 	}
 	return 60 * time.Second
+}
+
+func (e *Eraser) maxAttempts() int {
+	if e.MaxAttempts > 0 {
+		return e.MaxAttempts
+	}
+	return 5
 }
 
 func (e *Eraser) backoff(attempts int) time.Duration {
@@ -951,6 +963,7 @@ func (e *Eraser) advance(ctx context.Context, tenant, id string) (bool, error) {
 	set(DomainCredentials, stateOf(revokeOpen), revokeAll, "")
 
 	finalStatus := "pending"
+	failedAttempt := false
 	allDone := true
 	for _, k := range domainOrder[:len(domainOrder)-1] {
 		if doms[k].Status != "done" {
@@ -971,8 +984,11 @@ func (e *Eraser) advance(ctx context.Context, tenant, id string) (bool, error) {
 		case err != nil:
 			return false, err
 		case len(leaks) > 0:
-			set(DomainVerification, "failed", len(leaks), "the scan found the subject's data in: "+strings.Join(leaks, ", "))
-			finalStatus = "failed"
+			// a failed attempt, not (yet) a terminal failure: the reasons stay on the erasure, the erasure stays pending and is tried again after a
+			// backoff (a conversation made by a subject who is still active, a table the erasure role cannot read after a grant mistake: both can be
+			// put right); the maximum of attempts makes it terminal below
+			set(DomainVerification, "pending", len(leaks), "the scan found the subject's data in: "+strings.Join(leaks, ", "))
+			failedAttempt = true
 		default:
 			set(DomainVerification, "done", 0, "")
 			finalStatus = "verified"
@@ -980,13 +996,34 @@ func (e *Eraser) advance(ctx context.Context, tenant, id string) (bool, error) {
 	} else {
 		set(DomainVerification, "pending", 0, "")
 	}
-	changed := domainSig(doms) != domainSig(before) || finalStatus != "pending" || rows > 0 || sessions > 0 || decisions > 0 || scrubbed > 0
-	raw, _ := json.Marshal(doms)
+	changed := domainSig(doms) != domainSig(before) || finalStatus != "pending" || failedAttempt || rows > 0 || sessions > 0 || decisions > 0 || scrubbed > 0
 	err = e.inTenant(ctx, tenant, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE erasures SET domains = $3, status = $4, attempts = attempts + 1, updated_at = $5,
-			verified_at = CASE WHEN $4 = 'verified' THEN $5 ELSE verified_at END,
-			subject_sealed = CASE WHEN $4 IN ('verified', 'failed') THEN NULL ELSE subject_sealed END, lease_until = NULL
-			WHERE tenant_id = $1 AND id = $2 AND status = 'pending'`, tenant, id, raw, finalStatus, now)
+		// the attempts are counted from the database's value, in the transaction that writes the outcome (two replicas cannot both count the same one)
+		var attempts int
+		var cur string
+		if err := tx.QueryRow(ctx, `SELECT attempts, status FROM erasures WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, tenant, id).Scan(&attempts, &cur); err != nil {
+			return err
+		}
+		if cur != "pending" {
+			return nil
+		}
+		status, lease := finalStatus, any(nil)
+		if failedAttempt {
+			attempts++
+			if attempts >= e.maxAttempts() {
+				status = "failed"
+				d := doms[DomainVerification]
+				d.Status = "failed"
+				doms[DomainVerification] = d
+			} else {
+				lease = now.Add(e.backoff(attempts))
+			}
+		}
+		raw, _ := json.Marshal(doms)
+		_, err := tx.Exec(ctx, `UPDATE erasures SET domains = $3, status = $4, attempts = $5, updated_at = $6,
+			verified_at = CASE WHEN $4 = 'verified' THEN $6 ELSE verified_at END,
+			subject_sealed = CASE WHEN $4 IN ('verified', 'failed') THEN NULL ELSE subject_sealed END, lease_until = $7
+			WHERE tenant_id = $1 AND id = $2 AND status = 'pending'`, tenant, id, raw, status, attempts, now, lease)
 		return err
 	})
 	return changed, err

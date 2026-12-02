@@ -2107,7 +2107,7 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | D122 | **一个单元失败不拖累别的租户。** 后台 `Sweep` 对每个删除净化、每个擦除、每条外发都是独立的单元：出错就记日志、继续下一个（外发记录结果的写入出错同样），`Sweep` 本身不因某个单元出错而返回错误；失败的擦除保持 `pending`、由租约到期后重做，失败的外发按退避重试，不算完成。测试用 `Eraser.Fault` 钩子对租户 A 的擦除、删除、外发各强制一次错误，租户 B 的照常完成（`TestH6AFailingUnitDoesNotStopTheSweepOfAnotherTenant`）。 | 一个坏租户不能饿死别的租户 |
 | D123 | **终态失败之后，同一主体的新请求是一个新擦除，且能验证。** `failed` 不在唯一索引里，也不会再被推进；用新的 `Idempotency-Key` 请求得到新的 `awaiting_approval` 擦除，批准后验证通过（`TestH6AfterATerminalFailureANewRequestMakesANewErasureThatVerifies`）。 | 设计第 3 节 |
 | D124 | **擦除员只能擦除，读不到内容。** 表驱动测试读路由器源码里的全部路由，用只有 `host-eraser` 的令牌逐个请求：除开放路由与 `/api/v1/erasures*` 外一律 403；新路由忘了角色检查就会失败（`TestAnEraserOnlyTokenIsRefusedOnEveryRouteExceptTheErasureOnes`）。HOST 现有路由全部通过，没有要改的。 | 设计第 3、10 节 |
-| D125 | **保留的主体一律 422。** 空、全空白、`(none)`、`[erased]`、以 `erased-` 或 `deleted-` 开头（不分大小写）、含控制字符、超过 512 个字符，都在写任何记录之前被拒绝；512 个字符是允许的（`TestH6ReservedSubjectsAreRefused`）。 | 这些不是任何成员能有的名字；否则擦除会对着"什么都没有"验证通过 |
+| D125 | **保留的主体一律 422（四个组件同一条规则）。** 按 Unicode 去空白后为空；恰好是 `(none)` 或 `[erased]`；以 `erased-` 或 `deleted-` 开头（不分大小写）；含任何 `unicode.IsControl` 的字符（C0、DEL、C1）或不是合法 UTF-8；超过 512 个**字符**（不是字节）；都在写任何记录之前被拒绝。共享向量：422 的有 `""`、`"  "`、`(none)`、`[erased]`、`erased-1`、`Erased-1`、`DELETED-x`、`a\x00b`、`a\nb`、`a\u0085b`、`a\x7fb`、`\xff`、513 个 `é`；接受的有 512 个 `é`、`erased`、`alice-erased-1`、`ops`、UUID（`TestReservedSubjectVectors`、`TestH6ReservedSubjectsAreRefused`）。 | 这些不是任何成员能有的名字；否则擦除会对着"什么都没有"验证通过 |
 
 **移除行（D122–D125）——每一行都跑过：拿掉控制，指定的测试变红。**
 
@@ -2121,3 +2121,16 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | 控制字符 | 去掉检查 | 同上 |
 | 长度上限 | 去掉检查 | 同上 |
 | 路由必须有角色 | `GET /api/v1/audit`、`GET /api/v1/usage` 去掉角色 | `TestAnEraserOnlyTokenIsRefusedOnEveryRouteExceptTheErasureOnes` |
+
+| D126 | **验证有残留或读不了，是一次失败的尝试，不是终态失败（与 CMI、Workspace 的 5 次一致）。** 每次这样的尝试在写结果的同一个事务里按数据库里的值加一（`attempts` 只数失败的验证，不数每次推进），擦除保持 `pending`、理由留在 `verification` 域里，并按退避（`lease_until`）等下一次；第 5 次失败才成为终态 `failed`（`Eraser.MaxAttempts`，缺省 5），封存的主体这时才清掉。取消的上下文、别的错误不算一次尝试。所以一个还在活动的主体新建的会话、授权失误造成的读不了的表，修好之后不必重新请求、重新四眼批准（`TestH6AFailedVerificationIsRetriedUpToFiveAttempts`：第 2 次之后修好则验证通过；一直不修则恰好第 5 次终态）。D123 的测试把上限设为 1 来测终态。 | 评审 |
+
+**移除行（D125 修订、D126）——每一行都跑过：拿掉控制，指定的测试变红。**
+
+| 行为 | 移除 | 测试（变红的） |
+|---|---|---|
+| 失败的验证重试 | 上限缺省 1（旧行为） | `TestH6AFailedVerificationIsRetriedUpToFiveAttempts` |
+| 第 5 次终态 | 上限 1000 或不判上限 | 同上 |
+| C1 控制字符 | 只挡 C0 与 DEL | `TestReservedSubjectVectors` |
+| 非法 UTF-8 | 去掉检查 | 同上 |
+| 按字符计长度 | 按字节 | 同上 |
+| `(none)` 必须恰好相同、前缀不分大小写 | `(none)` 改成不分大小写 | 同上 |

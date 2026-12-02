@@ -1550,6 +1550,7 @@ func TestH6AFailingUnitDoesNotStopTheSweepOfAnotherTenant(t *testing.T) {
 // failed is terminal: a new request for the subject makes a new erasure, which verifies.
 func TestH6AfterATerminalFailureANewRequestMakesANewErasureThatVerifies(t *testing.T) {
 	x := newEraseEnv(t)
+	x.er.MaxAttempts = 1                                             // the first failed verification is terminal (the default is 5, see TestH6AFailedVerificationIsRetriedUpToFiveAttempts)
 	x.exec(`CREATE TABLE h6_unreadable (tenant_id uuid, note text)`) // makes the verification fail, by name
 	x.seed(x.tenantA, "ta-tf", "run-tf", "carol", "", "COMPLETED", 0, "")
 	_, first := x.erase("eve", "carol", "tf-1")
@@ -1592,5 +1593,57 @@ func TestH6ReservedSubjectsAreRefused(t *testing.T) {
 	}
 	if st, _ := x.erase("eve", strings.Repeat("a", 512), "res-ok"); st != 201 {
 		t.Errorf("a 512-character subject is allowed: %d", st)
+	}
+}
+
+// A leaky or unreadable verification is a failed attempt, not a terminal failure: the erasure stays pending, with backoff, and fails for good at the
+// 5th failed attempt. A table fixed in between lets it verify without a new request.
+func TestH6AFailedVerificationIsRetriedUpToFiveAttempts(t *testing.T) {
+	x := newEraseEnv(t)
+	attempts := func(id string) int { return x.count(`SELECT attempts FROM erasures WHERE id = $1`, id) }
+	status := func(id string) string { return x.scalar(`SELECT status FROM erasures WHERE id = $1`, id) }
+	start := func(subject, key string) string {
+		x.seed(x.tenantA, "ta-"+key, "run-"+key, subject, "", "COMPLETED", 0, "")
+		_, er := x.erase("eve", subject, key)
+		id := er["erasureId"].(string)
+		x.must(200, "POST", "/api/v1/erasures/"+id+"/approve", "frank", nil)
+		return id
+	}
+	until := func(what string, ok func() bool) {
+		t.Helper()
+		for i := 0; i < 200; i++ {
+			_, _ = x.er.Sweep(context.Background())
+			if ok() {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("%s never happened", what)
+	}
+
+	// fixed after the 2nd failed attempt
+	x.exec(`CREATE TABLE h6_grant_mistake (tenant_id uuid, note text)`)
+	id := start("carol", "ra1")
+	until("2 failed attempts", func() bool { return attempts(id) >= 2 })
+	if status(id) != "pending" {
+		t.Fatalf("a failed attempt below the maximum is terminal: %s after %d", status(id), attempts(id))
+	}
+	if d := x.must(200, "GET", "/api/v1/erasures/"+id, "eve", nil)["domains"].(map[string]any)["verification"].(map[string]any); !strings.Contains(fmt.Sprint(d["error"]), "h6_grant_mistake") {
+		t.Errorf("the reasons are not on the erasure: %v", d)
+	}
+	x.exec(`DROP TABLE h6_grant_mistake`)
+	until("verified", func() bool { return status(id) == "verified" })
+
+	// never fixed: terminal at exactly the 5th failed attempt
+	x.exec(`CREATE TABLE h6_grant_mistake (tenant_id uuid, note text)`)
+	id = start("dora", "ra2")
+	until("terminal failure", func() bool { return status(id) == "failed" })
+	if attempts(id) != 5 {
+		t.Fatalf("failed after %d attempts, want 5", attempts(id))
+	}
+	time.Sleep(100 * time.Millisecond)
+	_, _ = x.er.Sweep(context.Background())
+	if attempts(id) != 5 || status(id) != "failed" {
+		t.Fatalf("a failed erasure moved: %d %s", attempts(id), status(id))
 	}
 }
