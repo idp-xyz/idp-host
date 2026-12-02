@@ -279,7 +279,9 @@ func HTTPMiddleware(tp trace.TracerProvider, scope string, next http.Handler) ht
 	tracer := tp.Tracer(scope)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := Propagator.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
-		ctx, span := tracer.Start(ctx, r.Method+" "+r.URL.Path, trace.WithSpanKind(trace.SpanKindServer),
+		// H6 (design 5.4): the raw path carries run and thread ids; the span has a name without it from the start, and the route template once
+		// the mux has matched (a request no route matches keeps the name without a path)
+		ctx, span := tracer.Start(ctx, r.Method+" (unmatched)", trace.WithSpanKind(trace.SpanKindServer),
 			trace.WithAttributes(attribute.String("http.request.method", r.Method)))
 		defer span.End()
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}

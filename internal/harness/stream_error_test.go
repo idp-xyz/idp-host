@@ -95,8 +95,8 @@ func TestANonRetryableStreamErrorFailsAtOnceWithAFixedMessage(t *testing.T) {
 	}
 }
 
-// D50: the provider's words reach the host log, with what finds the run from it, and nothing the member or the model reads.
-func TestTheProvidersWordsReachOnlyTheHostLog(t *testing.T) {
+// D50 as changed by H6: the host log says which run and attempt failed and with which code, and nothing the member or the model reads; the provider's words stay out of it too.
+func TestTheProvidersWordsReachNoLog(t *testing.T) {
 	e := setup(t)
 	var logs bytes.Buffer
 	e.h.Log = slog.New(slog.NewTextHandler(&logs, nil))
@@ -131,9 +131,16 @@ func TestTheProvidersWordsReachOnlyTheHostLog(t *testing.T) {
 		}
 	}
 	line := logs.String()
-	for _, want := range []string{needle, "run=" + claim.RunID, "step=1", "attempt=1", "provider=flaky", "model=fake-1", "code=provider_error"} {
+	for _, want := range []string{"run=" + claim.RunID, "step=1", "attempt=1", "provider=flaky", "model=fake-1", "code=provider_error", "detail_bytes="} {
 		if !strings.Contains(line, want) {
 			t.Errorf("the log line lacks %q: %s", want, line)
+		}
+	}
+	// H6 (design 5.4): the provider's words are no longer written to the log (the log is a copy nobody can erase from); the code and the
+	// length stay
+	for _, not := range []string{needle, "llm.internal", "org-ID99", "Incorrect API key"} {
+		if strings.Contains(line, not) {
+			t.Errorf("the log carries the provider's words (%q): %s", not, line)
 		}
 	}
 }

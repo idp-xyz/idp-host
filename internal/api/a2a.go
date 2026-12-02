@@ -129,6 +129,8 @@ func (a *API) rpcStoreError(w http.ResponseWriter, id json.RawMessage, err error
 	switch {
 	case strings.HasPrefix(msg, "NOT_FOUND"):
 		rpcError(w, id, a2a.CodeTaskNotFound, "task not found")
+	case strings.HasPrefix(msg, "GONE"):
+		rpcError(w, id, a2a.CodeInvalidParams, "the conversation was deleted; its id cannot be used again")
 	case strings.HasPrefix(msg, "CONFLICT"), strings.HasPrefix(msg, "INVALID"), strings.HasPrefix(msg, "FORBIDDEN"), strings.HasPrefix(msg, "QUOTA_EXCEEDED"):
 		rpcError(w, id, a2a.CodeInvalidParams, msg)
 	default:

@@ -10,6 +10,8 @@ const (
 	RoleAdmin    = "host-admin"
 	RoleApprover = "host-approver"
 	RoleUser     = "host-user"
+	// RoleEraser may erase (conversation deletion on a subject's behalf and subject erasure, H6) and read nothing else.
+	RoleEraser = "host-eraser"
 )
 
 // Principal is an authenticated caller.

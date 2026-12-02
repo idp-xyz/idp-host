@@ -22,6 +22,7 @@ import (
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 
+	"idp-host/adapters/store/postgres"
 	"idp-host/internal/agent"
 	"idp-host/internal/canonical"
 	"idp-host/internal/run"
@@ -31,7 +32,7 @@ var update = flag.Bool("update", false, "regenerate api/contracts/examples.json 
 
 const (
 	contractDir = "../../api/contracts"
-	contractID  = "urn:idp:telos:host:1.14.0"
+	contractID  = "urn:idp:telos:host:1.15.0"
 )
 
 type noLoader struct{}
@@ -247,8 +248,11 @@ func buildExamples(t *testing.T) []byte {
 	for _, o := range exampleOptions(fullEnv.Digest) {
 		add("RunOptions", o)
 	}
+	at := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+	add("Erasure", postgres.Erasure{ID: "0f9a6c2e-5a3b-4f0e-9a52-2f6f7f0a1c11", Status: "pending", RequestedBy: "eraser-1", ApprovedBy: "eraser-2", ReasonDigest: strings.Repeat("ab", 32), Attempts: 1, CreatedAt: at, UpdatedAt: at,
+		Domains: map[string]postgres.Domain{"conversations": {Status: "done", Rows: 14, At: at}, "credentials": {Status: "pending"}}})
 	b, err := json.MarshalIndent(examplesFile{
-		Description: "idp.telos.host 1.14.0 的示例：每一个都是 idp-host 实际产出或原样接受的文档（AgentRelease 经 agent.Seal 密封，AgentRun 是 API 返回的运行记录，RunOptions 经 run.ParseOptions 解析后原样往返）。",
+		Description: "idp.telos.host 1.15.0 的示例：每一个都是 idp-host 实际产出或原样接受的文档（AgentRelease 经 agent.Seal 密封，AgentRun 是 API 返回的运行记录，RunOptions 经 run.ParseOptions 解析后原样往返）。",
 		GeneratedBy: "go test ./internal/run -run TestContract -update",
 		Examples:    out,
 	}, "", "  ")
@@ -364,7 +368,7 @@ func TestContractFieldsMatchGo(t *testing.T) {
 		"RunOptions": run.Options{}, "SubagentRef": agent.SubagentRef{}, "EmbeddedSubagent": agent.EmbeddedSubagent{}, "SkillMerge": agent.SkillMerge{}, "Resource": agent.Resource{},
 		"Guards": agent.Guards{}, "InputGuard": agent.InputGuard{}, "OutputGuard": agent.OutputGuard{}, "Evaluation": agent.Evaluation{}, "EvalCase": agent.EvalCase{}, "Expectation": agent.Expectation{},
 		"Routing": agent.Routing{}, "Candidate": agent.Candidate{}, "A2ARef": agent.A2ARef{}, "ContextPolicy": agent.ContextPolicy{},
-		"FileAttachment": run.Attachment{}, "FileDelivery": run.Delivery{}, "RunSource": run.WebSource{}, "KnowledgeSource": run.KnowledgeSource{}, "SourceLocator": run.Locator{}}
+		"FileAttachment": run.Attachment{}, "FileDelivery": run.Delivery{}, "RunSource": run.WebSource{}, "KnowledgeSource": run.KnowledgeSource{}, "SourceLocator": run.Locator{}, "Erasure": postgres.Erasure{}, "ErasureDomain": postgres.Domain{}}
 	for def, zero := range closed {
 		d, ok := defs[def].(map[string]any)
 		if !ok {

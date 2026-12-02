@@ -53,7 +53,9 @@ type GatewayAuth struct {
 
 // API serves the HOST.
 type API struct {
-	Store     *postgres.Store
+	Store *postgres.Store
+	// Eraser runs thread deletion and subject erasure under the erasure database role (H6); nil: those routes answer 503.
+	Eraser    *postgres.Eraser
 	Auth      Verifier
 	Gateways  map[string]GatewayAuth // by gateway name as the release refers to it
 	Providers []string
@@ -158,7 +160,7 @@ func (a *API) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.As(err, &pb):
 	case errors.As(err, &se):
-		status := map[string]int{"NOT_FOUND": 404, "CONFLICT": 409, "FORBIDDEN": 403, "INVALID": 422, "GONE": 410, "QUOTA_EXCEEDED": 429, "EVALUATION_REQUIRED": 409}[se.Code]
+		status := map[string]int{"NOT_FOUND": 404, "CONFLICT": 409, "FORBIDDEN": 403, "INVALID": 422, "GONE": 410, "QUOTA_EXCEEDED": 429, "EVALUATION_REQUIRED": 409, "UNAVAILABLE": 503}[se.Code]
 		if se.Code == "QUOTA_EXCEEDED" && a.quota != nil {
 			a.quota.Inc(quotaKind(se.Message))
 		}
@@ -413,6 +415,43 @@ func (a *API) Handler() http.Handler {
 		return 200, map[string]any{"events": out}, err
 	}))
 
+	// H6 (design 3): subject erasure. Only the eraser role (which reads nothing else); four eyes; idempotent; the response shape is the CMI's.
+	eraser := authorization.RoleEraser
+	mux.Handle("POST /api/v1/erasures", a.role(eraser, func(r *http.Request, p authorization.Principal) (int, any, error) {
+		if a.Eraser == nil {
+			return 0, nil, transport.Fail(http.StatusServiceUnavailable, "UNAVAILABLE", "erasure is not configured on this host")
+		}
+		var in struct {
+			Subject string `json:"subject"`
+			Reason  string `json:"reason"`
+		}
+		if err := decode(r, &in); err != nil {
+			return 0, nil, err
+		}
+		out, created, err := a.Eraser.RequestErasure(r.Context(), p.Tenant, p.Subject, in.Subject, in.Reason, r.Header.Get("Idempotency-Key"))
+		if err != nil {
+			return 0, nil, err
+		}
+		if created {
+			return http.StatusCreated, out, nil
+		}
+		return 200, out, nil
+	}))
+	mux.Handle("POST /api/v1/erasures/{id}/approve", a.role(eraser, func(r *http.Request, p authorization.Principal) (int, any, error) {
+		if a.Eraser == nil {
+			return 0, nil, transport.Fail(http.StatusServiceUnavailable, "UNAVAILABLE", "erasure is not configured on this host")
+		}
+		out, err := a.Eraser.ApproveErasure(r.Context(), p.Tenant, p.Subject, r.PathValue("id"))
+		return 200, out, err
+	}))
+	mux.Handle("GET /api/v1/erasures/{id}", a.role(eraser, func(r *http.Request, p authorization.Principal) (int, any, error) {
+		if a.Eraser == nil {
+			return 0, nil, transport.Fail(http.StatusServiceUnavailable, "UNAVAILABLE", "erasure is not configured on this host")
+		}
+		out, err := a.Eraser.GetErasure(r.Context(), p.Tenant, r.PathValue("id"))
+		return 200, out, err
+	}))
+
 	user := authorization.RoleUser
 	mux.Handle("POST /v1/sessions", a.role(user, func(r *http.Request, p authorization.Principal) (int, any, error) {
 		var in struct {
@@ -454,6 +493,17 @@ func (a *API) Handler() http.Handler {
 	mux.Handle("GET /v1/threads/{id}/runs", a.role(user, func(r *http.Request, p authorization.Principal) (int, any, error) {
 		out, err := a.Store.ListRuns(r.Context(), p.Tenant, ownerScope(p), r.PathValue("id"))
 		return 200, map[string]any{"runs": out}, err
+	}))
+	mux.Handle("DELETE /v1/threads/{id}", a.role(user, func(r *http.Request, p authorization.Principal) (int, any, error) {
+		// H6 (design 5.2): the member deletes their own conversation tree, synchronously. Always the caller's own thread (an administrator
+		// too): a thread that is not theirs, not there or in another tenant is one and the same 404.
+		if a.Eraser == nil {
+			return 0, nil, transport.Fail(http.StatusServiceUnavailable, "UNAVAILABLE", "deletion is not configured on this host")
+		}
+		if err := a.Eraser.DeleteThread(r.Context(), p.Tenant, p.Subject, r.PathValue("id")); err != nil {
+			return 0, nil, err
+		}
+		return http.StatusNoContent, nil, nil
 	}))
 	mux.Handle("POST /v1/agents/{ref}/runs", a.role(user, func(r *http.Request, p authorization.Principal) (int, any, error) {
 		var in agui.RunAgentInput
@@ -972,6 +1022,10 @@ func (a *API) delegate(ctx context.Context, auth GatewayAuth, subjectToken strin
 func (a *API) stream(w http.ResponseWriter, r *http.Request, tenant, owner, runID string, after int64) {
 	// authorization before the stream opens
 	if _, err := a.Store.GetRun(r.Context(), tenant, owner, runID); err != nil {
+		var se *postgres.Error
+		if errors.As(err, &se) && se.Code == "NOT_FOUND" {
+			err = a.Store.RunTombstone(r.Context(), tenant, owner, runID) // H6: a resume of a deleted conversation is a 410
+		}
 		a.writeError(w, r, err)
 		return
 	}
@@ -988,6 +1042,13 @@ func (a *API) stream(w http.ResponseWriter, r *http.Request, tenant, owner, runI
 	for {
 		events, err := a.Store.Events(ctx, tenant, owner, runID, after, 500)
 		if err != nil {
+			var se *postgres.Error
+			if errors.As(err, &se) && se.Code == "NOT_FOUND" && ctx.Err() == nil {
+				// H6: the conversation was deleted while the stream was open: an end event, then the stream closes
+				b, _ := json.Marshal(agui.RunError("the conversation was deleted", "ERASED"))
+				_ = sse.Send("", "", b)
+				return
+			}
 			_ = sse.Send("", "error", []byte(`{"error":"stream aborted"}`))
 			return
 		}

@@ -86,6 +86,9 @@ func (s *Store) FindReplay(ctx context.Context, tenant string, in CreateRunInput
 	}
 	var out *run.Run
 	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+		if err := threadGone(ctx, tx, in.ThreadID); err != nil { // H6
+			return err
+		}
 		a, err := getAgent(ctx, tx, in.AgentRef, false)
 		if err != nil {
 			return err
@@ -150,6 +153,9 @@ func (s *Store) FindReplayRaw(ctx context.Context, tenant, threadID, owner, key,
 	}
 	var out *run.Run
 	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+		if err := threadGone(ctx, tx, threadID); err != nil { // H6: a replay of a run of a deleted conversation is a 410, not a new run
+			return err
+		}
 		existing, err := scanRun(tx.QueryRow(ctx, `SELECT `+runCols+` FROM runs WHERE thread_id = $1 AND owner = $2 AND idempotency_key = $3`, threadID, owner, key))
 		if err != nil {
 			if se := new(Error); errors.As(err, &se) {
@@ -180,6 +186,9 @@ func (s *Store) Preflight(ctx context.Context, tenant, threadID, owner, agentRef
 		return nil
 	}
 	return s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+		if err := threadGone(ctx, tx, threadID); err != nil { // H6
+			return err
+		}
 		a, err := getAgent(ctx, tx, agentRef, false)
 		if err != nil {
 			return err

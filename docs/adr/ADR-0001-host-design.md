@@ -1984,3 +1984,47 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | 再遇到同一段保持第一个 locator | `Merge` 覆盖 | `TestMergingAKnowledgeSourceKeepsTheFirstLocator` |
 
 **D84 补记（续期期间不持行锁，现在有了证明；测试修正，生产代码没有改）。**CI 里 `four_renewals_at_once…` 偶尔报"行锁被持有"。查明：是探针的问题，不是持有：等待续期的三个运行每 100 毫秒各开一个几毫秒的短事务（取租约；`owned` 要锁自己的行核对认领），一次 `NOWAIT` 的探针偶尔碰上其中一个。测量（本地，`-race`，GOMAXPROCS=2，持续的探针每 7 毫秒一次）：每 100 次探针有 2 到 6 次与某个等待者的短事务相撞（碰撞时别的会话正在跑的是 `SELECT … FOR UPDATE`、取租约的 `UPDATE`、`commit`、`begin`，都是几毫秒的），其余的都拿到了两行。测试改为：续期调用打开期间每 20 毫秒探一次、共 300 毫秒，**至少一次拿到两行才算通过**（持有整个调用期间的锁不可能拿到）；再断言没有任何会话让事务开着超过 250 毫秒（`pg_stat_activity` 里 `idle in transaction`）。拿掉的控制：续期时在另一个连接上锁住持有者的行直到调用返回：两条断言都失败（15 次探针全部相撞；一个会话开着事务超过 250 毫秒）。改后 `-count=200 -race` 0 次失败（改前同样的 200 次也是 0 次：单次探针的碰撞率低，在 CI 的负载下才会冒出来）。
+
+## 51. D102–D107：删除会话与主体擦除（H6，2026-12-02，契约 1.15.0）
+
+设计在 `docs/adr/h6-erasure-design.md`（第二版，经对照代码的设计审查）。本节是 HOST 一侧的决定。除第 6.2 节、第 9 节外，其余是"决策人委托维护方决定"；第 6.2 节（CMI 的"我的记忆"删除改成真正擦除）与第 9 节（管理问责记录作为问责记录保留、设保留期、只清自由文字）是**决策人 2026-12-02 裁定**。
+
+对设计里引用的代码位置逐条核对过：`runs.go` 的 `Claim`、`CancelRun`、`owned()`、子会话的 `INSERT INTO threads`、`policy.go` 的 `tokensLastDay`、`harness.go` 的 `complete`/`remember`、`api.go` 的 `stream()`、`tracing.go` 的 `HTTPMiddleware`、`knowledge.go` 与 `harness.go` 里写 `packageId` 的三处都在，行号随后来的改动有位移，所指的代码与设计所述一致。
+
+| # | 决策 | 理由 |
+|---|---|---|
+| D102 | **墓碑与屏障（迁移 0018）。** `threads` 与 `runs` 增 `erased_at`、`erased_kind`（`deleted` 成员自己删、`erased` 主体擦除）、`erased_by`，`threads` 还有 `purged_at`；`runs.input`、`idempotency_key`、`request_sha256` 去掉 NOT NULL。屏障在**一个事务**里：先锁根线程、再按深度锁整棵运行树（`parent_run_id` 递归，取不动点，子运行创建要先锁父运行，所以不会漏）、再锁子线程与孙线程；运行置终态（不是终态的置 `CANCELED`、`failure_code = ERASED`）、`fencing_epoch` 加一、清租约、所有封存凭证与票据、`input`、`idempotency_key`、请求摘要、`failure_message`、`trace_id`、`traceparent`、`execution_ref`、`context_package_id`；等待确认的工具调用一律拒绝；写线程墓碑（B 时 `owner` 换成 `[erased]`）。**`run_steps` 整表保留**（只有提供方、模型、token 数、耗时），所以删除会话退不回配额。`owned()` 找不到运行时返回 `ErrFenced`（以前是 NOT_FOUND）；`CancelRequested` 同；`ExpireConfirmations` 遇到刚被擦除的运行跳过。 | 设计 5.1、第 10 节前三行 |
+| D103 | **隐藏用 RESTRICTIVE 行级策略，不改约 49 处查询。** `runs`、`threads` 上给 `idp_host_app` 加 `AS RESTRICTIVE ... USING (erased_at IS NULL)`：应用角色读不到墓碑、worker 的认领找不到、也无法写或清 `erased_at`（检查条件同样作用于新行）。应用角色要知道"这个 id 烧掉了"（410 与 404 之分）只能经两个视图 `thread_tombstones`、`run_tombstones`（以架构属主身份运行，自己按事务的租户过滤，只露出 id 与——仅对成员自己的删除——属主）。**线程 id 永远烧掉**：创建、重放、续读、AG-UI、A2A 点名墓碑线程一律 410（`threadGone` 在 `CreateRun`、`CreateThread`、`FindReplay`、`FindReplayRaw`、`Preflight` 各查一次，层层设防，事先检查而不是靠唯一键冲突，因为冲突会使事务中止）；读（GET、事件 JSON、工具调用、子运行、A2A `tasks/get`、取消、决定）一律 404，与别的租户、别人的、不存在的同一个正文。事件流：打开时运行是墓碑且属于调用者自己的删除是 410，流进行中发现被删除就发 `RUN_ERROR`（code `ERASED`）并关闭。`DELETE /v1/threads/{id}`：只删调用者自己的线程树（管理员也一样），子运行的线程不能单独删（404），已删的再删是 204（并补做未完成的净化）。 | 设计 5.1、5.2、第 10 节 |
+| D104 | **擦除数据库角色与净化。** 新的 NOLOGIN 角色 `idp_host_eraser`（登录用 `idp-host ensure-eraser-login`，进程用 `IDP_ERASER_DATABASE_URL`）：能删消息、事件、工具调用、来源、引用计数、会话，能改 `runs`、`threads`、审计与评测的自由文字；应用角色仍然不能删 `run_events`、`audit_events`（测试断言）。屏障提交后净化：删整棵树的 `thread_messages`、`run_events`、`tool_calls`、`run_sources`、`citation_known`、`citation_counters`，线程标 `purged_at`；中途崩溃由后台 `Eraser.Run` 按 `thread_deletions` 补做。 | S1 |
+| D105 | **统一的擦除接口（形状与 CMI 一致）。** `POST /api/v1/erasures {subject, reason}`（角色 `host-eraser`，管理员与成员都不行）：必须带 `Idempotency-Key`；按（租户，主体）幂等——唯一部分索引 `erasures_one_per_subject`（状态为 awaiting_approval、pending、verified），已有就 200 返回它，新建 201（`awaiting_approval`），没有内容可擦也一样会走到 `verified`，没有 404；同一个键用于别的主体是 409；请求人就是主体是 409。`POST .../approve` 必须是另一位擦除员（同一人 409，主体本人 409，重复批准返回原记录）。`GET .../{id}` 返回 `{erasureId, status, domains, requestedBy, approvedBy, reasonDigest, attempts, createdAt, updatedAt}`，别的租户 404。**记录本身是保留的处理记录**：主体只以租户密钥下的 HMAC-SHA256 保存（主密钥 `IDP_HOST_ERASURE_KEY` 按租户派生出 HMAC 密钥与封存密钥；同一主体在两个租户里的 HMAC 无关）；理由只存 SHA-256；`subject_sealed`（封存的主体，批准后的步骤要用）在 `verified` 或 `failed` 时清空。域：`conversations`、`sessions`、`credentials`、`tool_decisions`、`accountability`、`cmi_redactions`、`verification`。每一步幂等：每次推进都对主体名下**重新**过屏障与净化（擦除开始后才创建的会话也会被捉到）。**验证**：对架构里每张表（除下面声明的）扫主体 id 与这次擦除的墓碑的运行 id、线程 id（墓碑保留的键列除外：`runs.id/thread_id/parent_run_id`、`threads.id`、`run_steps.run_id`），有残留则 `failed` 并列出表名；评测运行不在内。后台 `Eraser.Run` 每 2 秒扫一遍，租约防多副本重复做。 | 设计第 3 节、5.3 |
+| D106 | **持久外发队列 `cmi_redaction_outbox`。** 屏障的同一事务里收集整棵树的包 id（运行事件里 `context.resolved`、`context.package`、`context.stale` 的 `packageId` 与 `refreshedPackageId`，加 `runs.context_package_id`）与每个运行的 `run:<id>`，写入队列（每行至多 200 个 id）；**每批写两行**：立即一行，`Settle`（缺省 60 秒）后再一行，盖住屏障时正在途中的记忆写入。后台带重试（退避 5 秒起翻倍至 5 分钟）调 `POST /internal/v1/hosts/redactions {packageIds, runRefs}`，凭据是 HOST 自己的 CMI 服务凭据；任何非 2xx、结果里有 `failed` 都重试；送达后**抹掉**行里的 id。主体擦除时刷新令牌的封存副本进同一张表（`kind = revoke`），后台向授权服务器按 RFC 7009 注销（`Exchanger.Revoke`，端点缺省把令牌端点的 `/token` 换成 `/revoke`，可配 `RevocationEndpoint`），送达后抹掉。成员删除自己的会话**不**注销令牌（同一个登录会话还在用）。队列不依赖浏览器；重启后接着送。`remember` 守卫：`Exchange.Skip` 在写记忆与学事实的**每次尝试之前**问存储运行是否已被擦除（`Store.RunErased`），是则不发（结果 `skipped_erased`）。 | 设计 5.2、M5、M6、第 10 节 |
+| D107 | **日志与追踪（5.4）与问责记录（9）。** 服务端追踪跨度从一开始就以路由模板命名（未匹配的请求叫 `METHOD (unmatched)`，不含路径）；`RPCError.Error()` 与 `sanitize` 只留错误码与消息长度（模型看的工具错误 `toolCallError` 仍给它网关的原话，那是线程内容、擦除时清）；模型提供方在流里报的错误不再原样写日志（`detail_bytes` 代替 `detail`，改了 D50 的"原话进主机日志"，对应测试 `TestTheProvidersWordsReachNoLog`）；续期失败的 `failure_message` 不带授权服务器的原话。**问责记录保留**（决策人 2026-12-02 裁定）：`agents`、`agent_releases`、`skills`、`skill_releases`、`tenant_policies`、`evaluations`、`audit_events` 与评测运行（`purpose = evaluation`）作为问责记录保留，由保留期规则（运维，RUNBOOK）管；擦除只清其中该主体的自由文字（审计里驳回理由与 `policy.set` 的细节、评测结果里的 `reason`）；验证明确不扫它们。A2A 对端发起的运行属于对端的服务主体，按设计列为外部副本（RUNBOOK），本次未新增 `act` 字段。契约 `idp.telos.host` **1.15.0**（只增不改）：新定义 `Erasure`、`ErasureDomain`；新路由 `DELETE /v1/threads/{id}`、`/api/v1/erasures*`；新状态 410。 | 设计 5.4、第 9 节 |
+
+**验证与已知限制。**CMI 的 `redactions` 响应形状按"每个 id 一个结果、`status` 为 `failed` 视为失败"实现，已在设计文件里追加记注。主体 id 的子串扫描对很短的主体 id 会误报（验证失败，列出表名，不会漏报）。日志里还有若干处写主体（如 `token exchange failed` 的 `subject`），本次不动，列给 X1。擦除后同一主体的再次请求返回已 `verified` 的那条（唯一索引），失败的可以重新请求。
+
+**移除行（D102–D107）——每一行都跑过：拿掉控制，指定的测试变红。**
+
+| 行为 | 移除 | 测试（变红的） |
+|---|---|---|
+| 应用角色看不到墓碑、不能复活 | 去掉 `runs` 上的 RESTRICTIVE 策略 | `TestH6TheServiceRoleCannotDeleteAndTheEraserCan`、`TestH6DeleteThreadLeavesAnInvisiblePermanentTombstone`、`TestH6TheTreeIsErasedWithTheRoot` |
+| 屏障后 worker 的写入被围栏挡住 | `owned()` 不把 NOT_FOUND 换成 `ErrFenced` | `TestH6TheBarrierFencesTheRunLifecycle` |
+| 续读已删运行是 410 | `stream()` 不查墓碑 | `TestH6DeleteThreadLeavesAnInvisiblePermanentTombstone` |
+| 打开的流收到结束事件 | 不发 `RUN_ERROR`/`ERASED`（只是返回） | `TestH6AnOpenStreamEndsWhenTheThreadIsDeleted` |
+| `POST /v1/threads` 烧掉的 id 是 410 | `CreateThread` 不查墓碑 | `TestH6DeleteThreadLeavesAnInvisiblePermanentTombstone` |
+| 外发第二次（沉淀后）送达 | 只写一行 | `TestH6TheOutboxSurvivesARestartAndRetriesTheCMI` |
+| 送达后抹掉 id | 不抹 | 同上 |
+| 自擦除 409 | 去掉检查 | `TestH6ErasureLifecycle` |
+| 四眼（请求人不能批准） | 去掉检查 | `TestH6ErasureLifecycle` |
+| 会话标题删除 | 不删 `sessions` | `TestH6ErasureScanFindsNothingExceptTheDeclaredRecords` |
+| 来源净化 | 不删 `run_sources` | 同上（并 `TestH6DeleteThread…`） |
+| 消息净化 | 不删 `thread_messages` | `TestH6DeleteThreadLeavesAnInvisiblePermanentTombstone`、`TestH6ErasureScan…` |
+| 驳回理由的自由文字清掉 | 不清审计里的 `reason` | `TestH6ErasureScanFindsNothingExceptTheDeclaredRecords` |
+| 记忆写入每次尝试前守卫 | `Remember.Write` 不问 `Skip` | `TestRememberStopsAtTheFirstAttemptAfterTheRunWasErased` |
+| 守卫接到存储 | `exchange()` 不设 `Skip` | `TestRememberGuardIsWiredToTheStore` |
+| RPC 错误不含网关原话 | `Error()` 带 `Message` | `TestAnRPCErrorDoesNotPrintTheGatewaysWords`、`TestSanitizeKeepsTheCodeAndDropsTheWords` |
+| 跨度名不含路径 | 起跨度时用原始路径 | `TestServerSpansAreNamedByTheRouteTemplateAtEveryMoment` |
+| 提供方原话不进日志 | 日志写 `detail` | `TestTheProvidersWordsReachNoLog` |
+| 注销刷新令牌 | 去掉 `Revoke` | `TestRevokeSendsTheRefreshTokenToTheRevocationEndpoint`、`TestH6ErasureRevokesTheRefreshTokenAndClearsTheSealedCredentials` |
+| 配额不因删除退回 | 净化里删 `run_steps` | `TestH6DeleteThreadLeavesAnInvisiblePermanentTombstone`（用量数断言） |
+
+**没有单独变红的几行（说明，不是遗漏）：** `ExpireConfirmations` 对刚被擦除的运行跳过：列出待确认运行的查询本身已被策略过滤，只有"列出之后、加锁之前被擦除"的窄窗口会走到这个分支，无法确定性复现，保留为竞态防护；`CreateRun`、`Preflight`、`FindReplay*` 里的 `threadGone` 是层层设防，单独拿掉任何一层其余层仍使测试通过（任何一层都挡得住）。

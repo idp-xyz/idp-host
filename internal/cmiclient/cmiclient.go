@@ -242,3 +242,62 @@ func (c *Client) Verify(ctx context.Context, bearer, packageID string) (*Verific
 	}
 	return &out, nil
 }
+
+// MaxRedactionIDs is how many ids one redaction request carries (package ids and run refs together); the outbox splits longer lists.
+const MaxRedactionIDs = 200
+
+// Redact asks the CMI to redact what these context packages and these runs' memories hold (POST /internal/v1/hosts/redactions, H6 design
+// 6.1): bearer is the HOST's own service credential, packageIds the ids of the packages the conversation made, runRefs the
+// "run:<id>" provenance references of the memories it wrote. The CMI answers a result per id and the call is idempotent, so the outbox
+// repeats it until it succeeds: any non-2xx answer, and a result that says failed, is an error.
+func (c *Client) Redact(ctx context.Context, bearer string, packageIDs, runRefs []string) error {
+	if len(packageIDs)+len(runRefs) == 0 {
+		return nil
+	}
+	body, err := json.Marshal(map[string]any{"packageIds": nz(packageIDs), "runRefs": nz(runRefs)})
+	if err != nil {
+		return err
+	}
+	timeout := c.Timeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodPost, c.Endpoint+"/internal/v1/hosts/redactions", bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrCMI, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return fmt.Errorf("%w: unreachable", ErrCMI)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode/100 != 2 {
+		return fmt.Errorf("%w answered HTTP %d", ErrCMI, resp.StatusCode)
+	}
+	var out struct {
+		Results []struct {
+			Status string `json:"status"`
+		} `json:"results"`
+	}
+	if json.Unmarshal(raw, &out) == nil {
+		for _, r := range out.Results {
+			if r.Status == "failed" {
+				return fmt.Errorf("%w: a redaction failed", ErrCMI)
+			}
+		}
+	}
+	return nil
+}
+
+func nz(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}

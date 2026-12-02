@@ -5,12 +5,16 @@
 //	idp-host migrate                          apply schema migrations (owner connection)
 //	idp-host ensure-login USER                create/update a login role in idp_host_app;
 //	                                          password from IDP_APP_DB_PASSWORD[_FILE]
+//	idp-host ensure-eraser-login USER         create/update the erasure login (member of idp_host_eraser, H6);
+//	                                          password from IDP_ERASER_DB_PASSWORD[_FILE]
 //	idp-host seed-tenant SLUG [ID]            create a tenant, print TENANT_ID=<id>
 //	idp-host dev-token TENANT SUBJECT ROLE..  print a development token (dev mode only)
 //	idp-host new-key                          print a random credential key (hex)
 //
 // Environment:
 //
+//	IDP_ERASER_DATABASE_URL      erasure connection (a member of idp_host_eraser; H6): conversation deletion and subject erasure; off when unset
+//	IDP_HOST_ERASURE_KEY[_FILE]  32-byte key (64 hex chars) the erasure records' HMAC and sealed subject are derived from, per tenant
 //	IDP_DATABASE_URL             service connection (a member of idp_host_app, never a superuser)
 //	IDP_MIGRATION_DATABASE_URL   schema owner connection (migrate, ensure-login, seed-tenant)
 //	IDP_HOST_LISTEN              default 127.0.0.1:8450
@@ -119,6 +123,12 @@ func main() {
 			break
 		}
 		err = postgres.EnsureLogin(context.Background(), env("IDP_MIGRATION_DATABASE_URL", ""), os.Args[2], secret("IDP_APP_DB_PASSWORD"))
+	case "ensure-eraser-login":
+		if len(os.Args) < 3 {
+			err = errors.New("usage: idp-host ensure-eraser-login USER")
+			break
+		}
+		err = postgres.EnsureEraserLogin(context.Background(), env("IDP_MIGRATION_DATABASE_URL", ""), os.Args[2], secret("IDP_ERASER_DB_PASSWORD"))
 	case "seed-tenant":
 		if len(os.Args) < 3 {
 			err = errors.New("usage: idp-host seed-tenant SLUG [ID]")
@@ -484,6 +494,61 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 			rw.Tracer, rw.TraceProviders = tp.Tracer("idp-host/api"), traceProviders
 		}
 		srvAPI.Rewriter = rw
+	}
+	if url := env("IDP_ERASER_DATABASE_URL", ""); url != "" { // H6: deletion and erasure run under their own database role
+		var keys *postgres.ErasureKeys
+		if k := secret("IDP_HOST_ERASURE_KEY"); k != "" {
+			raw, err := hex.DecodeString(k)
+			if err != nil {
+				return errors.New("IDP_HOST_ERASURE_KEY must be 64 hex characters")
+			}
+			if keys, err = postgres.NewErasureKeys(raw); err != nil {
+				return err
+			}
+		}
+		er, err := postgres.OpenEraser(ctx, url, box, keys)
+		if err != nil {
+			return err
+		}
+		defer er.Close()
+		er.Log = log
+		if cmiClient != nil {
+			er.Redact = func(ctx context.Context, pk, refs []string) error {
+				bearer := cmiKey
+				if cmiToken != nil {
+					t, err := cmiToken(ctx)
+					if err != nil {
+						return errors.New("the HOST's own CMI credential could not be obtained")
+					}
+					bearer = t
+				}
+				return cmiClient.Redact(ctx, bearer, pk, refs)
+			}
+		}
+		er.Revoke = func(ctx context.Context, kind, token string) error {
+			if kind == "cmi" {
+				if cmiAuth.Exchanger == nil {
+					return errors.New("no CMI delegation is configured")
+				}
+				return cmiAuth.Exchanger.Revoke(ctx, token)
+			}
+			var last error = errors.New("no session-bound gateway is configured")
+			for _, a := range gatewayAuth {
+				if a.Exchanger == nil || !a.Exchanger.SessionBound {
+					continue
+				}
+				if last = a.Exchanger.Revoke(ctx, token); last == nil {
+					return nil
+				}
+			}
+			return last
+		}
+		srvAPI.Eraser = er
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			er.Run(wctx, 2*time.Second)
+		}()
 	}
 	srv := &http.Server{Addr: env("IDP_HOST_LISTEN", "127.0.0.1:8450"), Handler: observability.HTTPMiddleware(tp, "idp-host/api", srvAPI.Handler()),
 		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 0, IdleTimeout: 120 * time.Second}

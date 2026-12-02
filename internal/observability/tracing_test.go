@@ -200,3 +200,53 @@ func TestHTTPMiddlewareNamesSpansAfterTheRouteAndRecordsStatus(t *testing.T) {
 		t.Fatalf("5xx not marked: %v", byName["GET /boom"].Status)
 	}
 }
+
+// H6 (design 5.4): a server span is named by the route template from the moment it starts, never by the raw path (which carries run and
+// thread ids); a request no route matches gets a name without the path. A processor sees the name at start, so the test looks there too.
+type startNames struct{ names []string }
+
+func (s *startNames) OnStart(_ context.Context, sp sdktrace.ReadWriteSpan) {
+	s.names = append(s.names, sp.Name())
+}
+func (s *startNames) OnEnd(sdktrace.ReadOnlySpan)      {}
+func (s *startNames) Shutdown(context.Context) error   { return nil }
+func (s *startNames) ForceFlush(context.Context) error { return nil }
+
+func TestServerSpansAreNamedByTheRouteTemplateAtEveryMoment(t *testing.T) {
+	exp := tracetest.NewInMemoryExporter()
+	starts := &startNames{}
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp), sdktrace.WithSpanProcessor(starts))
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/runs/{id}", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })
+	srv := httptest.NewServer(HTTPMiddleware(tp, "test", mux))
+	defer srv.Close()
+	for _, p := range []string{"/v1/runs/run_SECRET-1234", "/no/route/for/thr_SECRET-99"} {
+		resp, err := srv.Client().Get(srv.URL + p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	var all []string
+	all = append(all, starts.names...)
+	for _, s := range exp.GetSpans() {
+		all = append(all, s.Name)
+		for _, a := range s.Attributes {
+			all = append(all, a.Value.Emit())
+		}
+	}
+	for _, n := range all {
+		if strings.Contains(n, "SECRET") {
+			t.Errorf("a span name or attribute carries the raw path: %q", n)
+		}
+	}
+	found := false
+	for _, s := range exp.GetSpans() {
+		if s.Name == "GET /v1/runs/{id}" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("the route-template span is missing: %v", all)
+	}
+}

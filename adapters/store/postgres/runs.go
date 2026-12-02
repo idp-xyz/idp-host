@@ -146,6 +146,9 @@ func (s *Store) CreateRun(ctx context.Context, tenant string, in CreateRunInput)
 				if !errors.As(err, &se) || se.Code != "NOT_FOUND" {
 					return err
 				}
+				if err := threadGone(ctx, tx, threadID); err != nil { // H6: an id that was deleted is burnt
+					return err
+				}
 				if _, err := tx.Exec(ctx, `INSERT INTO threads (tenant_id, id, owner, agent_id) VALUES ($1, $2, $3, $4)`, tenant, threadID, in.Owner, a.ID); err != nil {
 					if isUniqueViolation(err) {
 						return errRetry // a concurrent request created the thread; the retry locks it
@@ -682,6 +685,9 @@ func (s *Store) Claim(ctx context.Context, workerID string, lease time.Duration)
 func (s *Store) owned(ctx context.Context, tx pgx.Tx, c *run.Claim) (*run.Run, error) {
 	r, err := scanRun(tx.QueryRow(ctx, `SELECT `+runCols+` FROM runs WHERE id = $1 FOR UPDATE`, c.RunID))
 	if err != nil {
+		if se := new(Error); errors.As(err, &se) && se.Code == "NOT_FOUND" {
+			return nil, run.ErrFenced // H6: an erased run is invisible to this role; a claim on it is a lost claim, like any other
+		}
 		return nil, err
 	}
 	if r.Status != run.StatusRunning || r.FencingEpoch != c.Epoch || r.LeaseOwner != c.WorkerID || !r.LeaseUntil.After(s.now()) {
@@ -711,6 +717,9 @@ func (s *Store) CancelRequested(ctx context.Context, c *run.Claim) (bool, error)
 		var until *time.Time
 		if err := tx.QueryRow(ctx, `SELECT status, fencing_epoch, coalesce(lease_owner, ''), lease_until, cancel_requested FROM runs WHERE id = $1`, c.RunID).
 			Scan(&status, &epoch, &owner, &until, &requested); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return run.ErrFenced // erased (H6)
+			}
 			return err
 		}
 		if status != run.StatusRunning || epoch != c.Epoch || owner != c.WorkerID || until == nil || !until.After(s.now()) {
@@ -1448,6 +1457,9 @@ func (s *Store) ExpireConfirmations(ctx context.Context) (int, error) {
 	for _, w := range waiting {
 		err := s.InTenant(ctx, w.tenant, func(tx pgx.Tx) error {
 			r, err := scanRun(tx.QueryRow(ctx, `SELECT `+runCols+` FROM runs WHERE id = $1 FOR UPDATE`, w.id))
+			if se := new(Error); errors.As(err, &se) && se.Code == "NOT_FOUND" {
+				return nil // erased since it was listed (H6)
+			}
 			if err != nil || r.Status != run.StatusAwaitingInput {
 				return err
 			}

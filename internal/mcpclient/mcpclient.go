@@ -87,7 +87,13 @@ type RPCError struct {
 }
 
 // Error implements error.
-func (e *RPCError) Error() string { return fmt.Sprintf("MCP error %d: %s", e.Code, e.Message) }
+//
+// H6 (design 5.4): the message is the gateway's words and can quote what the member asked, so Error() - which is what reaches logs and
+// failure messages - carries the code and the length only. The text stays in Message for the one reader that needs it (the model's
+// tool error, harness.toolCallError).
+func (e *RPCError) Error() string {
+	return fmt.Sprintf("MCP error %d (%d bytes of message withheld)", e.Code, len(e.Message))
+}
 
 // HTTPError is a non-200 answer without a JSON-RPC body (401, 403, 5xx).
 type HTTPError struct{ Status int }

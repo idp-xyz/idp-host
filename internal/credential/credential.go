@@ -68,7 +68,10 @@ type Exchanger struct {
 	// SessionBound asks for a refresh token bound to the user's session alongside the delegated token (D38), so that
 	// a run can renew its credential until the user signs out or the session reaches its limits.
 	SessionBound bool
-	HTTP         *http.Client
+	// RevocationEndpoint is the RFC 7009 endpoint a refresh token is revoked at (H6); empty: the token endpoint with a trailing /token
+	// replaced by /revoke.
+	RevocationEndpoint string
+	HTTP               *http.Client
 }
 
 // Token is an exchanged token.
@@ -229,4 +232,50 @@ func (s *Service) Token(ctx context.Context) (string, error) {
 	}
 	s.tok = tok
 	return tok.AccessToken, nil
+}
+
+// revocationURL is where Revoke posts: the configured endpoint, else the token endpoint with a trailing /token replaced by /revoke
+// (Keycloak's layout); "" when neither applies.
+func (e *Exchanger) revocationURL() string {
+	if e.RevocationEndpoint != "" {
+		return e.RevocationEndpoint
+	}
+	if strings.HasSuffix(e.TokenEndpoint, "/token") {
+		return strings.TrimSuffix(e.TokenEndpoint, "token") + "revoke"
+	}
+	return ""
+}
+
+// Revoke revokes a refresh token at the authorization server (RFC 7009), with the client's own credentials: the end of a subject's erasure
+// (H6 design 5.3, M10) so that a token the HOST held cannot be used any more. An empty token is nothing to revoke. RFC 7009 answers 200
+// for a token it does not know, so that is success too; any other answer is an error for the caller to retry. The token is never in the
+// error.
+func (e *Exchanger) Revoke(ctx context.Context, refreshToken string) error {
+	if refreshToken == "" {
+		return nil
+	}
+	endpoint := e.revocationURL()
+	if endpoint == "" {
+		return errors.New("no revocation endpoint is configured for this authorization server")
+	}
+	form := url.Values{}
+	form.Set("token", refreshToken)
+	form.Set("token_type_hint", "refresh_token")
+	form.Set("client_id", e.ClientID)
+	form.Set("client_secret", e.ClientSecret)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := e.HTTP.Do(req)
+	if err != nil {
+		return errors.New("revocation endpoint unreachable")
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode/100 != 2 {
+		return fmt.Errorf("revocation refused (HTTP %d)", resp.StatusCode)
+	}
+	return nil
 }

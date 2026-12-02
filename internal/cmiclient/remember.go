@@ -19,12 +19,13 @@ import (
 
 // Outcomes of one remember attempt, as counted in idp_host_memory_writes_total{outcome}.
 const (
-	OutcomeWritten    = "written"       // the CMI recorded it (201)
-	OutcomeReplayed   = "replayed"      // the CMI already had it (200 replay or 409): success
-	OutcomeRejected   = "rejected"      // a 4xx other than 409/429: not retried (missing role or source, 422, ...)
-	OutcomeFailed     = "failed"        // unreachable or 5xx on every attempt
-	OutcomeAuthFailed = "auth_failed"   // the writer credential could not be obtained
-	OutcomeNoToken    = "no_credential" // delegation without a subject token to exchange
+	OutcomeWritten       = "written"        // the CMI recorded it (201)
+	OutcomeReplayed      = "replayed"       // the CMI already had it (200 replay or 409): success
+	OutcomeRejected      = "rejected"       // a 4xx other than 409/429: not retried (missing role or source, 422, ...)
+	OutcomeFailed        = "failed"         // unreachable or 5xx on every attempt
+	OutcomeAuthFailed    = "auth_failed"    // the writer credential could not be obtained
+	OutcomeNoToken       = "no_credential"  // delegation without a subject token to exchange
+	OutcomeSkippedErased = "skipped_erased" // the run was erased (H6) before the attempt: nothing was sent
 )
 
 // Remember appends one episodic memory per completed run (ADR-0001 D33). Auth is the WRITER
@@ -58,6 +59,8 @@ type Exchange struct {
 	RunID, ThreadID, Agent, Subject string
 	Message, Answer                 string
 	At                              time.Time
+	// Skip, when set, is asked before every attempt: true means the run was erased (H6) and nothing is sent.
+	Skip func(context.Context) bool
 }
 
 // Scope, Provenance and Validity are the parts of the CMI MemoryRecord the HOST writes.
@@ -157,6 +160,9 @@ func (r *Remember) Write(ctx context.Context, x Exchange, subjectToken func(cont
 				return OutcomeFailed, ctx.Err()
 			case <-time.After(backoff << (i - 1)):
 			}
+		}
+		if x.Skip != nil && x.Skip(ctx) {
+			return OutcomeSkippedErased, nil // H6: the run was erased since: nothing is sent, and what an earlier attempt sent is redacted by run ref
 		}
 		b := bearer
 		if r.Exchanger == nil {
@@ -327,6 +333,9 @@ func (r *Remember) Learn(ctx context.Context, x Exchange, subjectToken func(cont
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
+	if x.Skip != nil && x.Skip(ctx) {
+		return []string{OutcomeSkippedErased}, nil
+	}
 	bearer, outcome, err := r.acquire(ctx, subjectToken)
 	if err != nil {
 		return []string{outcome}, err
@@ -355,7 +364,7 @@ func (r *Remember) Learn(ctx context.Context, x Exchange, subjectToken func(cont
 			outcomes = append(outcomes, OutcomeRejected)
 			continue
 		}
-		o, err := r.postFact(ctx, attempts, backoff, timeout, bearer, "host-fact-"+x.RunID+"-"+f.Key, body)
+		o, err := r.postFact(ctx, x.Skip, attempts, backoff, timeout, bearer, "host-fact-"+x.RunID+"-"+f.Key, body)
 		outcomes = append(outcomes, o)
 		if err != nil {
 			lastErr = err
@@ -371,7 +380,7 @@ func (r *Remember) maxChars() int {
 	return 1500
 }
 
-func (r *Remember) postFact(ctx context.Context, attempts int, backoff, timeout time.Duration, bearer, key string, body []byte) (string, error) {
+func (r *Remember) postFact(ctx context.Context, skip func(context.Context) bool, attempts int, backoff, timeout time.Duration, bearer, key string, body []byte) (string, error) {
 	var last error
 	for i := 0; i < attempts; i++ {
 		if i > 0 {
@@ -380,6 +389,9 @@ func (r *Remember) postFact(ctx context.Context, attempts int, backoff, timeout 
 				return OutcomeFailed, ctx.Err()
 			case <-time.After(backoff << (i - 1)):
 			}
+		}
+		if skip != nil && skip(ctx) {
+			return OutcomeSkippedErased, nil
 		}
 		tok, err := r.token(bearer)
 		if err != nil {

@@ -945,7 +945,7 @@ func (t *turn) bearerFor(force bool, refused string) (string, error) {
 			h.Log.Warn("renewing the delegated credential failed", "run", t.claim.RunID, "error", err)
 			return t.cred.AccessToken, nil
 		}
-		t.credErr = &run.Failure{Code: run.FailCredential, Message: "the delegated credential could not be renewed: " + err.Error()}
+		t.credErr = &run.Failure{Code: run.FailCredential, Message: "the delegated credential could not be renewed: " + sanitize(err)}
 		return "", t.credErr
 	}
 	if !hasRenewer {
@@ -964,6 +964,10 @@ func (t *turn) bearerFor(force bool, refused string) (string, error) {
 func (t *turn) toolCallError(err error) string {
 	msg := sanitize(err)
 	var rpc *mcpclient.RPCError
+	if errors.As(err, &rpc) {
+		// the model reads the gateway's message (it is how it corrects a call); it is stored with the thread, which erasure purges (H6)
+		msg = fmt.Sprintf("MCP error %d: %s", rpc.Code, rpc.Message)
+	}
 	if errors.As(err, &rpc) && rpc.Code == -32602 && len(rpc.Data) > 0 {
 		var d struct {
 			Reason string `json:"reason"`
@@ -1023,7 +1027,7 @@ func sanitize(err error) string {
 	var he *mcpclient.HTTPError
 	switch {
 	case errors.As(err, &rpc):
-		return fmt.Sprintf("MCP error %d: %s", rpc.Code, rpc.Message)
+		return rpc.Error() // H6: the code and the length of the gateway's message, not the message
 	case errors.As(err, &he):
 		return he.Error()
 	}
@@ -1789,7 +1793,18 @@ func (t *turn) exchange() (cmiclient.Exchange, bool) {
 	if t.h.Now != nil {
 		now = t.h.Now
 	}
-	return cmiclient.Exchange{RunID: run.ID, ThreadID: run.ThreadID, Agent: t.rc.Release.AgentName, Subject: run.Owner, Message: user, Answer: last.Content, At: now()}, true
+	x := cmiclient.Exchange{RunID: run.ID, ThreadID: run.ThreadID, Agent: t.rc.Release.AgentName, Subject: run.Owner, Message: user, Answer: last.Content, At: now()}
+	// H6 (design 5.2): before every attempt the write asks whether the run was erased since (its conversation deleted, its subject erased)
+	if g, ok := t.h.Store.(interface {
+		RunErased(ctx context.Context, tenant, runID string) (bool, error)
+	}); ok {
+		tenant := t.claim.TenantID
+		x.Skip = func(ctx context.Context) bool {
+			erased, err := g.RunErased(ctx, tenant, run.ID)
+			return err == nil && erased
+		}
+	}
+	return x, true
 }
 
 // remember writes the memory off the run's path: a goroutine with its own deadline, so the stream's
@@ -1983,9 +1998,9 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 				}
 			}
 			if me.Detail != "" {
-				// D50: what the provider said is for the operator and goes to the host log only; the event says that there is
-				// something to look for, never what it is (the run's owner reads the event stream)
-				h.Log.Warn("model call failed", "run", t.claim.RunID, "step", step, "attempt", attempt, "provider", ref.Provider, "model", ref.Model, "code", st.ErrorCode, "detail", me.Detail)
+				// D50 as changed by H6 (design 5.4): what the provider said is provider-controlled text that can quote the member's content, and a
+				// log is a copy nobody can erase from; the log says that it said something, and how much, never what
+				h.Log.Warn("model call failed", "run", t.claim.RunID, "step", step, "attempt", attempt, "provider", ref.Provider, "model", ref.Model, "code", st.ErrorCode, "detail_bytes", len(me.Detail))
 			}
 			// what happens after this attempt (D45, D56): "retry" the same candidate, the "next_candidate", or "stop" the step
 			action, wait := "retry", time.Duration(0)
