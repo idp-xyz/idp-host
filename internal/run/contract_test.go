@@ -31,7 +31,7 @@ var update = flag.Bool("update", false, "regenerate api/contracts/examples.json 
 
 const (
 	contractDir = "../../api/contracts"
-	contractID  = "urn:idp:telos:host:1.13.0"
+	contractID  = "urn:idp:telos:host:1.14.0"
 )
 
 type noLoader struct{}
@@ -171,7 +171,9 @@ func exampleRuns(releaseID, digest string) []run.Run {
 					SHA256: "5d41402abc4b2a76b9719d911017c592a1b2c3d4e5f60718293a4b5c6d7e8f90", Cited: true},
 				{N: 3, Title: "Duty rates, chapter 84", URL: "https://tariff.example/hs/84", WebN: 9},
 				{N: 4, Title: "报关单填写规范", URL: "https://customs.example.cn/guide?id=5", FetchedAt: "2026-11-03T13:41:30Z", WebN: 12, SHA256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}},
-			KnowledgeSources:    []run.KnowledgeSource{{N: 1, Title: "Customs handbook", DocumentID: "doc-handbook-12", Where: "page 3; Clearance > Times", Source: "ops-handbook", Cited: true}},
+			KnowledgeSources: []run.KnowledgeSource{{N: 1, Title: "Customs handbook", DocumentID: "doc-handbook-12", Where: "page 3; Clearance > Times", Source: "ops-handbook", Cited: true,
+				Locator: &run.Locator{Headings: []string{"Clearance", "Times [2]"}, Page: 3}},
+				{N: 5, Title: "Rate sheet", DocumentID: "doc-rates-3", Where: "sheet Q3 A12:F40", Source: "ops-handbook", Locator: &run.Locator{Sheet: "Q3", Range: "A12:F40"}}},
 			UnlistedCitations:   []int{5},
 			UnverifiedCitations: []int{8}},
 		{ID: "run_01JD7Q3Z8M8T0G3C6N4V9S2A1D", ThreadID: "thr-ops-43", AgentID: "9e8d7c6b-0000-4000-8000-000000000002", ReleaseID: releaseID, ReleaseDigest: digest, Owner: "carol",
@@ -246,7 +248,7 @@ func buildExamples(t *testing.T) []byte {
 		add("RunOptions", o)
 	}
 	b, err := json.MarshalIndent(examplesFile{
-		Description: "idp.telos.host 1.13.0 的示例：每一个都是 idp-host 实际产出或原样接受的文档（AgentRelease 经 agent.Seal 密封，AgentRun 是 API 返回的运行记录，RunOptions 经 run.ParseOptions 解析后原样往返）。",
+		Description: "idp.telos.host 1.14.0 的示例：每一个都是 idp-host 实际产出或原样接受的文档（AgentRelease 经 agent.Seal 密封，AgentRun 是 API 返回的运行记录，RunOptions 经 run.ParseOptions 解析后原样往返）。",
 		GeneratedBy: "go test ./internal/run -run TestContract -update",
 		Examples:    out,
 	}, "", "  ")
@@ -341,7 +343,8 @@ func TestContractFieldsMatchGo(t *testing.T) {
 	defs := k.raw["$defs"].(map[string]any)
 	strs := func(v any) []string {
 		var out []string
-		for _, x := range v.([]any) {
+		list, _ := v.([]any) // a definition with no required fields has no required (SourceLocator)
+		for _, x := range list {
 			out = append(out, x.(string))
 		}
 		sort.Strings(out)
@@ -361,7 +364,7 @@ func TestContractFieldsMatchGo(t *testing.T) {
 		"RunOptions": run.Options{}, "SubagentRef": agent.SubagentRef{}, "EmbeddedSubagent": agent.EmbeddedSubagent{}, "SkillMerge": agent.SkillMerge{}, "Resource": agent.Resource{},
 		"Guards": agent.Guards{}, "InputGuard": agent.InputGuard{}, "OutputGuard": agent.OutputGuard{}, "Evaluation": agent.Evaluation{}, "EvalCase": agent.EvalCase{}, "Expectation": agent.Expectation{},
 		"Routing": agent.Routing{}, "Candidate": agent.Candidate{}, "A2ARef": agent.A2ARef{}, "ContextPolicy": agent.ContextPolicy{},
-		"FileAttachment": run.Attachment{}, "FileDelivery": run.Delivery{}, "RunSource": run.WebSource{}, "KnowledgeSource": run.KnowledgeSource{}}
+		"FileAttachment": run.Attachment{}, "FileDelivery": run.Delivery{}, "RunSource": run.WebSource{}, "KnowledgeSource": run.KnowledgeSource{}, "SourceLocator": run.Locator{}}
 	for def, zero := range closed {
 		d, ok := defs[def].(map[string]any)
 		if !ok {
@@ -727,5 +730,91 @@ func TestContractAcceptsKnowledgeSourcesAndTheLongestValuesTheHostRecords(t *tes
 		if err := k.validate("AgentRun", runWith(extra)); err == nil {
 			t.Errorf("%s: the schema accepts it", name)
 		}
+	}
+}
+
+// D101 (1.14.0): the locator is CMI's, bounded as CMI bounds a read request's; the event and the representation carry it; a 1.13.0-shaped run
+// (no locator) is still valid.
+func TestContractAcceptsAKnowledgeSourceLocatorAndRefusesWhatCMIWouldNot(t *testing.T) {
+	k := loadContract(t)
+	runWith := func(ks any) []byte {
+		raw, _ := json.Marshal(map[string]any{"runId": "run_1", "threadId": "thr_1", "agentId": "a", "releaseId": "r", "releaseDigest": "sha256:" + strings.Repeat("a", 64), "owner": "o",
+			"status": "COMPLETED", "stepCount": 1, "cancelRequested": false, "deadlineAt": "2026-11-03T13:10:00Z", "createdAt": "2026-11-03T13:00:00Z", "knowledgeSources": ks})
+		return raw
+	}
+	set := SourceSetForTest()
+	_, know := run.SplitSources(set.Items)
+	if know[0].Locator == nil || know[0].Locator.Headings[1] != "Times [2]" {
+		t.Fatalf("the representation carries the locator: %+v", know)
+	}
+	ev, _ := json.Marshal(set.Event()["knowledgeSources"])
+	var fromEvent []json.RawMessage
+	if err := json.Unmarshal(ev, &fromEvent); err != nil || len(fromEvent) != 2 || !strings.Contains(string(fromEvent[0]), `"locator"`) {
+		t.Fatalf("the event carries the locator: %s", ev)
+	}
+	for i, e := range fromEvent {
+		if err := k.validate("KnowledgeSource", e); err != nil {
+			t.Errorf("event entry %d: %v", i, err)
+		}
+	}
+	if err := k.validate("AgentRun", runWith(know)); err != nil {
+		t.Errorf("the representation: %v", err)
+	}
+	// a 1.13.0 run: no locator
+	if err := k.validate("AgentRun", runWith([]map[string]any{{"n": 1, "title": "t", "documentId": "d", "where": "page 3", "cited": true}})); err != nil {
+		t.Errorf("a 1.13.0-shaped run: %v", err)
+	}
+	long := strings.Repeat("h", 501)
+	many := make([]string, 17)
+	for i := range many {
+		many[i] = "h"
+	}
+	for name, loc := range map[string]map[string]any{
+		"a range that is not a range": {"range": "A1-B2"},
+		"page 0":                      {"page": 0},
+		"page past 2^30":              {"page": 1<<30 + 1},
+		"17 headings":                 {"headings": many},
+		"a heading of 501":            {"headings": []string{long}},
+		"an empty heading":            {"headings": []string{""}},
+		"a sheet of 501":              {"sheet": long},
+		"a table of 501":              {"table": long},
+		"an unknown field":            {"page": 1, "label": "x"},
+	} {
+		ks := []map[string]any{{"n": 1, "title": "t", "documentId": "d", "cited": false, "locator": loc}}
+		if err := k.validate("AgentRun", runWith(ks)); err == nil {
+			t.Errorf("%s: the schema accepts it", name)
+		}
+	}
+	max := map[string]any{"headings": func() []string {
+		h := make([]string, 16)
+		for i := range h {
+			h[i] = strings.Repeat("h", 500)
+		}
+		return h
+	}(), "page": 1 << 30, "slide": 1 << 30, "sheet": strings.Repeat("s", 500), "range": "AAA999:ZZZ999", "table": strings.Repeat("t", 500)}
+	if err := k.validate("AgentRun", runWith([]map[string]any{{"n": 1, "title": "t", "documentId": "d", "cited": false, "locator": max}})); err != nil {
+		t.Errorf("the largest locator CMI accepts: %v", err)
+	}
+}
+
+func SourceSetForTest() *run.SourceSet {
+	return &run.SourceSet{Items: []run.Source{
+		{N: 1, Kind: run.KindKnowledge, Title: "Customs handbook", DocumentID: "doc-handbook-12", Where: "page 3; Clearance > Times", Origin: "ops-handbook", Locator: &run.Locator{Headings: []string{"Clearance", "Times [2]"}, Page: 3}},
+		{N: 5, Kind: run.KindKnowledge, Title: "Rate sheet", DocumentID: "doc-rates-3", Where: "sheet Q3 A12:F40", Locator: &run.Locator{Sheet: "Q3", Range: "A12:F40"}}}}
+}
+
+// D101: merging the same passage again keeps the first locator and fills a missing one.
+func TestMergingAKnowledgeSourceKeepsTheFirstLocator(t *testing.T) {
+	var s run.SourceSet
+	a := run.Source{N: 1, Kind: run.KindKnowledge, Title: "t", DocumentID: "d", Where: "page 3"}
+	s.Merge(&run.SourceBatch{Items: []run.Source{a}})
+	b := a
+	b.Locator = &run.Locator{Page: 3}
+	s.Merge(&run.SourceBatch{Items: []run.Source{b}})
+	c := a
+	c.Locator = &run.Locator{Page: 4}
+	s.Merge(&run.SourceBatch{Items: []run.Source{c}})
+	if len(s.Items) != 1 || s.Items[0].Locator == nil || s.Items[0].Locator.Page != 3 || s.Conflicts != 0 {
+		t.Errorf("%+v", s)
 	}
 }

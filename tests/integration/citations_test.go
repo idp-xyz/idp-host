@@ -248,6 +248,13 @@ func TestSeveralChildrenNumberFromOneCounterAndCiteEachOthersAndTheirParentsNumb
 	if len(know) == 0 || len(srcs) != 4 {
 		t.Errorf("web sources and knowledge sources are two lists, with one numbering: %v / %v", srcs, know)
 	}
+	// D101: what the store gives back carries CMI's locator wherever there is a place in words
+	for _, k := range know {
+		m, _ := k.(map[string]any)
+		if _, hasWhere := m["where"]; hasWhere && m["locator"] == nil {
+			t.Errorf("a knowledge source with a place has no locator: %v", m)
+		}
+	}
 	// the model never read idp-web's own number: the pages of the web fixture are numbered 1..4 by idp-web, HOST numbers are above the knowledge ones
 	for _, s := range srcs {
 		if s["n"].(float64) < float64(first) {

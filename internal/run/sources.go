@@ -50,7 +50,9 @@ type Source struct {
 	Where      string `json:"where,omitempty"`
 	Origin     string `json:"source,omitempty"` // a knowledge source: the CMI source the document comes from
 	Digest     string `json:"digest,omitempty"` // a knowledge source: a digest of the passage's text, so that the same place with other text is another passage
-	Cited      bool   `json:"cited"`
+	// Locator (D101): a knowledge source: the CMI item's locator exactly as CMI returned it (never neutralised: the Workspace sends it back to CMI).
+	Locator *Locator `json:"locator,omitempty"`
+	Cited   bool     `json:"cited"`
 }
 
 // identity is what two records of one number must agree on to be the same source.
@@ -265,6 +267,9 @@ func (s *SourceSet) Merge(b *SourceBatch) {
 			}
 			if have.WebN == 0 {
 				have.WebN = in.WebN
+			}
+			if have.Locator == nil { // D101: the first locator stays; a passage first recorded without one (an old record) gets it
+				have.Locator = in.Locator
 			}
 			continue
 		}
@@ -482,12 +487,49 @@ type WebSource struct {
 
 // KnowledgeSource is a knowledge source as the representation shows it (contract KnowledgeSource): the passage's document and place.
 type KnowledgeSource struct {
-	N          int    `json:"n"`
-	Title      string `json:"title"`
-	DocumentID string `json:"documentId"`
-	Where      string `json:"where,omitempty"`
-	Source     string `json:"source,omitempty"`
-	Cited      bool   `json:"cited"`
+	N          int      `json:"n"`
+	Title      string   `json:"title"`
+	DocumentID string   `json:"documentId"`
+	Where      string   `json:"where,omitempty"`
+	Source     string   `json:"source,omitempty"`
+	Locator    *Locator `json:"locator,omitempty"` // D101: CMI's locator as returned; untrusted text, to be cleaned for display
+	Cited      bool     `json:"cited"`
+}
+
+// Locator is where in a document a knowledge passage sits, as idp-cmi's ContextItem.locator says (contract SourceLocator, 1.14.0, D101).
+type Locator struct {
+	Headings []string `json:"headings,omitempty"`
+	Page     int      `json:"page,omitempty"`
+	Slide    int      `json:"slide,omitempty"`
+	Sheet    string   `json:"sheet,omitempty"`
+	Range    string   `json:"range,omitempty"`
+	Table    string   `json:"table,omitempty"`
+}
+
+// Bounds of a locator, as idp-cmi bounds the locator of a read request (internal/context/read.go, contract 1.8.0): at most 16 headings of at
+// most 500 bytes each and not blank, a sheet or table of at most 500 bytes, a page or slide from 1 to 2^30, a range like A12:F40 (D101).
+const (
+	MaxLocatorHeadings = 16
+	MaxLocatorText     = 500
+	MaxLocatorNumber   = 1 << 30
+)
+
+var locatorRangeRE = regexp.MustCompile(`^[A-Z]{1,3}[0-9]+:[A-Z]{1,3}[0-9]+$`)
+
+// Valid reports whether the locator is one the HOST records: not empty, and within what CMI accepts. A locator that is not valid is not
+// recorded (the place in words, where, stays).
+func (l *Locator) Valid() bool {
+	if l == nil || l.Page < 0 || l.Slide < 0 || l.Page > MaxLocatorNumber || l.Slide > MaxLocatorNumber || len(l.Headings) > MaxLocatorHeadings ||
+		len(l.Sheet) > MaxLocatorText || len(l.Table) > MaxLocatorText || !utf8.ValidString(l.Sheet) || !utf8.ValidString(l.Table) ||
+		l.Range != "" && !locatorRangeRE.MatchString(l.Range) {
+		return false
+	}
+	for _, h := range l.Headings {
+		if strings.TrimSpace(h) == "" || len(h) > MaxLocatorText || !utf8.ValidString(h) {
+			return false
+		}
+	}
+	return len(l.Headings) > 0 || l.Page > 0 || l.Slide > 0 || l.Sheet != "" || l.Range != "" || l.Table != ""
 }
 
 // SplitSources divides a list of sources by kind for the representation: web sources keep the shape they always had, knowledge sources
@@ -496,7 +538,7 @@ func SplitSources(items []Source) (web []WebSource, knowledge []KnowledgeSource)
 	web, knowledge = []WebSource{}, []KnowledgeSource{}
 	for _, it := range items {
 		if it.Kind == KindKnowledge {
-			knowledge = append(knowledge, KnowledgeSource{N: it.N, Title: it.Title, DocumentID: it.DocumentID, Where: it.Where, Source: it.Origin, Cited: it.Cited})
+			knowledge = append(knowledge, KnowledgeSource{N: it.N, Title: it.Title, DocumentID: it.DocumentID, Where: it.Where, Source: it.Origin, Locator: it.Locator, Cited: it.Cited})
 		} else {
 			web = append(web, WebSource{N: it.N, Title: it.Title, URL: it.URL, FetchedAt: it.FetchedAt, SHA256: it.SHA256, WebN: it.WebN, Cited: it.Cited})
 		}

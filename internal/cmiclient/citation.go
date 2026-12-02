@@ -82,7 +82,15 @@ func KnowledgeSource(n int, it Item) (src run.Source, ok bool) {
 	if title == "" {
 		title = OneLine(it.Ref, run.MaxSourceText)
 	}
-	return run.Source{N: n, Kind: run.KindKnowledge, Title: title, DocumentID: it.ID, Where: OneLine(Where(it.Locator), 1000), Origin: OneLine(it.Source, 64), Digest: ExcerptDigest(it.Excerpt)}, true
+	src = run.Source{N: n, Kind: run.KindKnowledge, Title: title, DocumentID: it.ID, Where: OneLine(Where(it.Locator), 1000), Origin: OneLine(it.Source, 64), Digest: ExcerptDigest(it.Excerpt)}
+	// D101: CMI's locator as it came, never neutralised or cut (the Workspace sends it back to CMI); one that is not within CMI's bounds is
+	// not recorded and the place in words stays.
+	if l := (*run.Locator)(it.Locator); l.Valid() {
+		c := *l
+		c.Headings = append([]string(nil), l.Headings...)
+		src.Locator = &c
+	}
+	return src, true
 }
 
 // KnowledgeSources are the records of the knowledge items ContextFrom numbers first, first+1, ... (the items of kind knowledge, in

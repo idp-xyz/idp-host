@@ -1960,3 +1960,25 @@ KB8 之后发现的问题（D69-5 的"调查"）：知识条目的 `[n]` 由 HOS
 | D98 | **编号过的线程里，每个运行都编号。**线程的计数器给过号（`Context.ThreadNumbered`，从存储读），这个线程里的每个运行都按"编号的运行"算（`turn.numbering()`）：中和不可信结果、D49 核对，哪怕它的发布件已经没有知识工具与对外工具。**调用方自己的工具（前端工具）的结果**在编号的运行里同样中和（只改模型读到的，存的不变）。 | 评审：发布件丢了工具的后续运行里，工具结果的 `[2]` 就冒充了线程里的 `[2]`。 |
 | D99 | **契约的说明。**1.13.0 的 schema 描述写明语义变化：`n` 是 HOST 的线程编号，idp-web 的在 `webN`；`unverifiedCitations` 不含在线程别处有效的号；`unlistedCitations` 是有效但不在这个运行自己列表里的号。 | 复核。 |
 | D100 | **模型替身的流程（给平台验收）：**`web:`、`web-cite:`、`web-obey:` 的回答引用的是抓取结果头里 HOST 的编号（读第一个 `[n] 标题` 后跟 `address:` 的块头，没有则 1，新线程里仍是 1）；新增 `mixed: <q>` 与 `mixed-cite: <q>`（`knowledge__search`，再 `web_search`，再按 `ref` 抓第一个网页条目，答"Mixed: [K] [W] …"，`mixed-cite` 多一句 " Also [987]."）；新增 `fan: <A> ;; <B>`（一步里对每个 `;;` 段并行调一次 `agent__*` 工具，之后答"Fan: "加用 " | " 连起来的各个结果）。`tests/fixtures/fakemodel` 里各有单元测试。 | 平台验收需要。 |
+
+## 50. D101：知识来源带 CMI 的 locator（2026-12-02，决策人委托维护方决定，契约 1.14.0）
+
+Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 outline（`{locator, label}`）对上。`where` 是 HOST 拼的显示字符串（`cmiclient.Where`，经 `OneLine` 截断），`label` 在 CMI 里是另一种格式，跨仓库比字符串靠不住。
+
+| # | 决策（决策人委托维护方决定） | 理由 |
+|---|---|---|
+| D101 | **`knowledgeSources[]` 增可选的 `locator`，契约 1.14.0（只增不改）。**它是 CMI 条目的 locator 的原样（`headings`、`page`、`slide`、`sheet`、`range`、`table`），作为结构化数据记下，随 `AgentRun.knowledgeSources` 与事件 `idp.host/run.sources` 一起出（两处是同一个 `run.KnowledgeSource`）。schema 新定义 `SourceLocator`（闭合，至少一个字段），界限抄 CMI 对 `POST /v1/context/read` 的 locator 的校验（`idp-cmi/internal/context/read.go`；CMI 契约 1.8.0 的 schema 只写了形状与 `range` 的模式，没有长度上限）：至多 16 个标题、标题与工作表与表名至多 500 字节且标题不为空白、页与幻灯片 1 到 2^30、`range` 形如 `A12:F40`；schema 里长度按字符写（500 字符，比 CMI 的字节界限宽），HOST 按字节校验（比 schema 严）。HOST 在记之前校验（`run.Locator.Valid`），不合格（含全空、不是 UTF-8）的不记 locator，`where` 照旧。**中和（D72、D80）只对模型看到的文字：**记下的 locator 是 CMI 的原值，不中和、不截断（`Where` 的 `OneLine` 只作用于 `where`），因为 Workspace 要把它原样交回 CMI；含 `[2]` 的标题模型读到 `⟦2⟧`（D82 的 `turn.shown`、`restore` 照旧），记录里是 `[2]`。这些字符串是文档里的原文、不可信：Workspace 显示前要清洗，契约的描述写明。存储：来源存在 `run_sources.doc`（JSON），不需要迁移；1.14.0 之前的运行没有 `locator`，1.13.0 形状的运行仍然有效。同一段再遇到（`Merge`）保持第一个 locator，缺的补上。 | 结构化的位置比跨仓库比较显示字符串可靠；界限与 CMI 一致，HOST 记下的不会比 CMI 接受的更大；原值要还给 CMI，所以不能是中和后的。 |
+
+**移除行（D101）：**
+
+| 行为 | 移除 | 测试 |
+|---|---|---|
+| 记下的 locator 是 CMI 的原样（五种位置） | 不复制 locator | `TestAKnowledgeSourceCarriesTheLocatorCMIReturned` |
+| 标题里的 `[2]` 记原值 | 记中和后的值 | `TestARecordedLocatorIsTheRawHeading` |
+| 模型读到 `⟦2⟧` | `formatItem` 不中和 | `TestAHeadingWithABracketedNumberIsShownNeutralisedAndRecordedRaw` |
+| 不合格或超限的 locator 不记，`where` 留着 | 不校验 | `TestAnInvalidOrOversizeLocatorIsDroppedAndWhereKept` |
+| 表示与事件带 locator | `SplitSources` 不带 | `TestContractAcceptsAKnowledgeSourceLocatorAndRefusesWhatCMIWouldNot` |
+| schema 的界限（16 个标题、500、`range`、闭合） | 去掉任何一个 | 同上 |
+| 1.13.0 形状的运行仍有效 | `locator` 设为必需 | 同上 |
+| 示例带 locator、契约与 Go 一致 | 去掉示例或字段 | `TestContractExamplesAreGeneratedAndValid`、`TestContractFieldsMatchGo` |
+| 再遇到同一段保持第一个 locator | `Merge` 覆盖 | `TestMergingAKnowledgeSourceKeepsTheFirstLocator` |

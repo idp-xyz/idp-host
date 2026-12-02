@@ -833,3 +833,16 @@ func TestSanitizeTakesNil(t *testing.T) {
 		t.Error("nil")
 	}
 }
+
+// D101: a heading with [2] is shown to the model as ⟦2⟧ and recorded as the CMI wrote it.
+func TestAHeadingWithABracketedNumberIsShownNeutralisedAndRecordedRaw(t *testing.T) {
+	it := cmiclient.Item{Kind: "knowledge", ID: "d1", Source: "kb", Title: "Handbook", Excerpt: "text", Locator: &cmiclient.Locator{Headings: []string{"Annex [2]", "Fees"}}}
+	shown := formatItem(7, it)
+	if !strings.Contains(shown, "Annex ⟦2⟧") || strings.Contains(shown, "Annex [2]") {
+		t.Errorf("the model reads: %q", shown)
+	}
+	src, ok := cmiclient.KnowledgeSource(7, it)
+	if !ok || src.Locator == nil || src.Locator.Headings[0] != "Annex [2]" {
+		t.Errorf("recorded: %+v", src.Locator)
+	}
+}

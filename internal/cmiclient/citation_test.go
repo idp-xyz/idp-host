@@ -1,9 +1,12 @@
 package cmiclient
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"idp-host/internal/run"
 )
 
 // D70: a bracketed number inside a numbered context entry is the document's, not a citation number; a context that is not numbered is as it was.
@@ -53,5 +56,66 @@ func TestTheSamePlaceWithOtherTextIsAnotherPassage(t *testing.T) {
 	c, _ := KnowledgeSource(3, Item{Kind: "knowledge", ID: "d", Excerpt: "Returns are accepted within 60 days."})
 	if a.Digest == "" || a.Digest != b.Digest || a.Digest == c.Digest {
 		t.Errorf("%q %q %q", a.Digest, b.Digest, c.Digest)
+	}
+}
+
+// D101: the recorded locator is CMI's, as returned, for every kind of place.
+func TestAKnowledgeSourceCarriesTheLocatorCMIReturned(t *testing.T) {
+	for name, loc := range map[string]*Locator{
+		"headings":     {Headings: []string{"Returns", "Time limits"}},
+		"page":         {Page: 3},
+		"slide":        {Slide: 7},
+		"sheet, range": {Sheet: "Q3 rates", Range: "A12:F40"},
+		"table":        {Table: "Fees", Headings: []string{"Annex"}},
+	} {
+		src, ok := KnowledgeSource(4, Item{Kind: "knowledge", ID: "d1", Title: "T", Locator: loc})
+		if !ok || src.Locator == nil || !reflect.DeepEqual(*src.Locator, run.Locator(*loc)) {
+			t.Errorf("%s: %+v", name, src.Locator)
+		}
+		if src.Where == "" {
+			t.Errorf("%s: where is kept", name)
+		}
+	}
+	if src, _ := KnowledgeSource(4, Item{Kind: "knowledge", ID: "d1"}); src.Locator != nil {
+		t.Error("an item without a place has no locator")
+	}
+}
+
+// D101: the record keeps CMI's original heading (the Workspace sends it back to CMI); what the model reads is the HOST's neutralised text
+// (the harness test of formatItem).
+func TestARecordedLocatorIsTheRawHeading(t *testing.T) {
+	items := []Item{{Kind: "knowledge", ID: "d1", Source: "kb", Title: "T", Locator: &Locator{Headings: []string{"Annex [2]", "Rates"}, Sheet: "S [3]"}, Excerpt: "x"}}
+	srcs := KnowledgeSources(items, 5)
+	if len(srcs) != 1 || srcs[0].Locator == nil || srcs[0].Locator.Headings[0] != "Annex [2]" || srcs[0].Locator.Sheet != "S [3]" {
+		t.Errorf("%+v", srcs)
+	}
+}
+
+// D101: a locator that is not what CMI bounds is not recorded; the place in words stays.
+func TestAnInvalidOrOversizeLocatorIsDroppedAndWhereKept(t *testing.T) {
+	long := strings.Repeat("h", 501)
+	many := make([]string, 17)
+	for i := range many {
+		many[i] = "h"
+	}
+	for name, loc := range map[string]*Locator{
+		"empty":             {},
+		"range":             {Sheet: "S", Range: "A1-B2"},
+		"17 headings":       {Page: 1, Headings: many},
+		"heading of 501":    {Headings: []string{long}},
+		"blank heading":     {Headings: []string{" "}},
+		"sheet of 501":      {Sheet: long},
+		"table of 501":      {Table: long},
+		"negative page":     {Page: -1},
+		"page past a limit": {Page: 1<<30 + 1},
+		"not UTF-8":         {Table: "a\xffb"},
+	} {
+		src, ok := KnowledgeSource(1, Item{Kind: "knowledge", ID: "d", Title: "T", Locator: loc})
+		if !ok || src.Locator != nil {
+			t.Errorf("%s: recorded %+v", name, src.Locator)
+		}
+		if name != "empty" && name != "negative page" && name != "not UTF-8" && src.Where == "" && name != "blank heading" {
+			t.Errorf("%s: where lost", name)
+		}
 	}
 }
