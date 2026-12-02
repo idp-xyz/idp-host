@@ -13,6 +13,10 @@
 -- (4) The deletion and erasure records, and the outbox that tells the CMI (and the authorization server) what to redact or revoke, retried
 -- until it is done.
 
+-- run_steps.worker: the worker that started the step. A model call that ends after its conversation was deleted records its tokens and timings on
+-- its own step row, matched by run, step and worker (the usage tombstone cannot be dodged by deleting while a call is in flight).
+ALTER TABLE run_steps ADD COLUMN worker text;
+
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'idp_host_eraser') THEN
     CREATE ROLE idp_host_eraser NOLOGIN NOBYPASSRLS;
@@ -121,7 +125,8 @@ DO $$ DECLARE t text; BEGIN
 END $$;
 
 -- the erasure role --------------------------------------------------------------------------------------------------------------------
-GRANT SELECT ON tenants, run_steps, agents, agent_releases, skills, skill_releases, tenant_policies, schema_migrations TO idp_host_eraser;
+-- (only what it reads: the usage rows for the scan, the release of a run for the gateway that issued its credential, the schema version)
+GRANT SELECT ON run_steps, agent_releases, schema_migrations TO idp_host_eraser;
 GRANT SELECT, UPDATE ON threads, runs TO idp_host_eraser;
 GRANT SELECT, DELETE ON thread_messages, run_events, run_sources, citation_counters, citation_known, sessions TO idp_host_eraser;
 GRANT SELECT, UPDATE, DELETE ON tool_calls TO idp_host_eraser;

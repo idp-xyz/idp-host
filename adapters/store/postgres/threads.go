@@ -100,7 +100,7 @@ func (s *Store) CreateThread(ctx context.Context, tenant, owner, id, sessionID s
 	}
 	var out *Thread
 	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
-		if err := threadGone(ctx, tx, id); err != nil { // H6: the id was deleted and is burnt
+		if err := threadGone(ctx, tx, id, owner, "CONFLICT"); err != nil { // H6: the id was deleted and is burnt
 			return err
 		}
 		var sid any

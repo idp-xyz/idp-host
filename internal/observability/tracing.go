@@ -13,6 +13,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -281,18 +282,60 @@ func HTTPMiddleware(tp trace.TracerProvider, scope string, next http.Handler) ht
 		ctx := Propagator.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
 		// H6 (design 5.4): the raw path carries run and thread ids; the span has a name without it from the start, and the route template once
 		// the mux has matched (a request no route matches keeps the name without a path)
+		ctx = withRouteHolder(ctx)
 		ctx, span := tracer.Start(ctx, r.Method+" (unmatched)", trace.WithSpanKind(trace.SpanKindServer),
 			trace.WithAttributes(attribute.String("http.request.method", r.Method)))
 		defer span.End()
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		r = r.WithContext(ctx)
 		next.ServeHTTP(sw, r)
-		if r.Pattern != "" {
-			span.SetName(r.Pattern)
+		if route := routeOf(ctx, r); route != "" {
+			span.SetName(route)
 		}
 		span.SetAttributes(attribute.Int("http.response.status_code", sw.status))
 		if sw.status >= 500 {
 			span.SetStatus(codes.Error, http.StatusText(sw.status))
 		}
 	})
+}
+
+// The route pattern is known only to the mux, which sets it on the request it is handed; a handler between the middleware and the mux (the
+// authentication hands the mux a copy of the request) leaves the outer request without it. The middleware therefore puts a holder in the
+// context, RecordRoute (wrapped around the mux) fills it, and routeOf reads either.
+type routeKey struct{}
+
+type routeHolder struct {
+	mu      sync.Mutex
+	pattern string
+}
+
+func withRouteHolder(ctx context.Context) context.Context {
+	if _, ok := ctx.Value(routeKey{}).(*routeHolder); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, routeKey{}, &routeHolder{})
+}
+
+// RecordRoute wraps the mux: after it has routed a request, the pattern it matched is recorded for the middleware outside.
+func RecordRoute(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r)
+		if h, ok := r.Context().Value(routeKey{}).(*routeHolder); ok && r.Pattern != "" {
+			h.mu.Lock()
+			h.pattern = r.Pattern
+			h.mu.Unlock()
+		}
+	})
+}
+
+func routeOf(ctx context.Context, r *http.Request) string {
+	if r.Pattern != "" {
+		return r.Pattern
+	}
+	if h, ok := ctx.Value(routeKey{}).(*routeHolder); ok {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return h.pattern
+	}
+	return ""
 }

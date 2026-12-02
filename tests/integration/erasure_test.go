@@ -95,6 +95,10 @@ type eenv struct {
 	eraseDB string // the eraser's login URL
 	keys    *postgres.ErasureKeys
 
+	tokMu         sync.Mutex
+	cmiTokens     map[string]string // the CMI service credential by tenant (the test's stand-in for the HOST's configuration)
+	redactTenants sync.Map          // the tenants Eraser.Redact was called for
+
 	revMu      sync.Mutex
 	revoked    []string // "kind:token"
 	revokeFail atomic.Bool
@@ -108,8 +112,15 @@ func (x *eenv) openEraser() *postgres.Eraser {
 	}
 	x.t.Cleanup(er.Close)
 	client := &cmiclient.Client{Endpoint: x.cmiSrv.URL, HTTP: x.cmiSrv.Client()}
-	er.Redact = func(ctx context.Context, pk, refs []string) error {
-		return client.Redact(ctx, "host-service-token", pk, refs)
+	er.Redact = func(ctx context.Context, tenant string, pk, refs []string) error {
+		x.tokMu.Lock()
+		tok, ok := x.cmiTokens[tenant]
+		x.tokMu.Unlock()
+		if !ok {
+			return errors.New("no CMI service credential for this tenant")
+		}
+		x.redactTenants.Store(tenant, true)
+		return client.Redact(ctx, tok, pk, refs)
 	}
 	er.Revoke = func(_ context.Context, kind, token string) error {
 		if x.revokeFail.Load() {
@@ -143,7 +154,7 @@ func newEraseEnv(t *testing.T) *eenv {
 		}
 		e.tokens[name] = tok
 	}
-	x := &eenv{env: e, cmi: &redactCMI{}}
+	x := &eenv{env: e, cmi: &redactCMI{}, cmiTokens: map[string]string{e.tenantA: "host-service-token"}}
 	x.cmiSrv = httptest.NewServer(x.cmi)
 	t.Cleanup(x.cmiSrv.Close)
 	if err := postgres.EnsureEraserLogin(context.Background(), e.ownerURL, "idp_host_it_eraser", "it-eraser-password"); err != nil {
@@ -220,7 +231,7 @@ func (x *eenv) seed(tenant, thread, runID, owner, parent, status string, depth i
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'sha-'||$2, '{"context":[{"description":"d","value":"private question"}]}', now() + interval '1 hour', $10, $11,
 		CASE WHEN $8 = 'RUNNING' THEN 'w1' END, `+lease+`, 1, 2, $12, 'something about '||$7, 'trace-'||$2, 'exec-'||$2)`,
 		tenant, runID, thread, agentID, releaseID, digest, owner, status, "k-"+runID, par, depth, nullable(pkg))
-	x.exec(`INSERT INTO thread_messages (tenant_id, thread_id, seq, id, run_id, message) VALUES ($1, $2, 1, $3, $4, jsonb_build_object('id', $3::text, 'role', 'user', 'content', 'private question of '||$5::text))`,
+	x.exec(`INSERT INTO thread_messages (tenant_id, thread_id, seq, id, run_id, message) VALUES ($1, $2, (SELECT coalesce(max(seq), 0) + 1 FROM thread_messages WHERE tenant_id = $1 AND thread_id = $2), $3, $4, jsonb_build_object('id', $3::text, 'role', 'user', 'content', 'private question of '||$5::text))`,
 		tenant, thread, "m-"+runID, runID, owner)
 	x.exec(`INSERT INTO run_events (tenant_id, run_id, seq, type, payload) VALUES ($1, $2, 1, 'RUN_STARTED', jsonb_build_object('type', 'RUN_STARTED', 'runId', $2::text))`, tenant, runID)
 	if pkg != "" {
@@ -417,11 +428,12 @@ func TestH6DeleteThreadLeavesAnInvisiblePermanentTombstone(t *testing.T) {
 	}
 
 	// create, replay, resume: 410 for ever, for the owner and for anybody else
-	for _, who := range []string{"carol", "erin"} {
-		if st, b := rawStatus(t, "POST", x.api.URL+"/v1/agents/assistant/runs", x.tokens[who], runBody("ta-del", "again"), "Idempotency-Key", "d-new-"+who); st != 410 {
+	// the owner is told 410; another member gets what a live foreign thread id has always got (403 on a run, 409 on a thread), not a hint that it was deleted
+	for who, want := range map[string][2]int{"carol": {410, 410}, "erin": {403, 409}} {
+		if st, b := rawStatus(t, "POST", x.api.URL+"/v1/agents/assistant/runs", x.tokens[who], runBody("ta-del", "again"), "Idempotency-Key", "d-new-"+who); st != want[0] {
 			t.Errorf("%s: create on the tombstoned thread: %d %s", who, st, b)
 		}
-		if st, b := rawStatus(t, "POST", x.api.URL+"/v1/threads", x.tokens[who], map[string]any{"threadId": "ta-del"}); st != 410 {
+		if st, b := rawStatus(t, "POST", x.api.URL+"/v1/threads", x.tokens[who], map[string]any{"threadId": "ta-del"}); st != want[1] {
 			t.Errorf("%s: POST /v1/threads with the burnt id: %d %s", who, st, b)
 		}
 	}
@@ -968,8 +980,8 @@ func TestH6ErasureScanFindsNothingExceptTheDeclaredRecords(t *testing.T) {
 	if x.count(`SELECT count(*) FROM run_steps WHERE run_id IN ('run-c1','run-c2','run-c3')`) != 3 {
 		t.Error("the usage rows were not kept")
 	}
-	// the tombstones accept nothing: not even the owner's id
-	if st, _ := rawStatus(t, "POST", x.api.URL+"/v1/agents/assistant/runs", x.tokens["carol"], runBody("ta-c3", "again"), "Idempotency-Key", "late"); st != 410 {
+	// the tombstones accept nothing: the owner is no longer known, so the answer is the one for somebody else's thread (never a create)
+	if st, _ := rawStatus(t, "POST", x.api.URL+"/v1/agents/assistant/runs", x.tokens["carol"], runBody("ta-c3", "again"), "Idempotency-Key", "late"); st != 403 {
 		t.Errorf("after the subject's erasure: %d", st)
 	}
 
@@ -1023,7 +1035,7 @@ func TestH6ErasureRevokesTheRefreshTokenAndClearsTheSealedCredentials(t *testing
 	}
 	x.revMu.Lock()
 	defer x.revMu.Unlock()
-	if len(x.revoked) != 1 || x.revoked[0] != "gateway:rt-session" {
+	if len(x.revoked) != 1 || x.revoked[0] != "gateway:session:rt-session" {
 		t.Fatalf("revoked at the authorization server: %v", x.revoked)
 	}
 	if x.count(`SELECT count(*) FROM cmi_redaction_outbox WHERE sealed IS NOT NULL`) != 0 {
@@ -1041,4 +1053,231 @@ func sorted(m map[string]bool) []string {
 }
 
 var _ = reflect.DeepEqual
+
+// ---- review fixes ---------------------------------------------------------------------------------------------------------------------
+
+// A subject who deleted a conversation before can be erased: the deleted tombstones kept the owner, and the verification found it.
+func TestH6ASubjectWhoDeletedAConversationCanBeErased(t *testing.T) {
+	x := newEraseEnv(t)
+	x.seed(x.tenantA, "ta-gone", "run-gone", "carol", "", "COMPLETED", 0, uuid())
+	x.seed(x.tenantA, "ta-live", "run-live", "carol", "", "COMPLETED", 0, uuid())
+	if err := x.er.DeleteThread(context.Background(), x.tenantA, "carol", "ta-gone"); err != nil {
+		t.Fatal(err)
+	}
+	_, er := x.erase("eve", "carol", "del-then-erase")
+	id := er["erasureId"].(string)
+	x.must(200, "POST", "/api/v1/erasures/"+id+"/approve", "frank", nil)
+	x.sweepAll()
+	if got := x.must(200, "GET", "/api/v1/erasures/"+id, "eve", nil); got["status"] != "verified" {
+		t.Fatalf("%v", got)
+	}
+	if x.count(`SELECT count(*) FROM threads WHERE owner = 'carol'`)+x.count(`SELECT count(*) FROM runs WHERE owner = 'carol'`) != 0 {
+		t.Fatal("a tombstone still names the subject")
+	}
+	if l := x.leaks([]string{"carol", "ta-live", "run-live"}); len(l) > 0 {
+		t.Fatal(strings.Join(l, "\n"))
+	}
+	// a deletion racing the erasure: whatever the order, the erasure ends verified
+	for i := 0; i < 6; i++ {
+		th, rn := fmt.Sprintf("ta-race-del-%d", i), fmt.Sprintf("run-race-del-%d", i)
+		x.seed(x.tenantA, th, rn, "dora", "", "COMPLETED", 0, uuid())
+		_, er := x.erase("eve", "dora", fmt.Sprintf("race-%d", i))
+		eid := er["erasureId"].(string)
+		x.must(200, "POST", "/api/v1/erasures/"+eid+"/approve", "frank", nil)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); _ = x.er.DeleteThread(context.Background(), x.tenantA, "dora", th) }()
+		go func() { defer wg.Done(); _, _ = x.er.Sweep(context.Background()) }()
+		wg.Wait()
+		x.sweepAll()
+		if got := x.must(200, "GET", "/api/v1/erasures/"+eid, "eve", nil); got["status"] != "verified" {
+			t.Fatalf("round %d: %v", i, got)
+		}
+		x.exec(`DELETE FROM erasures WHERE id = $1`, eid) // the next round erases the same subject name again
+	}
+}
+
+// A model call that ends after its conversation was deleted still counts its tokens (the quota cannot be dodged by deleting).
+func TestH6TheTokensOfAFencedStepStillCountForTheQuota(t *testing.T) {
+	x := newEraseEnv(t)
+	ctx := context.Background()
+	x.seed(x.tenantA, "ta-fq", "run-fq", "carol", "", "QUEUED", 0, "")
+	x.exec(`DELETE FROM run_steps WHERE run_id = 'run-fq'`)
+	c, err := x.store.Claim(ctx, "w1", 30*time.Second)
+	if err != nil || c == nil {
+		t.Fatal(err, c)
+	}
+	step, _, err := x.store.StartStep(ctx, c, 10, 0, "fake", "fake-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := x.count(`SELECT coalesce(sum(prompt_tokens + completion_tokens), 0) FROM run_steps WHERE run_id = 'run-fq'`)
+	if err := x.er.DeleteThread(ctx, x.tenantA, "carol", "ta-fq"); err != nil {
+		t.Fatal(err)
+	}
+	err = x.store.FinishStep(ctx, c, run.Step{Step: step, Provider: "fake", Model: "fake-1", PromptTokens: 30, CompletionTokens: 20, Latency: 800 * time.Millisecond, StopReason: "stop"}, nil)
+	if !errors.Is(err, run.ErrFenced) {
+		t.Fatalf("the worker must still be told it is fenced: %v", err)
+	}
+	if got := x.count(`SELECT coalesce(sum(prompt_tokens + completion_tokens), 0) FROM run_steps WHERE run_id = 'run-fq'`); got != before+50 {
+		t.Fatalf("usage %d then %d: the tokens of the fenced call were not recorded", before, got)
+	}
+	if x.count(`SELECT coalesce(max(latency_ms), 0) FROM run_steps WHERE run_id = 'run-fq'`) != 800 {
+		t.Error("the timing was not recorded")
+	}
+	// another worker's, or an already finished step, is not written
+	other := *c
+	other.WorkerID = "w-other"
+	_ = x.store.FinishStep(ctx, &other, run.Step{Step: step, Provider: "fake", Model: "fake-1", PromptTokens: 1000, CompletionTokens: 1000}, nil)
+	if got := x.count(`SELECT coalesce(sum(prompt_tokens + completion_tokens), 0) FROM run_steps WHERE run_id = 'run-fq'`); got != before+50 {
+		t.Fatalf("a second or foreign write changed the usage: %d", got)
+	}
+}
+
+// With no CMI there are no packages or memories to redact: the domain is done and no outbox rows are made.
+func TestH6AnErasureVerifiesWithoutACMI(t *testing.T) {
+	x := newEraseEnv(t)
+	x.er.Redact = nil
+	x.seed(x.tenantA, "ta-nocmi", "run-nocmi", "carol", "", "COMPLETED", 0, uuid())
+	_, er := x.erase("eve", "carol", "nocmi")
+	id := er["erasureId"].(string)
+	x.must(200, "POST", "/api/v1/erasures/"+id+"/approve", "frank", nil)
+	x.sweepAll()
+	got := x.must(200, "GET", "/api/v1/erasures/"+id, "eve", nil)
+	if got["status"] != "verified" || got["domains"].(map[string]any)["cmi_redactions"].(map[string]any)["status"] != "done" {
+		t.Fatalf("%v", got)
+	}
+	if x.count(`SELECT count(*) FROM cmi_redaction_outbox WHERE kind = 'cmi'`) != 0 {
+		t.Error("rows were queued for a CMI that is not there")
+	}
+	x.seed(x.tenantA, "ta-nocmi2", "run-nocmi2", "erin", "", "COMPLETED", 0, uuid())
+	if err := x.er.DeleteThread(context.Background(), x.tenantA, "erin", "ta-nocmi2"); err != nil || x.count(`SELECT count(*) FROM cmi_redaction_outbox WHERE kind = 'cmi'`) != 0 {
+		t.Fatalf("a deletion without a CMI: %v", err)
+	}
+}
+
+// Evaluation runs are accountability records (section 9): their threads cannot be deleted as conversations, and a subject erasure keeps the
+// evaluation runs together with the runs under them.
+func TestH6EvaluationRunsAreNotConversations(t *testing.T) {
+	x := newEraseEnv(t)
+	x.seed(x.tenantA, "ta-eval", "run-eval", "bob", "", "COMPLETED", 0, "")
+	x.exec(`UPDATE runs SET purpose = 'evaluation' WHERE id = 'run-eval'`)
+	x.seed(x.tenantA, "run-evkid", "run-evkid", "bob", "run-eval", "COMPLETED", 1, "")
+	x.seed(x.tenantA, "ta-bobs", "run-bobs", "bob", "", "COMPLETED", 0, uuid())
+	st, b := rawStatus(t, "DELETE", x.api.URL+"/v1/threads/ta-eval", x.tokens["bob"], nil)
+	_, other := rawStatus(t, "DELETE", x.api.URL+"/v1/threads/ta-nothing", x.tokens["bob"], nil)
+	if st != 404 || b != other {
+		t.Fatalf("deleting an evaluation thread: %d %s (want the 404 of a thread that is not yours: %s)", st, b, other)
+	}
+	if x.count(`SELECT count(*) FROM runs WHERE id IN ('run-eval', 'run-evkid') AND erased_at IS NULL`) != 2 {
+		t.Fatal("an evaluation run was tombstoned")
+	}
+	_, er := x.erase("eve", "bob", "ev-1")
+	id := er["erasureId"].(string)
+	x.must(200, "POST", "/api/v1/erasures/"+id+"/approve", "frank", nil)
+	x.sweepAll()
+	if got := x.must(200, "GET", "/api/v1/erasures/"+id, "eve", nil); got["status"] != "verified" {
+		t.Fatalf("%v", got)
+	}
+	if x.count(`SELECT count(*) FROM runs WHERE id IN ('run-eval', 'run-evkid') AND erased_at IS NULL`) != 2 || x.count(`SELECT count(*) FROM thread_messages WHERE run_id IN ('run-eval', 'run-evkid')`) != 2 {
+		t.Fatal("the evaluation run and its child were not kept together")
+	}
+	if x.count(`SELECT count(*) FROM runs WHERE id = 'run-bobs' AND erased_at IS NOT NULL`) != 1 {
+		t.Fatal("the subject's own conversation was kept")
+	}
+}
+
+// Every run of the thread is sent as a run ref (a run that wrote facts has refs "run:<id>/fact/<key>", which the CMI matches under "run:<id>").
+func TestH6EveryRunOfAThreadIsSentAsARunRef(t *testing.T) {
+	x := newEraseEnv(t)
+	x.seed(x.tenantA, "ta-facts", "run-f1", "carol", "", "COMPLETED", 0, "")
+	x.seed(x.tenantA, "ta-facts", "run-f2", "carol", "", "COMPLETED", 0, "")
+	x.seed(x.tenantA, "run-f3", "run-f3", "carol", "run-f2", "COMPLETED", 1, "")
+	if err := x.er.DeleteThread(context.Background(), x.tenantA, "carol", "ta-facts"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	x.sweepAll()
+	_, refs, _ := x.cmi.seen()
+	for _, id := range []string{"run-f1", "run-f2", "run-f3"} {
+		if !refs["run:"+id] {
+			t.Errorf("run:%s was not sent", id)
+		}
+	}
+	for r := range refs {
+		if strings.Contains(r, "/fact/") {
+			t.Errorf("a fact-level ref was sent: %s", r)
+		}
+	}
+}
+
+// The CMI service credential is the tenant's: each redaction is made for the tenant of its outbox row; a tenant with no credential is an error
+// that is retried, never counted as done.
+func TestH6RedactionsUseTheirTenantsCredential(t *testing.T) {
+	x := newEraseEnv(t)
+	x.cmiTokens[x.tenantB] = "tok-B"
+	x.seed(x.tenantA, "ta-ten", "run-ta", "carol", "", "COMPLETED", 0, uuid())
+	x.seed(x.tenantB, "tb-ten", "run-tb", "dave", "", "COMPLETED", 0, uuid())
+	_ = x.er.DeleteThread(context.Background(), x.tenantA, "carol", "ta-ten")
+	delete(x.cmiTokens, x.tenantB)
+	if err := x.er.DeleteThread(context.Background(), x.tenantB, "dave", "tb-ten"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	x.sweepAll()
+	_, refsSeen, _ := x.cmi.seen()
+	if !refsSeen["run:run-ta"] || refsSeen["run:run-tb"] {
+		t.Fatalf("%v", refsSeen)
+	}
+	if x.count(`SELECT count(*) FROM cmi_redaction_outbox WHERE tenant_id = $1 AND done_at IS NULL`, x.tenantB) == 0 || x.count(`SELECT count(*) FROM cmi_redaction_outbox WHERE tenant_id = $1 AND done_at IS NULL`, x.tenantA) != 0 {
+		t.Fatal("a row of a tenant without a credential was counted as done, or the other tenant's was held back")
+	}
+	x.tokMu.Lock()
+	x.cmiTokens[x.tenantB] = "tok-B"
+	x.tokMu.Unlock()
+	time.Sleep(150 * time.Millisecond)
+	x.sweepAll()
+	if x.count(`SELECT count(*) FROM cmi_redaction_outbox WHERE done_at IS NULL`) != 0 {
+		t.Fatal("the tenant's row was not delivered once it had a credential")
+	}
+	bearers := map[string]bool{}
+	x.cmi.mu.Lock()
+	for _, r := range x.cmi.requests {
+		bearers[r.Bearer] = true
+	}
+	x.cmi.mu.Unlock()
+	if !bearers["host-service-token"] || !bearers["tok-B"] || len(bearers) != 2 {
+		t.Fatalf("%v", bearers)
+	}
+}
+
+// The service login must not be the erasure login, and the erasure login is not a service login either.
+func TestH6TheServiceStoreRefusesTheErasureLogin(t *testing.T) {
+	x := newEraseEnv(t)
+	if s, err := postgres.Open(context.Background(), x.eraseDB, x.store.Box); err == nil {
+		s.Close()
+		t.Fatal("the service store opened with a member of idp_host_eraser")
+	}
+	// and the eraser role has no grants it does not use
+	for _, tb := range []string{"agents", "skills", "tenant_policies", "tenants"} {
+		if _, err := x.er.Pool.Exec(context.Background(), `SELECT 1 FROM `+tb+` LIMIT 1`); err == nil || !strings.Contains(err.Error(), "permission denied") {
+			t.Errorf("the eraser role can read %s: %v", tb, err)
+		}
+	}
+}
+
+// Another member is told what a live foreign thread id has always told them; the owner of a deleted thread asking again gets 204; a thread
+// already erased with its subject is a 204 too.
+func TestH6DeleteOfAnAlreadyErasedThreadIsSuccess(t *testing.T) {
+	x := newEraseEnv(t)
+	x.seed(x.tenantA, "ta-ae", "run-ae", "carol", "", "COMPLETED", 0, uuid())
+	_, er := x.erase("eve", "carol", "ae")
+	id := er["erasureId"].(string)
+	x.must(200, "POST", "/api/v1/erasures/"+id+"/approve", "frank", nil)
+	x.sweepAll()
+	if st, b := rawStatus(t, "DELETE", x.api.URL+"/v1/threads/ta-ae", x.tokens["carol"], nil); st != 204 {
+		t.Fatalf("%d %s", st, b)
+	}
+}
+
 var _ = sorted

@@ -116,3 +116,21 @@ func TestRememberTreatsTheErasingSubjects409AsFinal(t *testing.T) {
 		t.Fatalf("an ordinary 409 is a replay: %s", outcome)
 	}
 }
+
+// The CMI's stable code for the 409 of an erasing subject is SUBJECT_ERASING; the text is only a fallback.
+func TestTheErasingSubject409IsRecognisedByCodeThenByText(t *testing.T) {
+	for name, body := range map[string]string{
+		"code":     `{"error":{"code":"SUBJECT_ERASING","message":"x"}}`,
+		"text":     `{"error":{"code":"CONFLICT","message":"the subject is being erased: no memory is written"}}`,
+		"code-top": `{"code":"SUBJECT_ERASING"}`,
+	} {
+		if !subjectBeingErased([]byte(body)) {
+			t.Errorf("%s: %s", name, body)
+		}
+	}
+	for _, body := range []string{`{"error":{"code":"CONFLICT","message":"idempotency key reused"}}`, ``, `not json`} {
+		if subjectBeingErased([]byte(body)) {
+			t.Errorf("%q is an ordinary 409", body)
+		}
+	}
+}

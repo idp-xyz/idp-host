@@ -255,8 +255,10 @@ func HTTPMetrics(m *Metrics, prefix string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+		ctx := withRouteHolder(r.Context())
+		r = r.WithContext(ctx)
 		next.ServeHTTP(sw, r)
-		route := r.Pattern
+		route := routeOf(ctx, r)
 		if route == "" {
 			route = "unmatched"
 		}

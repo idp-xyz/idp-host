@@ -146,7 +146,7 @@ func (s *Store) CreateRun(ctx context.Context, tenant string, in CreateRunInput)
 				if !errors.As(err, &se) || se.Code != "NOT_FOUND" {
 					return err
 				}
-				if err := threadGone(ctx, tx, threadID); err != nil { // H6: an id that was deleted is burnt
+				if err := threadGone(ctx, tx, threadID, in.Owner, "FORBIDDEN"); err != nil { // H6: an id that was deleted is burnt
 					return err
 				}
 				if _, err := tx.Exec(ctx, `INSERT INTO threads (tenant_id, id, owner, agent_id) VALUES ($1, $2, $3, $4)`, tenant, threadID, in.Owner, a.ID); err != nil {
@@ -884,7 +884,7 @@ func (s *Store) StartStep(ctx context.Context, c *run.Claim, maxSteps int, maxTo
 		if err := tx.QueryRow(ctx, `UPDATE runs SET step_count = step_count + 1 WHERE id = $1 RETURNING step_count`, c.RunID).Scan(&step); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO run_steps (tenant_id, run_id, step, provider, model) VALUES ($1, $2, $3, $4, $5)`, c.TenantID, c.RunID, step, provider, model); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO run_steps (tenant_id, run_id, step, provider, model, worker) VALUES ($1, $2, $3, $4, $5, $6)`, c.TenantID, c.RunID, step, provider, model, c.WorkerID); err != nil {
 			return err
 		}
 		return appendEvents(ctx, tx, c.TenantID, c.RunID, []agui.Event{agui.StepStarted(run.StepName(step))})
@@ -911,30 +911,16 @@ func failedJSON(f []run.CandidateFailure) any {
 }
 
 // FinishStep records the model call's outcome.
+//
+// H6: when the claim is lost because the run was erased (its conversation deleted while the call was in flight), the tokens and timings of the
+// call are still recorded on the worker's own step row (matched by run, step and worker, and only while the row is open), so that deleting
+// a conversation cannot refund the tenant's daily budget; the caller still gets run.ErrFenced and nothing else is written.
 func (s *Store) FinishStep(ctx context.Context, c *run.Claim, st run.Step, events []agui.Event) error {
-	return s.InTenant(ctx, c.TenantID, func(tx pgx.Tx) error {
+	err := s.InTenant(ctx, c.TenantID, func(tx pgx.Tx) error {
 		if _, err := s.owned(ctx, tx, c); err != nil {
 			return err
 		}
-		var stop, code any
-		if st.StopReason != "" {
-			stop = st.StopReason
-		}
-		if st.ErrorCode != "" {
-			code = st.ErrorCode
-		}
-		var sv model.ServerTimings
-		if st.Server != nil {
-			sv = *st.Server
-		}
-		// D54: nil pointers are stored as NULL ("not known"), never as 0
-		if _, err := tx.Exec(ctx, `UPDATE run_steps SET provider = $3, model = $4, prompt_tokens = $5, completion_tokens = $6, latency_ms = $7, stop_reason = $8, error_code = $9, finished_at = now(),
-			first_output_ms = $10, first_text_ms = $11, after_first_ms = $12, cached_tokens = $13, cache_creation_tokens = $14,
-			server_prompt_n = $15, server_prompt_ms = $16, server_cache_n = $17, server_predicted_n = $18, server_predicted_ms = $19,
-			failed_candidates = $20
-			WHERE run_id = $1 AND step = $2`, c.RunID, st.Step, st.Provider, st.Model, st.PromptTokens, st.CompletionTokens, st.Latency.Milliseconds(), stop, code,
-			durMs(st.FirstOutput), durMs(st.FirstText), durMs(st.AfterFirst), st.CachedTokens, st.CacheCreationTokens,
-			sv.PromptN, sv.PromptMs, sv.CacheN, sv.PredictedN, sv.PredictedMs, failedJSON(st.Failed)); err != nil {
+		if err := stepUsage(ctx, tx, c, st, false); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE runs SET tokens_used = tokens_used + $2 WHERE id = $1`, c.RunID, int64(st.PromptTokens+st.CompletionTokens)); err != nil {
@@ -942,6 +928,45 @@ func (s *Store) FinishStep(ctx context.Context, c *run.Claim, st run.Step, event
 		}
 		return appendEvents(ctx, tx, c.TenantID, c.RunID, events)
 	})
+	if errors.Is(err, run.ErrFenced) {
+		if erased, eerr := s.RunErased(ctx, c.TenantID, c.RunID); eerr == nil && erased {
+			_ = s.InTenant(ctx, c.TenantID, func(tx pgx.Tx) error { return stepUsage(ctx, tx, c, st, true) })
+		}
+	}
+	return err
+}
+
+// stepUsage writes a model call's outcome to its step row: tokens, timings, the provider's account of reuse. fenced restricts the write to the
+// row this claim's worker opened and has not closed.
+func stepUsage(ctx context.Context, tx pgx.Tx, c *run.Claim, st run.Step, fenced bool) error {
+	var stop, code any
+	if st.StopReason != "" {
+		stop = st.StopReason
+	}
+	if st.ErrorCode != "" {
+		code = st.ErrorCode
+	}
+	var sv model.ServerTimings
+	if st.Server != nil {
+		sv = *st.Server
+	}
+	cond := ``
+	if fenced {
+		cond = ` AND worker = $21 AND finished_at IS NULL`
+	}
+	args := []any{c.RunID, st.Step, st.Provider, st.Model, st.PromptTokens, st.CompletionTokens, st.Latency.Milliseconds(), stop, code,
+		durMs(st.FirstOutput), durMs(st.FirstText), durMs(st.AfterFirst), st.CachedTokens, st.CacheCreationTokens,
+		sv.PromptN, sv.PromptMs, sv.CacheN, sv.PredictedN, sv.PredictedMs, failedJSON(st.Failed)}
+	if fenced {
+		args = append(args, c.WorkerID)
+	}
+	// D54: nil pointers are stored as NULL ("not known"), never as 0
+	_, err := tx.Exec(ctx, `UPDATE run_steps SET provider = $3, model = $4, prompt_tokens = $5, completion_tokens = $6, latency_ms = $7, stop_reason = $8, error_code = $9, finished_at = now(),
+		first_output_ms = $10, first_text_ms = $11, after_first_ms = $12, cached_tokens = $13, cache_creation_tokens = $14,
+		server_prompt_n = $15, server_prompt_ms = $16, server_cache_n = $17, server_predicted_n = $18, server_predicted_ms = $19,
+		failed_candidates = $20
+		WHERE run_id = $1 AND step = $2`+cond, args...)
+	return err
 }
 
 // RecordToolCalls stores the tool calls of a step in their initial states. The harness uses it for calls that have no

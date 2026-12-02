@@ -105,7 +105,7 @@ type Eraser struct {
 	Keys *ErasureKeys
 	Box  *credential.Box // opens the sealed credentials the revocation needs
 	// Redact tells the CMI to redact these package ids and "run:<id>" refs (HOST's own service credential); nil: the outbox keeps the entries.
-	Redact func(ctx context.Context, packageIDs, runRefs []string) error
+	Redact func(ctx context.Context, tenant string, packageIDs, runRefs []string) error
 	// Revoke revokes a refresh token ("gateway" or "cmi" says at which authorization server); nil: the entries stay.
 	Revoke func(ctx context.Context, kind, refreshToken string) error
 	Now    func() time.Time
@@ -260,6 +260,11 @@ type barrierResult struct {
 	threads []string
 }
 
+// evalCTE is the evaluation runs and everything under them (section 9: accountability records, kept together). It is a recursive CTE named
+// evalset(id) to be put after WITH RECURSIVE, with the tenant as $1.
+const evalCTE = `evalset AS (SELECT id FROM runs WHERE tenant_id = $1 AND purpose = 'evaluation'
+	UNION SELECT r.id FROM runs r JOIN evalset e ON r.parent_run_id = e.id WHERE r.tenant_id = $1)`
+
 const terminalStatuses = `('COMPLETED', 'FAILED', 'CANCELED')`
 
 // treeRuns is the not yet erased runs in scope, with their descendants (parent_run_id), one level of the recursion at a time.
@@ -269,11 +274,11 @@ func treeRuns(ctx context.Context, tx pgx.Tx, tenant string, sc scope) ([]string
 	if sc.rootThread != "" {
 		q, arg = `SELECT id FROM runs WHERE tenant_id = $1 AND thread_id = $2 AND erased_at IS NULL`, sc.rootThread
 	} else {
-		q, arg = `SELECT id FROM runs WHERE tenant_id = $1 AND owner = $2 AND erased_at IS NULL AND coalesce(purpose, '') <> 'evaluation'`, sc.owner
+		q, arg = `SELECT id FROM runs WHERE tenant_id = $1 AND owner = $2 AND erased_at IS NULL AND id NOT IN (SELECT id FROM evalset)`, sc.owner
 	}
-	rows, err := tx.Query(ctx, `WITH RECURSIVE tree AS (`+q+`
+	rows, err := tx.Query(ctx, `WITH RECURSIVE `+evalCTE+`, tree AS (`+q+`
 		UNION
-		SELECT r.id FROM runs r JOIN tree t ON r.parent_run_id = t.id WHERE r.tenant_id = $1 AND r.erased_at IS NULL
+		SELECT r.id FROM runs r JOIN tree t ON r.parent_run_id = t.id WHERE r.tenant_id = $1 AND r.erased_at IS NULL AND r.id NOT IN (SELECT id FROM evalset)
 	) SELECT id FROM tree`, tenant, arg)
 	if err != nil {
 		return nil, err
@@ -334,8 +339,8 @@ func (e *Eraser) barrier(ctx context.Context, tx pgx.Tx, tenant string, sc scope
 			return nil, err
 		}
 	} else {
-		rows, err := tx.Query(ctx, `SELECT id FROM threads WHERE tenant_id = $1 AND owner = $2 AND erased_at IS NULL
-			AND id NOT IN (SELECT thread_id FROM runs WHERE tenant_id = $1 AND purpose = 'evaluation') ORDER BY id`, tenant, sc.owner)
+		rows, err := tx.Query(ctx, `WITH RECURSIVE `+evalCTE+` SELECT id FROM threads WHERE tenant_id = $1 AND owner = $2 AND erased_at IS NULL
+			AND id NOT IN (SELECT thread_id FROM runs WHERE tenant_id = $1 AND id IN (SELECT id FROM evalset)) ORDER BY id`, tenant, sc.owner)
 		if err != nil {
 			return nil, err
 		}
@@ -411,7 +416,10 @@ func (e *Eraser) barrier(ctx context.Context, tx pgx.Tx, tenant string, sc scope
 		source = "erasure"
 	}
 	if erased {
-		rows, err := tx.Query(ctx, `SELECT credential_refresh, cmi_credential FROM runs WHERE tenant_id = $1 AND id = ANY($2) AND (credential_refresh IS NOT NULL OR cmi_credential IS NOT NULL)`, tenant, res.runs)
+		// the gateway that issued a credential is the one its release names; the token is revoked there and nowhere else
+		rows, err := tx.Query(ctx, `SELECT r.credential_refresh, r.cmi_credential, coalesce(ar.document::jsonb #>> '{definition,tools,gateway}', '')
+			FROM runs r LEFT JOIN agent_releases ar ON ar.id = r.release_id
+			WHERE r.tenant_id = $1 AND r.id = ANY($2) AND (r.credential_refresh IS NOT NULL OR r.cmi_credential IS NOT NULL)`, tenant, res.runs)
 		if err != nil {
 			return nil, err
 		}
@@ -422,12 +430,13 @@ func (e *Eraser) barrier(ctx context.Context, tx pgx.Tx, tenant string, sc scope
 		var tokens []sealedToken
 		for rows.Next() {
 			var gw, cmi []byte
-			if err := rows.Scan(&gw, &cmi); err != nil {
+			var gwName string
+			if err := rows.Scan(&gw, &cmi, &gwName); err != nil {
 				rows.Close()
 				return nil, err
 			}
 			if len(gw) > 0 {
-				tokens = append(tokens, sealedToken{"gateway", gw})
+				tokens = append(tokens, sealedToken{"gateway:" + gwName, gw})
 			}
 			if len(cmi) > 0 {
 				tokens = append(tokens, sealedToken{"cmi", cmi})
@@ -445,6 +454,9 @@ func (e *Eraser) barrier(ctx context.Context, tx pgx.Tx, tenant string, sc scope
 	}
 	now := e.now()
 	all := append(append([]string{}, pk...), refs...)
+	if e.Redact == nil {
+		all = nil // no CMI is configured: there are no packages or memories of this HOST in it to redact
+	}
 	for i := 0; i < len(all); i += cmiclient.MaxRedactionIDs {
 		end := min(i+cmiclient.MaxRedactionIDs, len(all))
 		var cp, cr []string
@@ -560,11 +572,15 @@ func (e *Eraser) DeleteThread(ctx context.Context, tenant, owner, threadID strin
 	}
 	var delID string
 	err := retried(func() error {
+		delID = ""
 		return e.inTenant(ctx, tenant, func(tx pgx.Tx) error {
 			var o, kind *string
 			var by *string
 			err := tx.QueryRow(ctx, `SELECT owner, erased_kind, erased_by::text FROM threads WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, tenant, threadID).Scan(&o, &kind, &by)
-			if errors.Is(err, pgx.ErrNoRows) || err == nil && (*o != owner || kind != nil && *kind != "deleted") {
+			if err == nil && kind != nil && *kind == "erased" {
+				return nil // erased with its subject already: nothing is left to delete (design 5.2: what is erased already is a success)
+			}
+			if errors.Is(err, pgx.ErrNoRows) || err == nil && *o != owner {
 				return fail("NOT_FOUND", "thread not found")
 			}
 			if err != nil {
@@ -581,6 +597,13 @@ func (e *Eraser) DeleteThread(ctx context.Context, tenant, owner, threadID strin
 			if child {
 				return fail("NOT_FOUND", "thread not found") // the thread of a sub-agent run goes with its parent's
 			}
+			var evaluation bool // evaluation runs are accountability records (section 9), not conversations
+			if err := tx.QueryRow(ctx, `WITH RECURSIVE `+evalCTE+` SELECT EXISTS (SELECT 1 FROM runs WHERE tenant_id = $1 AND thread_id = $2 AND id IN (SELECT id FROM evalset))`, tenant, threadID).Scan(&evaluation); err != nil {
+				return err
+			}
+			if evaluation {
+				return fail("NOT_FOUND", "thread not found")
+			}
 			delID = NewUUID()
 			var hm any
 			if e.Keys != nil {
@@ -595,6 +618,9 @@ func (e *Eraser) DeleteThread(ctx context.Context, tenant, owner, threadID strin
 	})
 	if err != nil {
 		return err
+	}
+	if delID == "" {
+		return nil
 	}
 	return e.finishDeletion(ctx, tenant, delID)
 }
@@ -822,11 +848,14 @@ func (e *Eraser) advance(ctx context.Context, tenant, id string) (bool, error) {
 	}); err != nil {
 		return false, err
 	}
-	var purged, sessions, decisions, scrubbed int
+	var purged, sessions, decisions, scrubbed, renamed int
 	if err := retried(func() error {
 		return e.inTenant(ctx, tenant, func(tx pgx.Tx) error {
 			var err error
 			if purged, err = e.purge(ctx, tx, tenant, id); err != nil {
+				return err
+			}
+			if renamed, err = e.unnameDeleted(ctx, tx, tenant, subject); err != nil {
 				return err
 			}
 			tag, err := tx.Exec(ctx, `UPDATE threads SET session_id = NULL WHERE tenant_id = $1 AND session_id IN (SELECT id FROM sessions WHERE tenant_id = $1 AND owner = $2)`, tenant, subject)
@@ -858,7 +887,7 @@ func (e *Eraser) advance(ctx context.Context, tenant, id string) (bool, error) {
 	}); err != nil {
 		return false, err
 	}
-	rows := purged + len(tombstoned.runs) + len(tombstoned.threads)
+	rows := purged + renamed + len(tombstoned.runs) + len(tombstoned.threads)
 	set(DomainConversations, "done", rows, "")
 	set(DomainSessions, "done", sessions, "")
 	set(DomainToolDecisions, "done", decisions, "")
@@ -878,7 +907,11 @@ func (e *Eraser) advance(ctx context.Context, tenant, id string) (bool, error) {
 		}
 		return "done"
 	}
-	set(DomainCMI, stateOf(cmiOpen), cmiAll, "")
+	if e.Redact == nil {
+		set(DomainCMI, "done", 0, "no CMI configured")
+	} else {
+		set(DomainCMI, stateOf(cmiOpen), cmiAll, "")
+	}
 	set(DomainCredentials, stateOf(revokeOpen), revokeAll, "")
 
 	finalStatus := "pending"
@@ -890,6 +923,14 @@ func (e *Eraser) advance(ctx context.Context, tenant, id string) (bool, error) {
 	}
 	if allDone {
 		leaks, err := e.verify(ctx, tenant, id, subject)
+		for try := 0; err == nil && len(leaks) > 0 && try < 3; try++ {
+			// a conversation the subject deleted between the cleanup and the scan names them for a moment: clean once more, look again
+			if err = retried(func() error {
+				return e.inTenant(ctx, tenant, func(tx pgx.Tx) error { _, err := e.unnameDeleted(ctx, tx, tenant, subject); return err })
+			}); err == nil {
+				leaks, err = e.verify(ctx, tenant, id, subject)
+			}
+		}
 		switch {
 		case err != nil:
 			return false, err
@@ -913,6 +954,20 @@ func (e *Eraser) advance(ctx context.Context, tenant, id string) (bool, error) {
 		return err
 	})
 	return changed, err
+}
+
+// unnameDeleted replaces the subject on the tombstones of conversations they deleted themselves (those keep the owner so that the owner is told
+// 410 and a repeated delete is a success): once the subject is erased nothing may name them.
+func (e *Eraser) unnameDeleted(ctx context.Context, tx pgx.Tx, tenant, subject string) (int, error) {
+	n := 0
+	for _, tb := range []string{"threads", "runs"} {
+		tag, err := tx.Exec(ctx, `UPDATE `+tb+` SET owner = $3 WHERE tenant_id = $1 AND owner = $2 AND erased_kind = 'deleted'`, tenant, subject, ErasedMarker)
+		if err != nil {
+			return n, err
+		}
+		n += int(tag.RowsAffected())
+	}
+	return n, nil
 }
 
 // declared are the tables the verification leaves out, because they are records that are kept on purpose: the administrative
@@ -948,7 +1003,7 @@ func (e *Eraser) verify(ctx context.Context, tenant, id, subject string) ([]stri
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		needles := append([]string{subject}, ids...)
+		needles := verifyNeedles(subject, ids)
 		trows, err := tx.Query(ctx, `SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' ORDER BY 1`)
 		if err != nil {
 			return err
@@ -971,18 +1026,26 @@ func (e *Eraser) verify(ctx context.Context, tenant, id, subject string) ([]stri
 		sort.Strings(tables)
 		for _, t := range tables {
 			filter := ``
-			switch t {
+			ev := `SELECT id FROM evalset`
+			evThreads := `SELECT thread_id FROM runs WHERE id IN (SELECT id FROM evalset)`
+			switch t { // the evaluation runs, and what hangs on them, are accountability records
 			case "runs":
-				filter = ` AND t.purpose IS DISTINCT FROM 'evaluation'`
-			case "threads":
-				filter = ` AND t.id NOT IN (SELECT thread_id FROM runs WHERE purpose = 'evaluation')`
+				filter = ` AND t.id NOT IN (` + ev + `)`
+			case "threads", "thread_messages", "citation_counters", "citation_known":
+				col := "thread_id"
+				if t == "threads" {
+					col = "id"
+				}
+				filter = ` AND t.` + col + ` NOT IN (` + evThreads + `)`
+			case "run_events", "tool_calls", "run_sources", "run_steps":
+				filter = ` AND t.run_id NOT IN (` + ev + `)`
 			}
 			keys := keyColumns[t]
 			if keys == nil {
 				keys = []string{}
 			}
 			var n int
-			if err := tx.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s t WHERE EXISTS (SELECT 1 FROM unnest($1::text[]) AS n WHERE strpos((to_jsonb(t) - $2::text[])::text, n) > 0)`+filter, pgx.Identifier{t}.Sanitize()), needles, keys).Scan(&n); err != nil {
+			if err := tx.QueryRow(ctx, fmt.Sprintf(`WITH RECURSIVE `+evalCTE+` SELECT count(*) FROM %s t WHERE EXISTS (SELECT 1 FROM unnest($2::text[]) AS n WHERE strpos((to_jsonb(t) - $3::text[])::text, n) > 0)`+filter, pgx.Identifier{t}.Sanitize()), tenant, needles, keys).Scan(&n); err != nil {
 				return err
 			}
 			if n > 0 {
@@ -1118,7 +1181,7 @@ func (e *Eraser) deliverOne(ctx context.Context, it outboxItem) error {
 		if e.Redact == nil {
 			return errors.New("no CMI is configured")
 		}
-		return e.Redact(ctx, it.pk, it.refs)
+		return e.Redact(ctx, it.tenant, it.pk, it.refs)
 	case "revoke":
 		if e.Revoke == nil {
 			return errors.New("no revocation is configured")
@@ -1179,19 +1242,26 @@ func (s *Store) RunErased(ctx context.Context, tenant, runID string) (bool, erro
 	return erased, err
 }
 
-// threadGone fails with GONE when the id is a tombstone: a create, replay or resume that names it is refused for ever.
-func threadGone(ctx context.Context, tx pgx.Tx, threadID string) error {
+// threadGone refuses a create, replay or resume that names the id of a deleted conversation. Its owner is told GONE (410: the id is burnt for
+// ever); anybody else is told what they would be told about a live thread of someone else (foreign: FORBIDDEN for a run, CONFLICT for a
+// thread), so that the answer does not say that it was deleted.
+func threadGone(ctx context.Context, tx pgx.Tx, threadID, owner, foreign string) error {
 	if threadID == "" {
 		return nil
 	}
-	var gone bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM thread_tombstones WHERE id = $1)`, threadID).Scan(&gone); err != nil {
+	var gone, mine bool
+	if err := tx.QueryRow(ctx, `SELECT count(*) > 0, coalesce(bool_or(owner = $2), false) FROM thread_tombstones WHERE id = $1`, threadID, owner).Scan(&gone, &mine); err != nil {
 		return err
 	}
-	if gone {
+	switch {
+	case !gone:
+		return nil
+	case mine:
 		return fail("GONE", "the conversation was deleted; its id cannot be used again")
+	case foreign == "CONFLICT":
+		return fail("CONFLICT", "thread %s exists", threadID)
 	}
-	return nil
+	return fail("FORBIDDEN", "thread belongs to another user")
 }
 
 // RunTombstone tells a stream that asks for a run it cannot see why: GONE when the run is a tombstone the caller deleted themselves (the
@@ -1215,4 +1285,16 @@ func nz(s []string) []string {
 		return []string{}
 	}
 	return s
+}
+
+// verifyNeedles are what the verification looks for: the subject, the subject as the JSON text of a row spells it (quotes and backslashes
+// escaped), and the ids of the runs and threads the erasure tombstoned.
+func verifyNeedles(subject string, ids []string) []string {
+	out := []string{subject}
+	if b, err := json.Marshal(subject); err == nil {
+		if esc := string(b[1 : len(b)-1]); esc != subject {
+			out = append(out, esc)
+		}
+	}
+	return append(out, ids...)
 }

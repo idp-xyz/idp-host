@@ -428,7 +428,17 @@ func (r *Remember) postFact(ctx context.Context, skip func(context.Context) bool
 }
 
 // subjectBeingErased reports whether a 409 of the CMI says the subject is being erased (idp-cmi H6: pending, running or failed erasure): no
-// memory is written into their scope, now or on a retry. A 409 that does not say so is the idempotent replay.
+// memory is written into their scope, now or on a retry. It matches the stable error code SUBJECT_ERASING; the text "being erased" is only a
+// fallback for a CMI that does not send the code yet. A 409 that says neither is the idempotent replay.
 func subjectBeingErased(body []byte) bool {
+	var e struct {
+		Code  string `json:"code"`
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &e) == nil && (e.Code == "SUBJECT_ERASING" || e.Error.Code == "SUBJECT_ERASING") {
+		return true
+	}
 	return bytes.Contains(bytes.ToLower(body), []byte("being erased"))
 }

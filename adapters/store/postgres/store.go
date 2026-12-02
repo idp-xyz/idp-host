@@ -73,6 +73,11 @@ func Open(ctx context.Context, url string, box *credential.Box) (*Store, error) 
 		pool.Close()
 		return nil, fmt.Errorf("schema not migrated (run idp-host migrate): %w", err)
 	}
+	var eraser bool // H6: the service login must not be able to do what only the erasure login may (delete events, mark rows erased)
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1) AND pg_has_role(current_user, $1, 'USAGE')`, EraserRole).Scan(&eraser); err == nil && eraser {
+		pool.Close()
+		return nil, errors.New("refusing to run the service as a member of " + EraserRole + ": the erasure login is a separate login")
+	}
 	if want := latest(); version != want {
 		pool.Close()
 		return nil, fmt.Errorf("schema at version %d, binary needs %d (run idp-host migrate)", version, want)

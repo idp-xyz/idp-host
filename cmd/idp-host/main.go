@@ -513,35 +513,43 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 		defer er.Close()
 		er.Log = log
 		if cmiClient != nil {
-			er.Redact = func(ctx context.Context, pk, refs []string) error {
-				bearer := cmiKey
-				if cmiToken != nil {
-					t, err := cmiToken(ctx)
-					if err != nil {
-						return errors.New("the HOST's own CMI credential could not be obtained")
-					}
-					bearer = t
+			// the HOST's own service credential for the CMI, by tenant (not the members' delegation, and not the reader's)
+			bearer, err := cmiService(cfg.CMI, func(a config.GatewayAuth) (func(context.Context) (string, error), error) {
+				if a.Mode == "static" {
+					return func(context.Context) (string, error) { return a.APIKey, nil }, nil
 				}
-				return cmiClient.Redact(ctx, bearer, pk, refs)
+				svc, err := serviceCredential(a)
+				if err != nil {
+					return nil, err
+				}
+				return svc.Token, nil
+			})
+			if err != nil {
+				return err
+			}
+			er.Redact = func(ctx context.Context, tenant string, pk, refs []string) error {
+				tok, err := bearer(ctx, tenant)
+				if err != nil {
+					return err
+				}
+				return cmiClient.Redact(ctx, tok, pk, refs)
 			}
 		}
 		er.Revoke = func(ctx context.Context, kind, token string) error {
+			// the token is revoked at the authorization server that issued it, and only there: "cmi", or "gateway:<name>" for the gateway
+			// the run's release named
 			if kind == "cmi" {
 				if cmiAuth.Exchanger == nil {
 					return errors.New("no CMI delegation is configured")
 				}
 				return cmiAuth.Exchanger.Revoke(ctx, token)
 			}
-			var last error = errors.New("no session-bound gateway is configured")
-			for _, a := range gatewayAuth {
-				if a.Exchanger == nil || !a.Exchanger.SessionBound {
-					continue
-				}
-				if last = a.Exchanger.Revoke(ctx, token); last == nil {
-					return nil
-				}
+			name := strings.TrimPrefix(kind, "gateway:")
+			a, ok := gatewayAuth[name]
+			if !ok || a.Exchanger == nil {
+				return fmt.Errorf("gateway %q is not configured here, so its token cannot be revoked", name)
 			}
-			return last
+			return a.Exchanger.Revoke(ctx, token)
 		}
 		srvAPI.Eraser = er
 		wg.Add(1)

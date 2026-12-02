@@ -2030,3 +2030,42 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | 配额不因删除退回 | 净化里删 `run_steps` | `TestH6DeleteThreadLeavesAnInvisiblePermanentTombstone`（用量数断言） |
 
 **没有单独变红的几行（说明，不是遗漏）：** `ExpireConfirmations` 对刚被擦除的运行跳过：列出待确认运行的查询本身已被策略过滤，只有"列出之后、加锁之前被擦除"的窄窗口会走到这个分支，无法确定性复现，保留为竞态防护；`CreateRun`、`Preflight`、`FindReplay*` 里的 `threadGone` 是层层设防，单独拿掉任何一层其余层仍使测试通过（任何一层都挡得住）。
+
+## 52. D108–D116：H6 独立评审后的修订（2026-12-02，决策人委托维护方决定）
+
+迁移 0018 还没有推送，修订**原地改动**（`run_steps.worker` 新列、擦除角色的 SELECT 授权收窄），不另加迁移。
+
+| # | 决策 | 理由 |
+|---|---|---|
+| D108 | **删除过会话的主体也能被擦除。** `deleted` 墓碑保留 `owner`（让本人得 410、重复删得 204），主体擦除时 `advance()` 把该主体名下 `erased_kind = deleted` 的线程与运行墓碑的 `owner` 换成 `[erased]`（`unnameDeleted`），验证前再清一次，发现残留就重做并重扫（至多 3 次），盖住删除与擦除赛跑。 | 评审复现：删过会话的主体永远 `failed` |
+| D109 | **CMI 服务凭据按租户，且启动时必须有。** 新配置 `cmi.service: {auth, tenants: {<租户 id>: auth}}`（只许 static 或 client_credentials，不许 delegation）；默认顺序：`cmi.service.tenants[租户]`，再 `cmi.service.auth`，再 `cmi.remember.auth`（HOST 的服务账号 `idp-host-svc`，启用且为 static 或 client_credentials 时）。外发行的租户决定用哪个令牌（`Eraser.Redact(ctx, tenant, …)`）；租户没有凭据是错误，记日志、带退避重试，**不算完成**，也不发空令牌。配了 CMI 又启用删除或擦除而没有任何服务凭据，**HOST 拒绝启动**（`cmiService`，测试 `TestTheCMIServiceCredentialIsResolvedPerTenantAndRequiredOtherwise`）。 | `cmi.auth.mode: delegation` 是平台的模式，那时没有 `cmiKey`/`cmiToken`，外发带空令牌；CMI 从令牌取租户 |
+| D110 | **被擦除运行在途的模型调用仍计入配额。** `run_steps.worker` 记开这一步的 worker；`FinishStep` 因运行已被擦除而被围栏时，仍把词元数与耗时写到该 worker 自己那一行（按运行、步、worker 匹配，且只写还没结束的行），调用方照样得到 `ErrFenced`，别的什么也不写。 | 评审复现：Claim、StartStep、删除、FinishStep(50,800) 后用量没有记下，可用删除躲配额 |
+| D111 | **没有 CMI 时擦除能验证。** `Eraser.Redact == nil`（没配 CMI）时不写 `cmi` 外发行，CMI 域记为完成（"no CMI configured"）。 | 没有 CMI 就没有包与记忆 |
+| D112 | **评测运行与其子运行是问责记录，成组保留。** `DeleteThread` 对含评测运行（或其下的运行）的线程答 404，与"不是你的"同一个正文；主体擦除的屏障与验证把评测运行连同它下面所有运行（递归 `evalset`）一起排除。 | 第 9 节 |
+| D113 | **路由模板真正传到跨度与指标。** 认证给 mux 的是请求的副本，外层拿不到 `r.Pattern`，跨度叫 `GET (unmatched)`，指标标签是 `unmatched`。现在外层中间件在上下文里放一个持有者，包在 mux 外面的 `observability.RecordRoute` 在路由之后填入模板，`HTTPMiddleware` 与 `HTTPMetrics` 都读它；500 日志写模板不写原始路径（`routePattern`）。测试走真实的处理器栈（`TestTheRoutePatternReachesTheSpanAndTheMetricThroughTheRealStack`）。 | 评审复现 |
+| D114 | **事实与 409。** 事实的来源引用是 `run:<id>/fact/<key>`，HOST 继续只发 `run:<id>`（CMI 匹配 `run:<id>` 及其下），每个运行（含子运行）都有一条，测试 `TestH6EveryRunOfAThreadIsSentAsARunRef`。擦除中的主体的 409 按稳定错误码 `SUBJECT_ERASING` 认，"being erased" 文字只作后备。 | CMI 一侧的约定 |
+| D115 | **墓碑 id 的回答按调用者区分。** 只有墓碑的本人（`deleted` 且属主相同）得 410；别的成员得活着的别人线程一向会得的回答（创建运行 403，创建线程 409），不暗示它被删过；主体擦除掉的墓碑属主已不可知，对所有人都是这个回答。`DELETE` 一个已经随主体擦除的线程是 204（设计：对已擦除部分直接返回成功；这让陌生人能分辨"已擦除的 id"与"不存在的 id"，只泄露这一点）。 | 评审 |
+| D116 | **小修。** 刷新令牌连同签发它的网关名（发布件的 `tools.gateway`）一起入队，只在那一个授权服务器注销（kind `gateway:<名>`，不再逐个网关试到第一个 2xx）；验证也搜主体的 JSON 转义写法；擦除角色去掉用不上的 SELECT（只留 `run_steps`、`agent_releases`、`schema_migrations`）；`Open()` 发现服务登录是 `idp_host_eraser` 的成员就拒绝启动。 | 评审 |
+
+**移除行（D108–D116）——每一行都跑过：拿掉控制，指定的测试变红。**
+
+| 行为 | 移除 | 测试（变红的） |
+|---|---|---|
+| 删过会话的主体可擦除 | 两处 `unnameDeleted` 都不做 | `TestH6ASubjectWhoDeletedAConversationCanBeErased`（单拿掉主清理一处仍绿：验证前的重试清理兜底） |
+| 在途调用的词元计入 | 围栏时不写；或不按 worker 匹配 | `TestH6TheTokensOfAFencedStepStillCountForTheQuota` |
+| 没有 CMI 不写外发行 | 不判 `Redact == nil` | `TestH6AnErasureVerifiesWithoutACMI` |
+| 评测线程不能删 | 去掉检查 | `TestH6EvaluationRunsAreNotConversations` |
+| 擦除保留评测运行 | 候选不排除 `evalset` | 同上 |
+| 本人 410、别人不是 | 总是 410 | `TestH6DeleteThreadLeavesAnInvisiblePermanentTombstone` |
+| 已随主体擦除的线程再删是 204 | 去掉分支 | `TestH6DeleteOfAnAlreadyErasedThreadIsSuccess` |
+| 服务登录不能是擦除登录 | 去掉检查 | `TestH6TheServiceStoreRefusesTheErasureLogin` |
+| 擦除角色没有用不上的 SELECT | 恢复授权 | 同上 |
+| 按签发网关注销 | 不带网关名 | `TestH6ErasureRevokesTheRefreshTokenAndClearsTheSealedCredentials` |
+| 验证搜转义写法 | 不加转义的 needle | `TestVerificationNeedlesIncludeTheJSONEscapedSubject` |
+| 路由模板到跨度与指标 | 不包 `RecordRoute` | `TestTheRoutePatternReachesTheSpanAndTheMetricThroughTheRealStack` |
+| 500 日志写模板 | 写原始路径 | `TestAServerErrorLogsTheRoutePatternNotThePath` |
+| 409 按错误码 | 不认 `SUBJECT_ERASING` | `TestTheErasingSubject409IsRecognisedByCodeThenByText` |
+| 服务凭据默认取 remember.auth；没有就拒绝启动 | 去掉两处之一 | `TestTheCMIServiceCredentialIsResolvedPerTenantAndRequiredOtherwise` |
+| 按租户用凭据、缺凭据不算完成 | （由 `Eraser.Redact` 带租户保证）| `TestH6RedactionsUseTheirTenantsCredential`（改前 `Redact` 不带租户，测试按新签名写成） |
+
+没有单独变红的：CMI 域"no CMI configured"的显式分支（没有行时本来就是完成，只是文字）、`treeRuns` 递归里对 `evalset` 的第二处排除（根上的排除已挡住，层层设防）。

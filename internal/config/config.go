@@ -64,6 +64,17 @@ type CMI struct {
 	// Remember makes the HOST append an episodic memory to the CMI when a run of an agent that uses
 	// CMI context completes (ADR-0001 D33). Optional; off unless enabled.
 	Remember *Remember `yaml:"remember"`
+	// Service is the HOST's own credential for the CMI's HOST route (redaction after a conversation deletion or a subject erasure, H6; the CMI
+	// role cmi-host). Auth is the default, Tenants (by tenant id) the credential of a tenant that has its own, because the CMI takes the
+	// tenant from the token. Both static or client_credentials, never delegation. Absent: the credential of cmi.remember.auth (the HOST's
+	// service account, when it is static or client_credentials) is the default.
+	Service *CMIService `yaml:"service"`
+}
+
+// CMIService is the HOST's own credentials for the CMI's HOST route, by tenant.
+type CMIService struct {
+	Auth    GatewayAuth            `yaml:"auth"`
+	Tenants map[string]GatewayAuth `yaml:"tenants"`
 }
 
 // Remember configures the memory the HOST writes after a completed run (D33). Auth is the WRITER
@@ -344,6 +355,27 @@ type GatewayAuth struct {
 	SessionBound bool `yaml:"sessionBound"`
 }
 
+// serviceAuth validates the HOST's own credential for a downstream service and reads its secret: client_credentials or static only.
+func serviceAuth(where string, a *GatewayAuth) error {
+	var err error
+	switch a.Mode {
+	case "client_credentials":
+		if a.TokenEndpoint == "" || a.ClientID == "" || a.Audience == "" {
+			return fmt.Errorf("%s: client_credentials needs tokenEndpoint, clientId and audience", where)
+		}
+		if a.ClientSecret, err = secret(a.ClientSecret, a.ClientSecretFile); err != nil || a.ClientSecret == "" {
+			return fmt.Errorf("%s: client_credentials needs clientSecret[File]", where)
+		}
+	case "static":
+		if a.APIKey, err = secret(a.APIKey, a.APIKeyFile); err != nil || a.APIKey == "" {
+			return fmt.Errorf("%s: static auth needs apiKey[File]", where)
+		}
+	default:
+		return fmt.Errorf("%s: mode must be client_credentials or static (the service credential is the HOST's own, not a delegation)", where)
+	}
+	return nil
+}
+
 var nameRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$`)
 
 // Load reads and validates the file; secrets referenced by file are read into the Secret fields.
@@ -455,6 +487,20 @@ func Load(path string) (*File, error) {
 			}
 		default:
 			return nil, errors.New("cmi: auth.mode must be delegation, client_credentials or static")
+		}
+		if sv := c.Service; sv != nil {
+			if sv.Auth.Mode != "" {
+				if err := serviceAuth("cmi.service.auth", &sv.Auth); err != nil {
+					return nil, err
+				}
+			}
+			for tenant, a := range sv.Tenants {
+				a := a
+				if err := serviceAuth("cmi.service.tenants."+tenant, &a); err != nil {
+					return nil, err
+				}
+				sv.Tenants[tenant] = a
+			}
 		}
 		if r := c.Remember; r != nil {
 			if r.Source == "" {

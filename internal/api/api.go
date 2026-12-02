@@ -169,7 +169,7 @@ func (a *API) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		}
 		pb = transport.Fail(status, se.Code, se.Message)
 	default:
-		a.Log.Error("request failed", "method", r.Method, "path", r.URL.Path, "error", err, "trace", observability.TraceID(r.Context()))
+		a.Log.Error("request failed", "method", r.Method, "route", routePattern(r), "error", err, "trace", observability.TraceID(r.Context()))
 		pb = transport.Fail(http.StatusInternalServerError, "INTERNAL", "internal error")
 	}
 	transport.WriteProblem(w, pb)
@@ -595,7 +595,7 @@ func (a *API) Handler() http.Handler {
 		a.stream(w, r, p.Tenant, ownerScope(p), out.ID, 0)
 	}))
 	a.a2aRoutes(mux)
-	var h http.Handler = a.authenticate(mux)
+	var h http.Handler = a.authenticate(observability.RecordRoute(mux))
 	if a.Metrics != nil {
 		h = observability.HTTPMetrics(a.Metrics, "idp_host", h)
 	}
@@ -1091,4 +1091,12 @@ func rawRequestHash(agentID, releaseID string, in agui.RunAgentInput, opts run.O
 	return canonical.Digest(map[string]any{"agent": agentID, "release": releaseID, "messages": in.Messages, "tools": in.Tools, "context": in.Context,
 		"props": run.WithoutFileOptions(in.ForwardedProps), "attachments": atts, "delivery": opts.Delivery != nil, "toolExecution": opts.ToolExecution,
 		"maxOutputTokens": opts.MaxOutputTokens, "executionRef": opts.ExecutionRef})
+}
+
+// routePattern is the route template of a request for logs (H6: the raw path carries run and thread ids); a request no route matched has none.
+func routePattern(r *http.Request) string {
+	if r.Pattern != "" {
+		return r.Pattern
+	}
+	return "(unmatched)"
 }
