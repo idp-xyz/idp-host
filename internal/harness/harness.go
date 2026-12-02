@@ -1824,6 +1824,9 @@ func (h *Harness) remember(x cmiclient.Exchange, subject string) {
 		if h.Remember.Mode != "facts" { // turns (default) and both: the episodic record of the run (D33)
 			outcome, err := h.Remember.Write(ctx, x, token)
 			count(outcome)
+			if outcome == cmiclient.OutcomeRefusedErasing {
+				h.Log.Info("memory not written: the subject is being erased", "run", x.RunID)
+			}
 			if err != nil {
 				h.Log.Warn("memory not written", "run", x.RunID, "outcome", outcome, "error", sanitize(err))
 			}
@@ -1832,6 +1835,9 @@ func (h *Harness) remember(x cmiclient.Exchange, subject string) {
 			outcomes, err := h.Remember.Learn(ctx, x, token)
 			for _, o := range outcomes {
 				count(o)
+				if o == cmiclient.OutcomeRefusedErasing {
+					h.Log.Info("fact not written: the subject is being erased", "run", x.RunID)
+				}
 			}
 			if err != nil {
 				h.Log.Warn("facts not learned", "run", x.RunID, "outcomes", outcomes, "error", sanitize(err))

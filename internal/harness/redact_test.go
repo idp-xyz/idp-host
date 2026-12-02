@@ -1,10 +1,16 @@
 package harness
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"idp-host/internal/cmiclient"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"idp-host/internal/mcpclient"
@@ -51,5 +57,29 @@ func TestRememberGuardIsWiredToTheStore(t *testing.T) {
 	defer spy.mu.Unlock()
 	if m.asked == 0 || len(spy.bodies) != 0 {
 		t.Fatalf("asked %d times, %d writes reached the CMI", m.asked, len(spy.bodies))
+	}
+}
+
+// idp-cmi H6: a 409 "being erased" to the memory write is final, logged at info without content, and not retried.
+func TestAMemoryWriteRefusedForAnErasingSubjectIsLoggedAtInfoWithoutContent(t *testing.T) {
+	e := setup(t)
+	var logs bytes.Buffer
+	e.h.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	var posts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		posts.Add(1)
+		w.WriteHeader(409)
+		_, _ = w.Write([]byte(`{"error":{"code":"CONFLICT","message":"the subject is being erased: no memory is written into their scope"}}`))
+	}))
+	defer srv.Close()
+	e.h.Remember = rememberer(&cmiclient.Client{Endpoint: srv.URL, HTTP: srv.Client()})
+	m := newMem(cmiAgent(), user("a private sentence PRIVATE-WORDS"), run.Input{})
+	m.rc.Release.AgentName = "support"
+	e.h.Store = m
+	_ = e.h.Run(context.Background(), claim)
+	e.h.WaitMemory()
+	line := logs.String()
+	if posts.Load() != 1 || !strings.Contains(line, "level=INFO") || !strings.Contains(line, "being erased") || strings.Contains(line, "PRIVATE-WORDS") || strings.Contains(line, "level=WARN msg=\"memory not written\"") {
+		t.Fatalf("%d posts: %s", posts.Load(), line)
 	}
 }

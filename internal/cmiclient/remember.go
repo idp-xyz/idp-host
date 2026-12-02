@@ -19,13 +19,14 @@ import (
 
 // Outcomes of one remember attempt, as counted in idp_host_memory_writes_total{outcome}.
 const (
-	OutcomeWritten       = "written"        // the CMI recorded it (201)
-	OutcomeReplayed      = "replayed"       // the CMI already had it (200 replay or 409): success
-	OutcomeRejected      = "rejected"       // a 4xx other than 409/429: not retried (missing role or source, 422, ...)
-	OutcomeFailed        = "failed"         // unreachable or 5xx on every attempt
-	OutcomeAuthFailed    = "auth_failed"    // the writer credential could not be obtained
-	OutcomeNoToken       = "no_credential"  // delegation without a subject token to exchange
-	OutcomeSkippedErased = "skipped_erased" // the run was erased (H6) before the attempt: nothing was sent
+	OutcomeWritten        = "written"         // the CMI recorded it (201)
+	OutcomeReplayed       = "replayed"        // the CMI already had it (200 replay or 409): success
+	OutcomeRejected       = "rejected"        // a 4xx other than 409/429: not retried (missing role or source, 422, ...)
+	OutcomeFailed         = "failed"          // unreachable or 5xx on every attempt
+	OutcomeAuthFailed     = "auth_failed"     // the writer credential could not be obtained
+	OutcomeNoToken        = "no_credential"   // delegation without a subject token to exchange
+	OutcomeRefusedErasing = "refused_erasing" // the CMI answered 409: the subject is being erased (H6); final, not retried
+	OutcomeSkippedErased  = "skipped_erased"  // the run was erased (H6) before the attempt: nothing was sent
 )
 
 // Remember appends one episodic memory per completed run (ADR-0001 D33). Auth is the WRITER
@@ -173,8 +174,10 @@ func (r *Remember) Write(ctx context.Context, x Exchange, subjectToken func(cont
 				return OutcomeAuthFailed, errors.New("writer credential unreadable")
 			}
 		}
-		code, retry, _, err := r.post(ctx, timeout, "/v1/memory/records", b, IdempotencyKey(x.RunID), body)
+		code, retry, answer, err := r.post(ctx, timeout, "/v1/memory/records", b, IdempotencyKey(x.RunID), body)
 		switch {
+		case err == nil && code == http.StatusConflict && subjectBeingErased(answer):
+			return OutcomeRefusedErasing, nil
 		case err == nil && code == http.StatusCreated:
 			return OutcomeWritten, nil
 		case err == nil && (code == http.StatusOK || code == http.StatusConflict):
@@ -409,6 +412,8 @@ func (r *Remember) postFact(ctx context.Context, skip func(context.Context) bool
 			return OutcomeFactCreated, nil
 		case err == nil && code == http.StatusOK:
 			return OutcomeFactUnchanged, nil
+		case err == nil && code == http.StatusConflict && subjectBeingErased(answer):
+			return OutcomeRefusedErasing, nil
 		case err == nil && code == http.StatusConflict:
 			return OutcomeFactStale, nil
 		case err == nil && !retry:
@@ -420,4 +425,10 @@ func (r *Remember) postFact(ctx context.Context, skip func(context.Context) bool
 		}
 	}
 	return OutcomeFailed, last
+}
+
+// subjectBeingErased reports whether a 409 of the CMI says the subject is being erased (idp-cmi H6: pending, running or failed erasure): no
+// memory is written into their scope, now or on a retry. A 409 that does not say so is the idempotent replay.
+func subjectBeingErased(body []byte) bool {
+	return bytes.Contains(bytes.ToLower(body), []byte("being erased"))
 }

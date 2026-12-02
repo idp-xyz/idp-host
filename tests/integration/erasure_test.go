@@ -61,15 +61,15 @@ func (c *redactCMI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c.mu.Lock()
 	c.requests = append(c.requests, in)
 	c.mu.Unlock()
-	results := []map[string]any{}
+	pk, rr := []map[string]any{}, []map[string]any{}
 	for _, id := range in.PackageIDs {
-		results = append(results, map[string]any{"id": id, "status": "redacted"})
+		pk = append(pk, map[string]any{"id": id, "status": "redacted"})
 	}
 	for _, id := range in.RunRefs {
-		results = append(results, map[string]any{"id": id, "status": "redacted"})
+		rr = append(rr, map[string]any{"ref": id, "status": "erased", "records": 1})
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
+	_ = json.NewEncoder(w).Encode(map[string]any{"packages": pk, "runRefs": rr})
 }
 
 func (c *redactCMI) seen() (packages, refs map[string]bool, requests int) {

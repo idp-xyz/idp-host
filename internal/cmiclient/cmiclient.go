@@ -277,19 +277,33 @@ func (c *Client) Redact(ctx context.Context, bearer string, packageIDs, runRefs 
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode == http.StatusForbidden {
+		return fmt.Errorf("%w answered HTTP 403: the HOST's service credential lacks the CMI role cmi-host (configuration error)", ErrCMI)
+	}
 	if resp.StatusCode/100 != 2 {
 		return fmt.Errorf("%w answered HTTP %d", ErrCMI, resp.StatusCode)
 	}
+	// idp-cmi 1.9.0: {packages: [{id, status: redacted|not_found}], runRefs: [{ref, status: erased|none, records, erasureId?}]}; not_found and none are
+	// done (nothing there, or erased before). Anything else, and a body that is not this shape, is a failure to retry.
 	var out struct {
-		Results []struct {
+		Packages []struct {
 			Status string `json:"status"`
-		} `json:"results"`
+		} `json:"packages"`
+		RunRefs []struct {
+			Status string `json:"status"`
+		} `json:"runRefs"`
 	}
-	if json.Unmarshal(raw, &out) == nil {
-		for _, r := range out.Results {
-			if r.Status == "failed" {
-				return fmt.Errorf("%w: a redaction failed", ErrCMI)
-			}
+	if err := json.Unmarshal(raw, &out); err != nil || len(out.Packages) != len(packageIDs) || len(out.RunRefs) != len(runRefs) {
+		return fmt.Errorf("%w: the answer is not the redaction result", ErrCMI)
+	}
+	for _, p := range out.Packages {
+		if p.Status != "redacted" && p.Status != "not_found" {
+			return fmt.Errorf("%w: a package was not redacted", ErrCMI)
+		}
+	}
+	for _, r := range out.RunRefs {
+		if r.Status != "erased" && r.Status != "none" {
+			return fmt.Errorf("%w: a run reference was not erased", ErrCMI)
 		}
 	}
 	return nil
