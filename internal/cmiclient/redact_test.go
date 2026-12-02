@@ -20,7 +20,7 @@ func TestRedactPostsTheIdsAndReportsFailures(t *testing.T) {
 		RunRefs    []string `json:"runRefs"`
 	}
 	var auth, path string
-	answer := `{"packages":[{"id":"a","status":"not_found"}],"runRefs":[{"ref":"run:r1","status":"none","records":0}]}`
+	answer := `{"tenant":"t1","packages":[{"id":"a","status":"not_found"}],"runRefs":[{"ref":"run:r1","status":"none","records":0}]}`
 	status := 200
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth, path = r.Header.Get("Authorization"), r.URL.Path
@@ -36,13 +36,13 @@ func TestRedactPostsTheIdsAndReportsFailures(t *testing.T) {
 	if path != "/internal/v1/hosts/redactions" || auth != "Bearer tok" || len(got.PackageIDs) != 1 || got.PackageIDs[0] != "a" || len(got.RunRefs) != 1 || got.RunRefs[0] != "run:r1" {
 		t.Fatalf("%s %s %+v", path, auth, got)
 	}
-	for _, bad := range []string{`{"packages":[{"id":"a","status":"failed"}],"runRefs":[]}`, `{"results":[{"id":"a","status":"redacted"}]}`, `not json`, `{"packages":[],"runRefs":[]}`} {
+	for _, bad := range []string{`{"tenant":"t1","packages":[{"id":"a","status":"failed"}],"runRefs":[]}`, `{"results":[{"id":"a","status":"redacted"}]}`, `not json`, `{"tenant":"t1","packages":[],"runRefs":[]}`} {
 		answer = bad
 		if err := c.Redact(context.Background(), "tok", "t1", "", []string{"a"}, nil); err == nil {
 			t.Errorf("%s is not a result to accept", bad)
 		}
 	}
-	answer = `{"packages":[{"id":"a","status":"redacted"}],"runRefs":[{"ref":"run:r1","status":"erased","records":2,"erasureId":"e"}]}`
+	answer = `{"tenant":"t1","packages":[{"id":"a","status":"redacted"}],"runRefs":[{"ref":"run:r1","status":"erased","records":2,"erasureId":"e"}]}`
 	if err := c.Redact(context.Background(), "tok", "t1", "", []string{"a"}, []string{"run:r1"}); err != nil {
 		t.Errorf("erased: %v", err)
 	}
@@ -160,8 +160,9 @@ func TestRedactSendsTheSubjectAndChecksTheEchoedTenant(t *testing.T) {
 	if err := c.Redact(context.Background(), "tok", "t1", "carol", []string{"a"}, nil); err == nil || !strings.Contains(err.Error(), "tenant") {
 		t.Errorf("a tenant mismatch must be an error: %v", err)
 	}
+	// an answer that does not name the tenant is malformed: not done
 	answer = `{"packages":[{"id":"a","status":"redacted"}],"runRefs":[]}`
-	if err := c.Redact(context.Background(), "tok", "t1", "carol", []string{"a"}, nil); err != nil {
-		t.Errorf("a CMI that does not echo the tenant yet: %v", err)
+	if err := c.Redact(context.Background(), "tok", "t1", "carol", []string{"a"}, nil); err == nil || !strings.Contains(err.Error(), "tenant") {
+		t.Errorf("an answer without tenant must be an error: %v", err)
 	}
 }

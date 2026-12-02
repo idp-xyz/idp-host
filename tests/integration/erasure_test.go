@@ -39,6 +39,7 @@ type redactCMI struct {
 	mu       sync.Mutex
 	requests []redactRequest
 	failing  atomic.Bool
+	noTenant atomic.Bool                // answer without the top-level tenant (a malformed answer)
 	tenantOf func(bearer string) string // the tenant the CMI takes from a token
 }
 
@@ -76,7 +77,11 @@ func (c *redactCMI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		tenant = c.tenantOf(in.Bearer)
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"tenant": tenant, "packages": pk, "runRefs": rr})
+	body := map[string]any{"tenant": tenant, "packages": pk, "runRefs": rr}
+	if c.noTenant.Load() {
+		delete(body, "tenant")
+	}
+	_ = json.NewEncoder(w).Encode(body)
 }
 
 func (c *redactCMI) seen() (packages, refs map[string]bool, requests int) {
@@ -1438,5 +1443,26 @@ func TestH6ARealWorkersFencedModelCallStillCountsForTheQuota(t *testing.T) {
 		if prompt+completion == 0 || !estimated || !finished {
 			t.Errorf("%s: the step has %d + %d tokens, estimated %v, finished %v", how, prompt, completion, estimated, finished)
 		}
+	}
+}
+
+// An answer without the top-level tenant is malformed: the row is retried and is not done until the CMI names the tenant.
+func TestH6AnAnswerWithoutATenantIsNotDone(t *testing.T) {
+	x := newEraseEnv(t)
+	x.seed(x.tenantA, "ta-nt", "run-nt", "carol", "", "COMPLETED", 0, uuid())
+	x.cmi.noTenant.Store(true)
+	if err := x.er.DeleteThread(context.Background(), x.tenantA, "carol", "ta-nt"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	x.sweepAll()
+	if x.count(`SELECT count(*) FROM cmi_redaction_outbox WHERE done_at IS NULL`) == 0 || x.count(`SELECT coalesce(max(attempts), 0) FROM cmi_redaction_outbox`) == 0 {
+		t.Fatal("an answer without a tenant was counted as done")
+	}
+	x.cmi.noTenant.Store(false)
+	time.Sleep(200 * time.Millisecond)
+	x.sweepAll()
+	if x.count(`SELECT count(*) FROM cmi_redaction_outbox WHERE done_at IS NULL`) != 0 {
+		t.Fatal("not delivered once the CMI names the tenant")
 	}
 }

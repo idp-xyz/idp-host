@@ -303,7 +303,10 @@ func (c *Client) Redact(ctx context.Context, bearer, tenant, subject string, pac
 		return fmt.Errorf("%w: the answer is not the redaction result", ErrCMI)
 	}
 	// the CMI takes the tenant from the token and echoes it: a credential of another tenant gets every id back as not_found, which must not pass for done
-	if out.Tenant != "" && !strings.EqualFold(out.Tenant, tenant) {
+	if out.Tenant == "" {
+		return fmt.Errorf("%w: the answer does not name the tenant it redacted for (malformed)", ErrCMI)
+	}
+	if !strings.EqualFold(out.Tenant, tenant) {
 		return fmt.Errorf("%w: the CMI redacted for tenant %q, not %q (a service credential of another tenant: configuration error)", ErrCMI, out.Tenant, tenant)
 	}
 	for _, p := range out.Packages {
