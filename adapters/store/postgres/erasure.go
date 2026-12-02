@@ -114,6 +114,9 @@ type Eraser struct {
 	Settle  time.Duration
 	Backoff time.Duration
 	Log     *slog.Logger
+	// Fault is a test hook: asked before each unit of background work (stage "deletion", "erasure" or "delivery") with the tenant it is for; an
+	// error makes that unit fail as a real error would.
+	Fault func(stage, tenant string) error
 }
 
 // OpenEraser connects as the erasure login and verifies that it is not a role that bypasses row-level security.
@@ -175,6 +178,35 @@ func EnsureEraserLogin(ctx context.Context, ownerURL, user, password string) err
 	}
 	_, err = conn.Exec(ctx, fmt.Sprintf(`GRANT %s TO %s`, EraserRole, user))
 	return err
+}
+
+func (e *Eraser) fault(stage, tenant string) error {
+	if e.Fault == nil {
+		return nil
+	}
+	return e.Fault(stage, tenant)
+}
+
+// reservedSubject says why a string cannot be the subject of an erasure: it is empty, a placeholder or a marker the HOST itself writes
+// ("(none)", "[erased]", "erased-…", "deleted-…"), has control characters or is too long. Such a request is refused (422) before anything is stored,
+// so that an erasure never "verifies" against nothing by being asked for a name that no member can have.
+func reservedSubject(subject string) string {
+	t := strings.TrimSpace(subject)
+	low := strings.ToLower(t)
+	switch {
+	case t == "":
+		return "subject is required"
+	case len(subject) > 512:
+		return "subject is at most 512 characters"
+	case low == "(none)" || low == ErasedMarker || strings.HasPrefix(low, "erased-") || strings.HasPrefix(low, "deleted-"):
+		return "subject is a reserved word"
+	}
+	for _, r := range subject {
+		if r < 0x20 || r == 0x7f {
+			return "subject has control characters"
+		}
+	}
+	return ""
 }
 
 func (e *Eraser) now() time.Time {
@@ -667,8 +699,8 @@ func (e *Eraser) RequestErasure(ctx context.Context, tenant, requester, subject,
 	if e.Keys == nil {
 		return nil, false, fail("UNAVAILABLE", "erasure is not configured (the erasure key is missing)")
 	}
-	if strings.TrimSpace(subject) == "" || len(subject) > 512 {
-		return nil, false, fail("INVALID", "subject is required (at most 512 characters)")
+	if why := reservedSubject(subject); why != "" {
+		return nil, false, fail("INVALID", "%s", why)
 	}
 	if strings.TrimSpace(reason) == "" || len(reason) > 2000 {
 		return nil, false, fail("INVALID", "reason is required (at most 2000 characters)")
@@ -1106,6 +1138,10 @@ func (e *Eraser) Sweep(ctx context.Context) (int, error) {
 		return n, err
 	}
 	for _, d := range deletions {
+		if err := e.fault("deletion", d.tenant); err != nil {
+			e.log().Warn("a conversation purge failed and will be retried", "error", err.Error())
+			continue
+		}
 		if err := e.finishDeletion(ctx, d.tenant, d.id); err != nil {
 			e.log().Warn("a conversation purge failed and will be retried", "error", err)
 			continue
@@ -1118,6 +1154,10 @@ func (e *Eraser) Sweep(ctx context.Context) (int, error) {
 		return n, err
 	}
 	for _, x := range erasures {
+		if err := e.fault("erasure", x.tenant); err != nil {
+			e.log().Warn("an erasure step failed and will be retried", "error", err.Error())
+			continue
+		}
 		changed, err := e.advance(ctx, x.tenant, x.id)
 		if err != nil {
 			e.log().Warn("an erasure step failed and will be retried", "error", err)
@@ -1169,7 +1209,10 @@ func (e *Eraser) deliver(ctx context.Context) (int, error) {
 	}
 	n := 0
 	for _, it := range items {
-		derr := e.deliverOne(ctx, it)
+		derr := e.fault("delivery", it.tenant)
+		if derr == nil {
+			derr = e.deliverOne(ctx, it)
+		}
 		attempts := it.attempts + 1
 		err := e.inTenant(ctx, it.tenant, func(tx pgx.Tx) error {
 			if derr == nil {
@@ -1179,8 +1222,9 @@ func (e *Eraser) deliver(ctx context.Context) (int, error) {
 			_, err := tx.Exec(ctx, `UPDATE cmi_redaction_outbox SET attempts = $3, lease_until = NULL, not_before = $4 WHERE tenant_id = $1 AND id = $2`, it.tenant, it.id, attempts, e.now().Add(e.backoff(attempts)))
 			return err
 		})
-		if err != nil {
-			return n, err
+		if err != nil { // a unit that cannot even record its outcome must not stop the others
+			e.log().Warn("an outbox entry could not be updated and will be retried", "error", err.Error())
+			continue
 		}
 		if derr != nil {
 			e.log().Warn("an erasure delivery failed and will be retried", "kind", it.kind, "attempt", attempts, "error", derr.Error())

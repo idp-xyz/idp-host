@@ -2097,3 +2097,27 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | `cmi.auth` 是服务凭据的最后回退 | 去掉 | `TestTheCMIAuthIsTheLastFallbackOfTheServiceCredential` |
 
 没有单独变红的：`callModel` 里"流式写入时被围栏"那一处估算（慢模型替身不流式输出，围栏由轮询切断；该处是同一规则的第二个入口，没有单独的测试）。
+
+## 54. D122–D125：擦除状态、后台与路由的统一约定（2026-12-02，决策人委托维护方决定）
+
+四个组件统一：`failed` 是终态，重试中的擦除保持 `pending`，唯一索引只排除 `failed`（HOST 本来就是这样，现在有测试钉住）。
+
+| # | 决策 | 理由 |
+|---|---|---|
+| D122 | **一个单元失败不拖累别的租户。** 后台 `Sweep` 对每个删除净化、每个擦除、每条外发都是独立的单元：出错就记日志、继续下一个（外发记录结果的写入出错同样），`Sweep` 本身不因某个单元出错而返回错误；失败的擦除保持 `pending`、由租约到期后重做，失败的外发按退避重试，不算完成。测试用 `Eraser.Fault` 钩子对租户 A 的擦除、删除、外发各强制一次错误，租户 B 的照常完成（`TestH6AFailingUnitDoesNotStopTheSweepOfAnotherTenant`）。 | 一个坏租户不能饿死别的租户 |
+| D123 | **终态失败之后，同一主体的新请求是一个新擦除，且能验证。** `failed` 不在唯一索引里，也不会再被推进；用新的 `Idempotency-Key` 请求得到新的 `awaiting_approval` 擦除，批准后验证通过（`TestH6AfterATerminalFailureANewRequestMakesANewErasureThatVerifies`）。 | 设计第 3 节 |
+| D124 | **擦除员只能擦除，读不到内容。** 表驱动测试读路由器源码里的全部路由，用只有 `host-eraser` 的令牌逐个请求：除开放路由与 `/api/v1/erasures*` 外一律 403；新路由忘了角色检查就会失败（`TestAnEraserOnlyTokenIsRefusedOnEveryRouteExceptTheErasureOnes`）。HOST 现有路由全部通过，没有要改的。 | 设计第 3、10 节 |
+| D125 | **保留的主体一律 422。** 空、全空白、`(none)`、`[erased]`、以 `erased-` 或 `deleted-` 开头（不分大小写）、含控制字符、超过 512 个字符，都在写任何记录之前被拒绝；512 个字符是允许的（`TestH6ReservedSubjectsAreRefused`）。 | 这些不是任何成员能有的名字；否则擦除会对着"什么都没有"验证通过 |
+
+**移除行（D122–D125）——每一行都跑过：拿掉控制，指定的测试变红。**
+
+| 行为 | 移除 | 测试（变红的） |
+|---|---|---|
+| 擦除出错继续 | 返回错误 | `TestH6AFailingUnitDoesNotStopTheSweepOfAnotherTenant` |
+| 删除净化出错继续 | 返回错误 | 同上 |
+| 外发出错继续（钩子在外发处） | 去掉钩子 | 同上 |
+| `failed` 不挡新请求 | 唯一索引含 `failed` | `TestH6AfterATerminalFailureANewRequestMakesANewErasureThatVerifies` |
+| 保留字与前缀 | 去掉检查 | `TestH6ReservedSubjectsAreRefused` |
+| 控制字符 | 去掉检查 | 同上 |
+| 长度上限 | 去掉检查 | 同上 |
+| 路由必须有角色 | `GET /api/v1/audit`、`GET /api/v1/usage` 去掉角色 | `TestAnEraserOnlyTokenIsRefusedOnEveryRouteExceptTheErasureOnes` |

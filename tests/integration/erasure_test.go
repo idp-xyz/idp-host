@@ -638,18 +638,26 @@ func TestH6AConfirmationRacingTheBarrier(t *testing.T) {
 		t.Fatal("a tool ran for an erased run")
 	}
 	// 3. both at once, many times: whatever the order, nothing is queued or running afterwards and no tool ran
-	var wg sync.WaitGroup
+	// (every run is made waiting first: a worker driven while an earlier pair is still racing would legitimately run a confirmation that
+	// committed before its barrier)
+	type pair struct{ th, id, call string }
+	var pairs []pair
 	for i := 0; i < 12; i++ {
 		th, key := fmt.Sprintf("ta-race-%d", i), fmt.Sprintf("rr-%d", i)
 		id, call := pending(th, key)
+		pairs = append(pairs, pair{th, id, call})
+	}
+	var wg sync.WaitGroup
+	for _, p := range pairs {
+		p := p
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			_, _ = rawStatus(t, "POST", x.api.URL+"/v1/runs/"+id+"/tool-calls/"+call+"/decide", x.tokens["carol"], map[string]any{"decision": "confirm"})
+			_, _ = rawStatus(t, "POST", x.api.URL+"/v1/runs/"+p.id+"/tool-calls/"+p.call+"/decide", x.tokens["carol"], map[string]any{"decision": "confirm"})
 		}()
 		go func() {
 			defer wg.Done()
-			if err := x.er.DeleteThread(context.Background(), x.tenantA, "carol", th); err != nil {
+			if err := x.er.DeleteThread(context.Background(), x.tenantA, "carol", p.th); err != nil {
 				t.Error(err)
 			}
 		}()
@@ -1464,5 +1472,125 @@ func TestH6AnAnswerWithoutATenantIsNotDone(t *testing.T) {
 	x.sweepAll()
 	if x.count(`SELECT count(*) FROM cmi_redaction_outbox WHERE done_at IS NULL`) != 0 {
 		t.Fatal("not delivered once the CMI names the tenant")
+	}
+}
+
+// ---- the sweep, terminal failure, reserved subjects ---------------------------------------------------------------------------------------
+
+// A forced error on one tenant's erasure, deletion or delivery does not stop the worker from serving another tenant's: it logs and goes on.
+func TestH6AFailingUnitDoesNotStopTheSweepOfAnotherTenant(t *testing.T) {
+	x := newEraseEnv(t)
+	x.cmiTokens[x.tenantB] = "tok-B"
+	for _, stage := range []string{"erasure", "deletion", "delivery"} {
+		x.exec(`DELETE FROM erasures`)
+		x.exec(`DELETE FROM thread_deletions`)
+		x.exec(`DELETE FROM cmi_redaction_outbox`)
+		x.er.Fault = func(s, tenant string) error {
+			if s == stage && tenant == x.tenantA {
+				return errors.New("forced")
+			}
+			return nil
+		}
+		ids := map[string]string{}
+		for _, tn := range []struct{ tenant, who, grace string }{{x.tenantA, "carol", "eve"}, {x.tenantB, "dave", "grace"}} {
+			th, rn := "t-"+stage+tn.who, "r-"+stage+tn.who
+			x.seed(tn.tenant, th, rn, tn.who, "", "COMPLETED", 0, uuid())
+			switch stage {
+			case "erasure":
+				// the two eraser tokens of tenant B: grace requests, and approves with a second one
+				_, er := x.erase(tn.grace, tn.who, "k-"+stage+tn.who)
+				ids[tn.who] = er["erasureId"].(string)
+				if tn.tenant == x.tenantB {
+					tok, _ := identity.DevToken([]byte(devSecret), profile, "hank", x.tenantB, []string{authorization.RoleEraser}, time.Hour)
+					x.tokens["hank"] = tok
+					x.must(200, "POST", "/api/v1/erasures/"+ids[tn.who]+"/approve", "hank", nil)
+				} else {
+					x.must(200, "POST", "/api/v1/erasures/"+ids[tn.who]+"/approve", "frank", nil)
+				}
+			default:
+				// a deletion row left to the sweep: the thread is tombstoned, the purge not made
+				if err := x.er.DeleteThread(context.Background(), tn.tenant, tn.who, th); err != nil {
+					t.Fatal(err)
+				}
+				if stage == "deletion" {
+					x.exec(`UPDATE thread_deletions SET status = 'purging', done_at = NULL WHERE thread_id = $1`, th)
+				}
+			}
+		}
+		time.Sleep(80 * time.Millisecond)
+		for i := 0; i < 4; i++ {
+			if _, err := x.er.Sweep(context.Background()); err != nil {
+				t.Fatalf("%s: a failing unit must not fail the sweep: %v", stage, err)
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+		switch stage {
+		case "erasure":
+			if got := x.must(200, "GET", "/api/v1/erasures/"+ids["dave"], "grace", nil); got["status"] != "verified" {
+				t.Errorf("%s: tenant B's erasure did not go on: %v", stage, got)
+			}
+			if got := x.must(200, "GET", "/api/v1/erasures/"+ids["carol"], "eve", nil); got["status"] != "pending" {
+				t.Errorf("%s: tenant A's failing erasure should wait, pending: %v", stage, got)
+			}
+		case "deletion":
+			if x.count(`SELECT count(*) FROM thread_deletions WHERE tenant_id = $1 AND status = 'done'`, x.tenantB) != 1 {
+				t.Errorf("%s: tenant B's purge did not go on", stage)
+			}
+		case "delivery":
+			if x.count(`SELECT count(*) FROM cmi_redaction_outbox WHERE tenant_id = $1 AND done_at IS NULL`, x.tenantB) != 0 {
+				t.Errorf("%s: tenant B's delivery did not go on", stage)
+			}
+			if x.count(`SELECT count(*) FROM cmi_redaction_outbox WHERE tenant_id = $1 AND done_at IS NULL`, x.tenantA) == 0 {
+				t.Errorf("%s: tenant A's failing delivery was counted as done", stage)
+			}
+		}
+	}
+}
+
+// failed is terminal: a new request for the subject makes a new erasure, which verifies.
+func TestH6AfterATerminalFailureANewRequestMakesANewErasureThatVerifies(t *testing.T) {
+	x := newEraseEnv(t)
+	x.exec(`CREATE TABLE h6_unreadable (tenant_id uuid, note text)`) // makes the verification fail, by name
+	x.seed(x.tenantA, "ta-tf", "run-tf", "carol", "", "COMPLETED", 0, "")
+	_, first := x.erase("eve", "carol", "tf-1")
+	id1 := first["erasureId"].(string)
+	x.must(200, "POST", "/api/v1/erasures/"+id1+"/approve", "frank", nil)
+	x.sweepAll()
+	if got := x.must(200, "GET", "/api/v1/erasures/"+id1, "eve", nil); got["status"] != "failed" {
+		t.Fatalf("%v", got)
+	}
+	x.sweepAll() // failed is terminal: nothing moves it
+	if got := x.must(200, "GET", "/api/v1/erasures/"+id1, "eve", nil); got["status"] != "failed" {
+		t.Fatalf("a failed erasure moved: %v", got)
+	}
+	x.exec(`DROP TABLE h6_unreadable`)
+	st, second := x.erase("eve", "carol", "tf-2")
+	if st != 201 || second["erasureId"] == id1 {
+		t.Fatalf("a new request after a terminal failure: %d %v", st, second)
+	}
+	id2 := second["erasureId"].(string)
+	x.must(200, "POST", "/api/v1/erasures/"+id2+"/approve", "frank", nil)
+	x.sweepAll()
+	if got := x.must(200, "GET", "/api/v1/erasures/"+id2, "eve", nil); got["status"] != "verified" {
+		t.Fatalf("%v", got)
+	}
+}
+
+// Subjects that are not subjects are refused before anything is stored.
+func TestH6ReservedSubjectsAreRefused(t *testing.T) {
+	x := newEraseEnv(t)
+	for name, subject := range map[string]string{
+		"empty": "", "blank": "   ", "none": "(none)", "erased prefix": "erased-1234", "deleted prefix": "deleted-1234", "upper prefix": "ERASED-x", "marker": "[erased]",
+		"control": "ca\x00rol", "newline": "ca\nrol", "long": strings.Repeat("a", 513),
+	} {
+		if st, b := x.erase("eve", subject, "res-"+name); st != 422 {
+			t.Errorf("%s: %d %v", name, st, b)
+		}
+	}
+	if x.count(`SELECT count(*) FROM erasures`) != 0 {
+		t.Error("a refused request left a record")
+	}
+	if st, _ := x.erase("eve", strings.Repeat("a", 512), "res-ok"); st != 201 {
+		t.Errorf("a 512-character subject is allowed: %d", st)
 	}
 }
