@@ -1982,3 +1982,5 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | 1.13.0 形状的运行仍有效 | `locator` 设为必需 | 同上 |
 | 示例带 locator、契约与 Go 一致 | 去掉示例或字段 | `TestContractExamplesAreGeneratedAndValid`、`TestContractFieldsMatchGo` |
 | 再遇到同一段保持第一个 locator | `Merge` 覆盖 | `TestMergingAKnowledgeSourceKeepsTheFirstLocator` |
+
+**D84 补记（续期期间不持行锁，现在有了证明；测试修正，生产代码没有改）。**CI 里 `four_renewals_at_once…` 偶尔报"行锁被持有"。查明：是探针的问题，不是持有：等待续期的三个运行每 100 毫秒各开一个几毫秒的短事务（取租约；`owned` 要锁自己的行核对认领），一次 `NOWAIT` 的探针偶尔碰上其中一个。测量（本地，`-race`，GOMAXPROCS=2，持续的探针每 7 毫秒一次）：每 100 次探针有 2 到 6 次与某个等待者的短事务相撞（碰撞时别的会话正在跑的是 `SELECT … FOR UPDATE`、取租约的 `UPDATE`、`commit`、`begin`，都是几毫秒的），其余的都拿到了两行。测试改为：续期调用打开期间每 20 毫秒探一次、共 300 毫秒，**至少一次拿到两行才算通过**（持有整个调用期间的锁不可能拿到）；再断言没有任何会话让事务开着超过 250 毫秒（`pg_stat_activity` 里 `idle in transaction`）。拿掉的控制：续期时在另一个连接上锁住持有者的行直到调用返回：两条断言都失败（15 次探针全部相撞；一个会话开着事务超过 250 毫秒）。改后 `-count=200 -race` 0 次失败（改前同样的 200 次也是 0 次：单次探针的碰撞率低，在 CI 的负载下才会冒出来）。

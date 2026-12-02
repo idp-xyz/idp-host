@@ -684,15 +684,33 @@ func TestAChildReferencesTheRootsGatewayCredentialAndTheTreeRenewsItOnceOnPostgr
 			}()
 		}
 		<-inCall
-		time.Sleep(300 * time.Millisecond)
-		// nothing is locked across the call: the root's and the child's rows can be taken, and the child's heartbeat is not kept waiting
+		// Nothing is locked ACROSS the call: a lock held across it would be held for the call's whole duration. The waiters take the rows for a
+		// few milliseconds in their own short transactions (each poll of the lease takes the run's own row to check its claim), so a single
+		// probe can meet one of those; a probe that gets both rows at any moment of the call shows no lock is held for all of it. Probe every
+		// 20 ms for 300 ms: one success is enough (measured: about 4 probes in 100 collide with a waiter's short transaction).
 		conn, _ := pgx.Connect(context.Background(), e.ownerURL)
 		defer conn.Close(context.Background())
-		tx, _ := conn.Begin(context.Background())
-		if _, err := tx.Exec(context.Background(), `SELECT 1 FROM runs WHERE id = ANY($1) FOR UPDATE NOWAIT`, []string{root, cl.RunID}); err != nil {
-			t.Errorf("a row lock is held across the call to the authorization server: %v", err)
+		got1, collided := false, 0
+		for i := 0; i < 15; i++ {
+			tx, _ := conn.Begin(context.Background())
+			if _, err := tx.Exec(context.Background(), `SELECT 1 FROM runs WHERE id = ANY($1) FOR UPDATE NOWAIT`, []string{root, cl.RunID}); err != nil {
+				collided++
+			} else {
+				got1 = true
+			}
+			_ = tx.Rollback(context.Background())
+			time.Sleep(20 * time.Millisecond)
 		}
-		_ = tx.Rollback(context.Background())
+		if !got1 {
+			t.Errorf("a row lock is held across the call to the authorization server: all %d probes over 300 ms collided", collided)
+		}
+		// and no session sits in a transaction for the call's duration (the winner's connection is not "idle in transaction" while it waits for
+		// the authorization server): the waiters' and the winner's transactions are all younger than the call has been open
+		var stale int
+		if err := conn.QueryRow(context.Background(), `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()
+			AND state LIKE 'idle in transaction%' AND now() - xact_start > interval '250 milliseconds'`).Scan(&stale); err != nil || stale != 0 {
+			t.Errorf("%d sessions have held a transaction open for over 250 ms while the call was in progress: %v", stale, err)
+		}
 		if err := e.store.Heartbeat(context.Background(), cl, time.Minute); err != nil {
 			t.Error(err)
 		}
