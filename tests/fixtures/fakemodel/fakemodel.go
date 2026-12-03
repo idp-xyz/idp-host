@@ -6,10 +6,12 @@
 package fakemodel
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path"
 	"regexp"
 	"strconv"
@@ -548,6 +550,16 @@ func DefaultScript(messages []Message, tools []string) Turn {
 		messages = messages[:n-1]
 	}
 	last := messages[len(messages)-1]
+	// the json: flow: the answer is exactly the text after "json:" (one optional space stripped), byte for byte, so that a test can script a
+	// valid JSON value, a fenced block, a schema-invalid or duplicate-key answer, or plain words
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role == "user" {
+			if rest, ok := strings.CutPrefix(messages[i].Content, "json:"); ok {
+				return Turn{Text: strings.TrimPrefix(rest, " ")}
+			}
+			break
+		}
+	}
 	has := func(name string) bool {
 		for _, t := range tools {
 			if t == name || strings.HasSuffix(t, "__"+name) {
@@ -903,6 +915,7 @@ func (s *Server) openai(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.bodies = append(s.bodies, string(raw))
 	s.mu.Unlock()
+	logRequestBody(raw)
 	s.recordMax(req.MaxTokens)
 	s.mu.Lock()
 	s.efforts = append(s.efforts, req.ReasoningEffort)
@@ -1174,4 +1187,31 @@ func extractFacts(prompt string) string {
 	}
 	b, _ := json.Marshal(map[string]any{"facts": facts})
 	return string(b)
+}
+
+// BodyLogEnv, when set to 1, makes the double log one line per OpenAI-wire request to LogOut: "request-body <the raw JSON on one line>". FOR TEST STACKS
+// ONLY (the platform reads it with docker compose logs because the double sits on an internal network): a request body holds the whole conversation.
+// Unset, nothing is logged.
+const BodyLogEnv = "FAKEMODEL_LOG_BODIES"
+
+// MaxLoggedBody is the most of a request body that is logged; a longer one is logged as "request-body-truncated <n bytes>".
+const MaxLoggedBody = 256 << 10
+
+// LogOut is where the log lines go (tests replace it).
+var LogOut io.Writer = os.Stdout
+
+func logRequestBody(raw []byte) {
+	if os.Getenv(BodyLogEnv) != "1" {
+		return
+	}
+	if len(raw) > MaxLoggedBody {
+		fmt.Fprintf(LogOut, "request-body-truncated %d bytes\n", len(raw))
+		return
+	}
+	var one bytes.Buffer
+	if json.Compact(&one, raw) != nil {
+		one.Reset()
+		one.WriteString(strings.NewReplacer("\r", " ", "\n", " ").Replace(string(raw)))
+	}
+	fmt.Fprintf(LogOut, "request-body %s\n", one.Bytes())
 }
