@@ -88,7 +88,7 @@ func TestTheValidationBudgetIsConfigurable(t *testing.T) {
 	if err != nil || f.ValidationBudget() != 5000 {
 		t.Fatalf("%v", err)
 	}
-	if f, _ := load(t, ""); f.ValidationBudget() != 8000000 {
+	if f, _ := load(t, ""); f.ValidationBudget() != 5000000 {
 		t.Errorf("default %d", f.ValidationBudget())
 	}
 	for _, b := range []string{"10", "100000000"} {

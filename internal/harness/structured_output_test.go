@@ -725,3 +725,25 @@ func (s *soSyncBuf) String() string {
 	defer s.mu.Unlock()
 	return s.b.String()
 }
+
+type soPanicProcessor struct{}
+
+func (soPanicProcessor) Process(context.Context, ProcessInput) ([]agui.Event, error) {
+	panic("boom in the processor")
+}
+
+// Review 3, should-fix: a panic after the model call returned (here in the H4 processor, before the step is finished) keeps the usage the call really had
+func TestAPanicAfterTheCallReturnedKeepsTheStepsRealUsage(t *testing.T) {
+	e := sSetup([]soReply{{text: soGoodPlan, usage: model.Usage{PromptTokens: 1000, CompletionTokens: 500}}}, nil)
+	e.h.Processor = soPanicProcessor{}
+	m := newMem(structuredDef(agent.DeliverActivity), user("plan"), run.Input{})
+	sp := &soSpyStore{memStore: m}
+	e.h.Store = sp
+	_ = e.h.Run(context.Background(), claim)
+	if m.status != run.StatusFailed || m.failCode != run.FailInternal {
+		t.Fatalf("%s %s", m.status, m.failCode)
+	}
+	if p, c, est := sp.maxTokens(); p != 1000 || c != 500 || est {
+		t.Errorf("the step row has %d/%d (estimated %v), the call used 1000/500", p, c, est)
+	}
+}

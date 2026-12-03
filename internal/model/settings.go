@@ -112,36 +112,57 @@ func (p ProviderSettings) Fragment(name, effort string) (frag map[string]any, ap
 	return m.Effort[best], best, m.DropParams
 }
 
-// ReservedKeys are the top-level keys of a request that no fragment may set and no dropParams may name: the conversation, the tools, the stream, the
-// answer's format, and the parameters the HOST itself decides (the output limit, the stream options, the number of choices) or that would make the
-// provider constrain the answer apart from the HOST's own settings (a grammar, a guided schema). They are matched without regard to case.
+// ReservedKeys are the top-level keys of a request that no fragment may set and no dropParams may name: the conversation, the tools, the stream, the answer's
+// format, and the parameters the HOST itself decides (the output limit, the stream options, the number of choices) or that would make the provider constrain
+// the answer apart from the HOST's own settings (a grammar, a guided schema). Keys are compared with the case, the underscores and the hyphens removed, at
+// every depth (D144), so that camelCase, snake_case and kebab-case spellings of the same name are one.
 var ReservedKeys = []string{"model", "messages", "input", "contents", "system", "systemInstruction", "tools", "tool_choice", "toolConfig", "stream", "response_format",
 	"max_tokens", "max_completion_tokens", "stream_options", "n", "grammar", "json_schema", "guided_json", "guided_regex", "guided_grammar",
-	"generation_config", "system_instruction", "tool_config", "safety_settings", "cached_content", "functions", "function_call"}
+	"safety_settings", "cached_content", "functions", "function_call"}
+
+// reservedPaths are the reserved keys below a top-level key, in the normalised spelling: Gemini's output limit and the settings that make it constrain the
+// answer itself.
+var reservedPaths = []string{"generationconfig.maxoutputtokens", "generationconfig.responsemimetype", "generationconfig.responseschema", "generationconfig.responsejsonschema"}
+
+func normKey(k string) string {
+	return strings.NewReplacer("_", "", "-", "").Replace(strings.ToLower(k))
+}
 
 // ReservedKey reports whether a top-level request key is reserved.
 func ReservedKey(k string) bool {
+	nk := normKey(k)
 	for _, r := range ReservedKeys {
-		if strings.EqualFold(r, k) {
+		if normKey(r) == nk {
 			return true
 		}
 	}
 	return false
 }
 
-// CheckFragment refuses a fragment that sets a reserved top-level key, or generationConfig.maxOutputTokens (Gemini's output limit).
+// CheckFragment refuses a fragment that sets a reserved key at any depth. The one top-level key a fragment may carry that is also the HOST's own is
+// "generationConfig", spelled so (the adapter merges into it): its other spellings are the same key and are refused.
 func CheckFragment(frag map[string]any) error {
+	return checkFragment(frag, "", true)
+}
+
+func checkFragment(frag map[string]any, prefix string, top bool) error {
 	for k, v := range frag {
-		if ReservedKey(k) {
+		nk := normKey(k)
+		full := prefix + nk
+		if top && ReservedKey(k) {
 			return fmt.Errorf("a request fragment may not set %q", k)
 		}
-		if strings.EqualFold(k, "generationConfig") {
-			if m, ok := v.(map[string]any); ok {
-				for kk := range m {
-					if strings.EqualFold(kk, "maxOutputTokens") {
-						return fmt.Errorf("a request fragment may not set %q", k+"."+kk)
-					}
-				}
+		if top && nk == "generationconfig" && k != "generationConfig" {
+			return fmt.Errorf("a request fragment may not set %q (write generationConfig)", k)
+		}
+		for _, rp := range reservedPaths {
+			if full == rp {
+				return fmt.Errorf("a request fragment may not set %q", full)
+			}
+		}
+		if m, ok := v.(map[string]any); ok {
+			if err := checkFragment(m, full+".", false); err != nil {
+				return err
 			}
 		}
 	}

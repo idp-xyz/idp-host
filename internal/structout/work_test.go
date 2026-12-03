@@ -296,3 +296,20 @@ func TestALengthCountIsChargedBeforeItIsMade(t *testing.T) {
 		t.Errorf("%v %v", v, err)
 	}
 }
+
+// every visit looks at the context: with visits of 3 ms each a 100 ms deadline must stop the run within a few visits, not after 1,024 units
+func TestTheContextIsLookedAtEveryVisit(t *testing.T) {
+	arr := "[" + strings.TrimSuffix(strings.Repeat("1,", 30000), ",") + "]"
+	sch, err := SafeCompile(json.RawMessage(chainOf(30, `{"const":`+arr+`}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, _ := ParseTree(json.RawMessage(`{"r":` + arr + `}`))
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = sch.Validate(ctx, tree, 1<<40)
+	if el := time.Since(start); err != context.DeadlineExceeded || el > 300*slowdown*time.Millisecond {
+		t.Errorf("%v after %v", err, el)
+	}
+}

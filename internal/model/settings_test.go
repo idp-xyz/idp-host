@@ -34,3 +34,33 @@ func TestReservedKeysIncludeGeminisSnakeCaseAndOpenAIsLegacyFunctions(t *testing
 		t.Error("generation_config itself is reserved: the alias carries the output limit too")
 	}
 }
+
+// Review 3: the keys are compared at every depth with the case and the underscores removed
+func TestReservedKeysAreComparedAtEveryDepthAfterNormalising(t *testing.T) {
+	for _, frag := range []map[string]any{
+		{"generationConfig": map[string]any{"max_output_tokens": 5}},
+		{"generation_config": map[string]any{"maxOutputTokens": 5}},
+		{"GenerationConfig": map[string]any{"MAX_OUTPUT_TOKENS": 5}},
+		{"generationConfig": map[string]any{"responseMimeType": "application/json"}},
+		{"generationConfig": map[string]any{"response_schema": map[string]any{}}},
+		{"generationConfig": map[string]any{"responseJsonSchema": map[string]any{}}},
+		{"generationConfig": map[string]any{"thinkingConfig": map[string]any{"x": 1}, "response_mime_type": "text/plain"}},
+		{"tool_choice": 1}, {"toolchoice": 1}, {"Max_Tokens": 1}, {"maxTokens": 1}, {"stream-options": 1},
+	} {
+		if err := CheckFragment(frag); err == nil {
+			t.Errorf("%v accepted", frag)
+		}
+	}
+	for _, ok := range []map[string]any{
+		{"generationConfig": map[string]any{"thinkingConfig": map[string]any{"thinkingBudget": 0}}},
+		{"thinking": map[string]any{"type": "disabled"}, "reasoning_effort": "high"},
+		{"chat_template_kwargs": map[string]any{"enable_thinking": false}},
+	} {
+		if err := CheckFragment(ok); err != nil {
+			t.Errorf("%v: %v", ok, err)
+		}
+	}
+	if !ReservedKey("MaxTokens") || !ReservedKey("max_tokens") || ReservedKey("temperature") {
+		t.Error("ReservedKey")
+	}
+}

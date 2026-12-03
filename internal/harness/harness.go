@@ -279,6 +279,7 @@ type turn struct {
 	cmiFailed    bool                                 // the member's CMI credential could not be renewed: no more calls this turn (D68)
 	kTools       []string                             // the knowledge tools this turn offers (setupKnowledge)
 	structDoc    *structout.Document                  // the structured answer of the attempt being judged (D130)
+	openStep     *run.Step                            // the step of a call that returned, until FinishStep: a panic in between records its real usage
 	inCall       bool                                 // a model call is in progress (the open step's usage is not recorded yet)
 	callPrompt   int                                  // its estimated prompt tokens
 	callSpent    *spentUsage                          // what the attempts of it that did not hold used
@@ -412,7 +413,11 @@ func (h *Harness) Run(ctx context.Context, c *run.Claim) (err error) {
 func (h *Harness) abortTurn(c *run.Claim, t *turn, why string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if t != nil && t.inCall && t.step > 0 {
+	if t != nil && t.openStep != nil {
+		st := *t.openStep // the call returned and the step was not finished yet: its usage is real
+		st.ErrorCode = "panic"
+		_ = h.Store.FinishStep(ctx, c, st, nil)
+	} else if t != nil && t.inCall && t.step > 0 {
 		st := run.Step{Step: t.step, Provider: t.def.Model.Provider, Model: t.def.Model.Model, ErrorCode: "panic", UsageEstimated: true,
 			PromptTokens: t.callPrompt, CompletionTokens: 0}
 		if t.callSpent != nil {
@@ -1670,6 +1675,10 @@ func (t *turn) loop() error {
 		}
 		resp, st, err := t.callModel(step)
 		t.inCall = false // (cleared here, not by a defer: a panic must still find the call open)
+		if err == nil {
+			open := st // D144: from here until the step is finished the step is open with the usage the call really had
+			t.openStep = &open
+		}
 		if err != nil {
 			if errors.Is(err, errStopped) {
 				// boundary 3 (D47): the attempt that was in progress failed and no other is started; the step's row is closed
@@ -1804,6 +1813,7 @@ func (t *turn) loop() error {
 		if err := h.Store.FinishStep(t.ctx, t.claim, st, nil); err != nil {
 			return err
 		}
+		t.openStep = nil
 		var calls []run.ToolCall
 		var interrupts []map[string]any
 		if len(resp.Message.ToolCalls) > 0 {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -365,6 +366,9 @@ func (p *parser) number() (any, bool) {
 		f, err := strconv.ParseFloat(text, 64)
 		if err != nil || math.IsInf(f, 0) || math.IsNaN(f) || math.Abs(f) > maxSafeInt {
 			return p.fail("a number beyond 2^53")
+		}
+		if f == 0 && strings.ContainsAny(strings.SplitN(strings.ToLower(text), "e", 2)[0], "123456789") {
+			return p.fail("a number too small to keep") // it would be written as 0
 		}
 		if f == math.Trunc(f) {
 			out = strconv.FormatInt(int64(f), 10)

@@ -73,24 +73,30 @@ type Violation struct{ InstanceLocation, KeywordLocation string }
 // Validate checks a plain tree (made by Parse, or ParseTree) against the schema within the work budget (visits of a schema node and an instance
 // node; zero or less means Budget). It returns the first violation, ErrBudget when the budget is passed, or the context's error.
 func (s *Schema) Validate(ctx context.Context, tree any, budget int) (*Violation, error) {
+	v, _, err := s.validate(ctx, tree, budget)
+	return v, err
+}
+
+// validate is Validate that also says how many work units were charged (the cost-model test divides the time by it).
+func (s *Schema) validate(ctx context.Context, tree any, budget int) (*Violation, int, error) {
 	if budget <= 0 {
 		budget = Budget
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	r := &run{ctx: ctx, budget: budget, next: 1024}
+	r := &run{ctx: ctx, budget: budget}
 	ok, err := r.check(s.root, tree, nil, false)
 	if err != nil {
-		return nil, err
+		return nil, r.used, err
 	}
 	if ok {
-		return nil, nil
+		return nil, r.used, nil
 	}
 	if r.fail == nil {
 		r.fail = &Violation{}
 	}
-	return r.fail, nil
+	return r.fail, r.used, nil
 }
 
 var allowedKeywords = map[string]bool{"type": true, "properties": true, "required": true, "additionalProperties": true, "items": true, "enum": true, "const": true,
@@ -369,7 +375,7 @@ func SchemaPrompt(raw json.RawMessage) string {
 
 // Budget is the default work budget of one validation: the (schema node, instance node) visits it may make (ADR-0001 D136). The operator sets it
 // in the configuration (structured.validationBudget); tests may set it.
-var Budget = 8000000
+var Budget = 5000000
 
 // ParseTree reads a JSON document into the plain tree a Schema validates (numbers as json.Number); a duplicated key is an error.
 func ParseTree(raw json.RawMessage) (any, error) {

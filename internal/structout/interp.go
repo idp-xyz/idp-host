@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"math/bits"
 	"reflect"
 	"regexp"
 	"regexp/syntax"
@@ -455,8 +456,9 @@ func compileTree(root *Obj, lenient bool) (*node, error) {
 	return n, graphCheck(n)
 }
 
-// maxExponent bounds the exponent of a number the validator makes a rational of (10^10000 is 33,000 bits); a number beyond it is not a number here.
-const maxExponent = 10000
+// maxExponent bounds the exponent of a number the validator makes a rational of; a number beyond it is not a number here (it fails closed: on the gateway path
+// the text is used). The library the tests compare with takes 1e10000 as a number, and building 10^10000 is what took 10 s to exhaust the budget (D144).
+const maxExponent = 400
 
 // ratOfText is the exact value of a JSON number.
 func ratOfText(s string) (*big.Rat, bool) {
@@ -506,28 +508,121 @@ type run struct {
 	ctx    context.Context
 	budget int
 	used   int
-	next   int // used at which the context is looked at next
 	memo   map[uintptr]string
+	rats   map[string]*big.Rat // the instance numbers parsed so far, by text
 	fail   *Violation
 }
 
-// charge pays for n units of work; ErrBudget when they are not there (the operation must not run), the context's error when it has ended. The
-// context is looked at before every operation of more than 4,096 units and every 1,024 units otherwise.
+// charge pays for n units of work; ErrBudget when they are not there (the operation must not run), the context's error when it has ended. The context is
+// looked at at EVERY call (one atomic load): a visit can cost milliseconds, so a count of units says nothing about how long ago it was last looked at (D144).
 func (r *run) charge(n int) error {
-	if n > 4096 {
-		if err := r.ctx.Err(); err != nil {
-			return err
-		}
+	if err := r.ctx.Err(); err != nil {
+		return err
 	}
 	if n > r.budget-r.used {
 		return ErrBudget
 	}
 	r.used += n
-	if r.used >= r.next {
-		r.next = r.used + 1024
-		if err := r.ctx.Err(); err != nil {
+	return nil
+}
+
+// rat is the exact value of a number of the instance, parsed at most once per validation. The text is charged before it is parsed: its length plus a sixteenth
+// of its exponent (building 10^e is the cost); a number beyond maxExponent is not a number.
+func (r *run) rat(v any) (*big.Rat, bool, error) {
+	jn, isJSON := v.(json.Number)
+	if !isJSON {
+		if err := r.charge(1); err != nil {
+			return nil, false, err
+		}
+		x, ok := numRat(v)
+		return x, ok, nil
+	}
+	text := jn.String()
+	if x, hit := r.rats[text]; hit {
+		return x, x != nil, r.charge(1 + len(text)/16)
+	}
+	e := 0
+	if i := strings.IndexAny(text, "eE"); i >= 0 {
+		e, _ = strconv.Atoi(strings.TrimPrefix(text[i+1:], "+"))
+		if e < 0 {
+			e = -e
+		}
+	}
+	if err := r.charge(1 + len(text) + e/16); err != nil {
+		return nil, false, err
+	}
+	x, ok := ratOfText(text)
+	if !ok {
+		x = nil
+	}
+	if r.rats == nil {
+		r.rats = map[string]*big.Rat{}
+	}
+	r.rats[text] = x
+	return x, ok, nil
+}
+
+// canonInst writes the canonical text of an instance value, charging for every node and every byte as it goes, so that nothing is built before it is paid for.
+func (r *run) canonInst(b *strings.Builder, v any) error {
+	if err := r.charge(1); err != nil {
+		return err
+	}
+	switch t := v.(type) {
+	case map[string]any:
+		k := len(t)
+		if err := r.charge(k * (bits.Len(uint(k)) + 1)); err != nil {
 			return err
 		}
+		keys := make([]string, 0, k)
+		for key := range t {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		b.WriteByte('{')
+		for i, key := range keys {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			if err := r.charge(len(key)); err != nil {
+				return err
+			}
+			b.WriteString(quote(key))
+			b.WriteByte(':')
+			if err := r.canonInst(b, t[key]); err != nil {
+				return err
+			}
+		}
+		b.WriteByte('}')
+	case []any:
+		b.WriteByte('[')
+		for i, x := range t {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			if err := r.canonInst(b, x); err != nil {
+				return err
+			}
+		}
+		b.WriteByte(']')
+	case string:
+		if err := r.charge(len(t)); err != nil {
+			return err
+		}
+		b.WriteString(quote(t))
+	case json.Number, float64, int, int64:
+		x, ok, err := r.rat(t)
+		if err != nil {
+			return err
+		}
+		if ok {
+			b.WriteString(ratCanon(x))
+		} else {
+			fmt.Fprint(b, t)
+		}
+	case bool:
+		fmt.Fprint(b, t)
+	case nil:
+		b.WriteString("null")
 	}
 	return nil
 }
@@ -551,7 +646,11 @@ func (r *run) canon(v any) (string, error) {
 			return s, r.charge(len(s))
 		}
 	}
-	s := canonText(v)
+	var sb strings.Builder
+	if err := r.canonInst(&sb, v); err != nil {
+		return "", err
+	}
+	s := sb.String()
 	if err := r.charge(len(s)); err != nil {
 		return "", err
 	}
@@ -602,14 +701,10 @@ func (r *run) check(n *node, inst any, at []string, quiet bool) (bool, error) {
 	case json.Number, float64, int, int64:
 		isNum = true
 		if n.types != 0 || n.hasMin || n.hasMax {
-			text := ""
-			if jn, ok := inst.(json.Number); ok {
-				text = jn.String()
-			}
-			if err := r.charge(1 + len(text)); err != nil {
+			var err error
+			if num, _, err = r.rat(inst); err != nil {
 				return false, err
 			}
-			num, _ = numRat(inst)
 		}
 	}
 	if n.types != 0 && !typeOK(n.types, inst, isNum, num) {
@@ -683,31 +778,43 @@ func (r *run) check(n *node, inst any, at []string, quiet bool) (bool, error) {
 			}
 		}
 	case map[string]any:
+		// every loop is paid for before it runs: the required names, the enumeration and the sort of the keys, and each iteration over them (D144)
+		if err := r.charge(len(n.required)); err != nil {
+			return false, err
+		}
 		for _, name := range n.required {
 			if _, ok := t[name]; !ok {
 				return bad("required")
 			}
 		}
-		keys := make([]string, 0, len(t))
-		for k := range t {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			if c, ok := n.props[k]; ok {
-				ok, err := r.check(c, t[k], append(at, k), quiet)
-				if err != nil || !ok {
+		if len(n.props) > 0 || n.noAddl || n.addl != nil {
+			if err := r.charge(len(t) * (bits.Len(uint(len(t))) + 1)); err != nil {
+				return false, err
+			}
+			keys := make([]string, 0, len(t))
+			for k := range t {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				if err := r.charge(1); err != nil {
 					return false, err
 				}
-				continue
-			}
-			if n.noAddl {
-				return bad("additionalProperties") // at the object: the key is the model's and is not named
-			}
-			if n.addl != nil {
-				ok, err := r.check(n.addl, t[k], append(at, "?"), quiet) // a name the schema does not declare is the model's: never written
-				if err != nil || !ok {
-					return false, err
+				if c, ok := n.props[k]; ok {
+					ok, err := r.check(c, t[k], append(at, k), quiet)
+					if err != nil || !ok {
+						return false, err
+					}
+					continue
+				}
+				if n.noAddl {
+					return bad("additionalProperties") // at the object: the key is the model's and is not named
+				}
+				if n.addl != nil {
+					ok, err := r.check(n.addl, t[k], append(at, "?"), quiet) // a name the schema does not declare is the model's: never written
+					if err != nil || !ok {
+						return false, err
+					}
 				}
 			}
 		}
