@@ -8,6 +8,7 @@ package fakemodel
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"path"
 	"regexp"
@@ -480,6 +481,14 @@ type Server struct {
 	lastMax                   int
 	efforts                   []string
 	models                    []string
+	bodies                    []string // the raw body of every OpenAI-wire request (response_format, thinking fragments and all)
+}
+
+// Bodies returns the raw JSON body of every OpenAI-wire request, in order: what a structured answer or a thinking effort made the HOST send.
+func (s *Server) Bodies() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.bodies...)
 }
 
 // LastTools returns the tool names offered in the last request.
@@ -886,10 +895,14 @@ type oaiRequest struct {
 
 func (s *Server) openai(w http.ResponseWriter, r *http.Request) {
 	var req oaiRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20)).Decode(&req); err != nil {
+	raw, rerr := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
+	if rerr != nil || json.Unmarshal(raw, &req) != nil {
 		writeJSON(w, 400, map[string]any{"error": map[string]any{"message": "bad json"}})
 		return
 	}
+	s.mu.Lock()
+	s.bodies = append(s.bodies, string(raw))
+	s.mu.Unlock()
 	s.recordMax(req.MaxTokens)
 	s.mu.Lock()
 	s.efforts = append(s.efforts, req.ReasoningEffort)
