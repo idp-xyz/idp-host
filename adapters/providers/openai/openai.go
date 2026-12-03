@@ -61,14 +61,14 @@ func New(cfg Config) (*Provider, error) {
 	cfg.BaseURL = base
 	if cfg.ReasoningEffort {
 		// the old switch (D63-2): every model of the provider takes reasoning_effort. It fills in the effort of every entry that has none of its own
-		// (an entry that only says how to ask for a structured answer must not shadow it) and is the entry of the models no entry matches. off is the
-		// lowest effort the older reasoning models take ("low"; they refuse "none"): it is what the question rewrite always sent. An operator who wants a
-		// true off writes the fragment per model.
+		// (an entry that only says how to ask for a structured answer must not shadow it) and is the entry of the models no entry matches. off is a
+		// true off ("none"): it must never turn thinking on, and an off release may have tools (D142). An operator whose older reasoning models refuse
+		// "none" writes the fragment per model.
 		legacy := map[string]map[string]any{}
 		for _, level := range []string{model.EffortLow, model.EffortMedium, model.EffortHigh} {
 			legacy[level] = map[string]any{"reasoning_effort": level}
 		}
-		legacy[model.EffortOff] = map[string]any{"reasoning_effort": model.EffortLow}
+		legacy[model.EffortOff] = map[string]any{"reasoning_effort": "none"}
 		models := append([]model.ModelSettings(nil), cfg.Settings.Models...)
 		for i := range models {
 			if len(models[i].Effort) == 0 {

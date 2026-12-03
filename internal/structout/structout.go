@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
-	"strconv"
 	"strings"
 
 	"github.com/dlclark/regexp2"
@@ -37,6 +36,9 @@ const draft2020 = "https://json-schema.org/draft/2020-12/schema"
 // $id, oneOf, allOf, not, if, patternProperties, prefixItems, contains, dependent*, unevaluated*. A schema that is recursive, or whose anyOf branch
 // counts multiply to more than 256 along a path, is refused too. Nothing is read from a file or an address.
 func SafeCompile(raw json.RawMessage) (*Schema, error) {
+	if len(raw) > MaxLenientSchemaBytes {
+		return nil, fmt.Errorf("the schema is longer than %d bytes", MaxLenientSchemaBytes)
+	}
 	tree, err := parseOrdered(raw)
 	if err != nil {
 		return nil, errors.New("the schema is not JSON")
@@ -74,7 +76,10 @@ func (s *Schema) Validate(ctx context.Context, tree any, budget int) (*Violation
 	if budget <= 0 {
 		budget = Budget
 	}
-	r := &run{ctx: ctx, budget: budget}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r := &run{ctx: ctx, budget: budget, next: 1024}
 	ok, err := r.check(s.root, tree, nil, false)
 	if err != nil {
 		return nil, err
@@ -85,43 +90,7 @@ func (s *Schema) Validate(ctx context.Context, tree any, budget int) (*Violation
 	if r.fail == nil {
 		r.fail = &Violation{}
 	}
-	r.fail.InstanceLocation = s.maskLocation(r.fail.InstanceLocation)
 	return r.fail, nil
-}
-
-// maskLocation replaces every segment that is neither an array index nor a property the schema declares by "?".
-func (s *Schema) maskLocation(loc string) string {
-	if loc == "" {
-		return ""
-	}
-	declared := map[string]bool{}
-	var walk func(n *node, seen map[*node]bool)
-	walk = func(n *node, seen map[*node]bool) {
-		if n == nil || seen[n] {
-			return
-		}
-		seen[n] = true
-		for name, c := range n.props {
-			declared[name] = true
-			walk(c, seen)
-		}
-		for _, c := range n.anyOf {
-			walk(c, seen)
-		}
-		walk(n.addl, seen)
-		walk(n.items, seen)
-		walk(n.ref, seen)
-	}
-	walk(s.root, map[*node]bool{})
-	parts := strings.Split(loc[1:], "/")
-	for i, p := range parts {
-		un := strings.NewReplacer("~1", "/", "~0", "~").Replace(p)
-		if _, err := strconv.Atoi(un); err == nil || declared[un] {
-			continue
-		}
-		parts[i] = "?"
-	}
-	return "/" + strings.Join(parts, "/")
 }
 
 var allowedKeywords = map[string]bool{"type": true, "properties": true, "required": true, "additionalProperties": true, "items": true, "enum": true, "const": true,
@@ -400,7 +369,7 @@ func SchemaPrompt(raw json.RawMessage) string {
 
 // Budget is the default work budget of one validation: the (schema node, instance node) visits it may make (ADR-0001 D136). The operator sets it
 // in the configuration (structured.validationBudget); tests may set it.
-var Budget = 200000
+var Budget = 8000000
 
 // ParseTree reads a JSON document into the plain tree a Schema validates (numbers as json.Number); a duplicated key is an error.
 func ParseTree(raw json.RawMessage) (any, error) {

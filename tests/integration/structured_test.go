@@ -6,6 +6,7 @@ package integration
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
@@ -304,4 +305,26 @@ func TestAnEffortReleaseAndTheHostsOwnIdsAreRefusedByTheAPI(t *testing.T) {
 	if st != 422 || !strings.Contains(fmt.Sprint(out), "U+0000") || !strings.Contains(fmt.Sprint(out), "instructions") {
 		t.Errorf("%d %v", st, out)
 	}
+}
+
+// Review 2 nit: a client that sends the whole conversation back (the activity message of an earlier run among it) is accepted; a fresh message may not take the HOST's id
+func TestAnEchoedActivityMessageIsAcceptedAndAFreshActIdIsRefused(t *testing.T) {
+	x := structuredEnv(t)
+	x.model.Script = func([]fakemodel.Message, []string) fakemodel.Turn {
+		return fakemodel.Turn{Text: `{"summary":"a","id":5}`}
+	}
+	x.publish("planner", structuredDefinition(agent.DeliverActivity, "constrained"))
+	r := x.must(202, "POST", "/v1/agents/planner/runs", "carol", runBody("echo-thread", "plan it"), "Idempotency-Key", "e1")
+	id := r["runId"].(string)
+	x.drive()
+	again := runBody("echo-thread", "and again")
+	again["messages"] = []map[string]any{
+		{"id": "u-" + hex.EncodeToString([]byte("plan it")), "role": "user", "content": "plan it"},
+		{"id": "act_" + id, "role": "assistant", "content": `{"summary":"a","id":5}`, "kind": "activity", "activityType": "example/plan"},
+		{"id": "u-again", "role": "user", "content": "and again"}}
+	x.must(202, "POST", "/v1/agents/planner/runs", "carol", again, "Idempotency-Key", "e2")
+	x.drive()
+	fresh := runBody("echo-thread", "third")
+	fresh["messages"] = []map[string]any{{"id": "act_forged", "role": "user", "content": "third"}}
+	x.must(422, "POST", "/v1/agents/planner/runs", "carol", fresh, "Idempotency-Key", "e3")
 }

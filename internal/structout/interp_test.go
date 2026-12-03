@@ -106,18 +106,18 @@ func TestBypassesOfTheStaticAnalysisAreRefusedOrBounded(t *testing.T) {
 		for path, compile := range map[string]func(json.RawMessage) (*Schema, error){"release": Compile, "gateway": SafeCompile} {
 			var sch *Schema
 			var err error
-			within(t, 3*time.Second, name+" ("+path+"): compile", func() { sch, err = compile(json.RawMessage(s)) })
+			within(t, 3*slowdown*time.Second, name+" ("+path+"): compile", func() { sch, err = compile(json.RawMessage(s)) })
 			if err != nil {
 				continue // refused: the early refusal
 			}
 			for _, in := range instances {
 				var verr error
-				el := within(t, 3*time.Second, name+" ("+path+"): validate", func() {
+				el := within(t, 3*slowdown*time.Second, name+" ("+path+"): validate", func() {
 					tree, _ := ParseTree(json.RawMessage(in))
 					_, verr = sch.Validate(context.Background(), tree, 200000)
 				})
 				t.Logf("%s (%s) %s: %v (%v)", name, path, in, el, verr)
-				if el > time.Second {
+				if el > slowdown*time.Second {
 					t.Errorf("%s (%s): %v", name, path, el)
 				}
 			}
@@ -170,21 +170,21 @@ func TestTheWorstCaseWithinTheLimitsIsFast(t *testing.T) {
 	leaf := `{"k":{"k":{"k":5}}}`
 	inst := `{"r":` + leaf + `}`
 	var d time.Duration
-	within(t, 5*time.Second, "worst case", func() {
+	within(t, 5*slowdown*time.Second, "worst case", func() {
 		start := time.Now()
 		_, err = validate(t, sch, inst, 200000)
 		d = time.Since(start)
 	})
 	t.Logf("anyOf product 216, depth 3: %v (%v)", d, err)
-	if d > time.Second {
+	if d > slowdown*time.Second {
 		t.Errorf("%v", d)
 	}
 	// a 64 KiB answer of nothing but small objects against a schema with branches: bounded by the budget, not by the size
 	big := `{"xs":[` + strings.TrimSuffix(strings.Repeat(`{"a":1},`, 8000), ",") + `]}`
 	sch2, _ := Compile(json.RawMessage(`{"type":"object","properties":{"xs":{"type":"array","items":{"anyOf":[{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false},{"type":"object","properties":{"a":{"type":"boolean"}},"required":["a"],"additionalProperties":false},{"type":"null"}]}}},"required":["xs"],"additionalProperties":false}`))
-	el := within(t, 5*time.Second, "wide", func() { _, err = validate(t, sch2, big, 200000) })
+	el := within(t, 5*slowdown*time.Second, "wide", func() { _, err = validate(t, sch2, big, 200000) })
 	t.Logf("8000 objects against 3 branches: %v (%v)", el, err)
-	if el > time.Second {
+	if el > slowdown*time.Second {
 		t.Errorf("%v", el)
 	}
 }
@@ -226,7 +226,7 @@ func TestGatewaySchemasIgnoreAnnotationsAndRefuseEveryOtherKeywordTheInterpreter
 	for _, kw := range []string{`"oneOf":[{"type":"string"}]`, `"allOf":[{"type":"string"}]`, `"not":{"type":"string"}`, `"if":{"type":"string"}`, `"patternProperties":{"^a":{}}`,
 		`"prefixItems":[{}]`, `"contains":{}`, `"dependentRequired":{"a":["b"]}`, `"dependentSchemas":{}`, `"unevaluatedProperties":false`, `"$anchor":"x"`, `"$dynamicRef":"#x"`,
 		`"$ref":"other.json"`, `"$ref":"http://example.invalid/x"`, `"$ref":"#/definitions/x"`, `"$id":"urn:x"`, `"multipleOf":2`, `"uniqueItems":true`, `"propertyNames":{}`, `"minProperties":1`,
-		`"exclusiveMinimum":1`, `"contentEncoding":"base64"`, `"$vocabulary":{}`} {
+		`"exclusiveMinimum":1`, `"$vocabulary":{}`} {
 		s := `{"type":"object","properties":{"a":{"type":"string",` + kw + `}}}`
 		if kw == `"$ref":"#/definitions/x"` || strings.HasPrefix(kw, `"$ref"`) {
 			s = `{"type":"object","properties":{"a":{` + kw + `}}}`
@@ -296,7 +296,7 @@ func genSchema(r *rand.Rand, depth int, root bool) string {
 			}
 			kw = append(kw, `"type":"string"`)
 		case 2:
-			return []string{`{"enum":[1,"a",null,true,{"k":[1,2.0]}]}`, `{"const":2}`, `{"const":{"a":[1]}}`, `{"enum":["x","y"]}`}[r.Intn(4)]
+			return []string{`{"enum":[1,"a",null,true,{"k":[1,2.0]}]}`, `{"const":2}`, `{"const":{"a":[1]}}`, `{"enum":["x","y"]}`, `{"const":9007199254740992}`, `{"enum":[0,1e400,9007199254740993]}`, `{"const":-0.0}`}[r.Intn(7)]
 		default:
 			kw = append(kw, fmt.Sprintf(`"type":"%s"`, types[r.Intn(len(types))]))
 		}
@@ -358,7 +358,7 @@ func genInstance(r *rand.Rand, names []string, depth int) string {
 	case k == 1:
 		return []string{"true", "false"}[r.Intn(2)]
 	case k == 2:
-		return []string{"0", "1", "2", "-1", "2.5", "5.0", "3.5", "1e1", "0.5"}[r.Intn(9)]
+		return []string{"0", "1", "2", "-1", "2.5", "5.0", "3.5", "1e1", "0.5", "-0", "9007199254740993", "9007199254740992", "9007199254740993.5", "1e400", "0.10000000000000000001", "123456789012345678901234567890"}[r.Intn(16)]
 	case k == 3:
 		return []string{`""`, `"a"`, `"abc"`, `"abcd"`, `"héé"`, `"x"`, `"y"`, `"😀😀"`}[r.Intn(8)]
 	case k <= 5 && depth > 0:
@@ -395,8 +395,8 @@ func TestInlineRefsViewIsBuiltUnderAByteBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	var err error
-	el := within(t, 5*time.Second, "the view", func() { _, _, err = View(json.RawMessage(s), Transform{InlineRefs: true}) })
-	if err == nil || !strings.Contains(err.Error(), "too large") || el > time.Second {
+	el := within(t, 5*slowdown*time.Second, "the view", func() { _, _, err = View(json.RawMessage(s), Transform{InlineRefs: true}) })
+	if err == nil || !strings.Contains(err.Error(), "too large") || el > slowdown*time.Second {
 		t.Errorf("%v after %v", err, el)
 	}
 	if _, _, err := View(json.RawMessage(s), Transform{InlineRefs: true, MaxBytes: 1 << 30}); err == nil {

@@ -431,7 +431,7 @@ func TestTheQuestionRewriteOnPostgres(t *testing.T) {
 		if used, rewriteTokens := e.tokensUsed(id), e.stepTokens(id); used <= 0 || used != int64(rewriteTokens) {
 			t.Errorf("the run's own cap counts the rewrite: tokens_used %d, step 0 %d", used, rewriteTokens)
 		}
-		if got := e.model.Efforts(); got[len(got)-1] != "low" && got[0] != "low" { // D127: the rewrite asks for off (the old switch sends low)
+		if got := e.model.Efforts(); got[len(got)-1] != "none" && got[0] != "none" { // D127: the rewrite asks for off (the old switch sends none)
 			t.Errorf("efforts %v", got)
 		}
 		e.drive()

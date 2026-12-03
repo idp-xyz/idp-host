@@ -13,8 +13,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
+	"math/big"
+	"reflect"
 	"regexp"
+	"regexp/syntax"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,7 +47,7 @@ type node struct {
 	addl               *node // additionalProperties as a schema
 	noAddl             bool  // additionalProperties: false
 	items              *node
-	enum               []string // canonical text of each value
+	enumSet            map[string]struct{} // canonical text of each value, made once at compile (a lookup is constant)
 	hasEnum            bool
 	konst              string
 	hasConst           bool
@@ -54,7 +56,8 @@ type node struct {
 	minItems, maxItems int // -1: none
 	minLen, maxLen     int // -1: none
 	pattern            *regexp.Regexp
-	min, max           float64
+	patCost            int // instructions of the RE2 program: validating a string costs patCost x its length units
+	minR, maxR         *big.Rat
 	hasMin, hasMax     bool
 }
 
@@ -62,7 +65,15 @@ func newNode(path string) *node {
 	return &node{path: path, minItems: -1, maxItems: -1, minLen: -1, maxLen: -1}
 }
 
-var annotations = map[string]bool{"title": true, "description": true, "$comment": true, "examples": true, "default": true, "format": true, "deprecated": true, "readOnly": true, "writeOnly": true}
+var annotations = map[string]bool{"title": true, "description": true, "$comment": true, "examples": true, "default": true, "format": true, "deprecated": true, "readOnly": true, "writeOnly": true,
+	"contentEncoding": true, "contentMediaType": true, "contentSchema": true}
+
+// MaxPatternInstructions bounds the compiled RE2 program of a pattern; MaxLenientEnum and MaxLenientSchemaBytes bound a gateway's schema.
+const (
+	MaxPatternInstructions = 2000
+	MaxLenientEnum         = 4096
+	MaxLenientSchemaBytes  = 256 << 10
+)
 
 // builder turns a parsed schema into nodes. lenient (a gateway's schema) ignores the annotation keywords and accepts a boolean subschema and an
 // open object; every keyword it does not know makes the schema unusable (the caller treats it as absent).
@@ -184,12 +195,16 @@ func (b *builder) fill(o *Obj, n *node, path string, depth int) error {
 			n.items = c
 		case "enum":
 			list, ok := v.([]any)
-			if !ok || len(list) == 0 {
-				return errors.New("enum must be a non-empty list")
+			limit := MaxEnum
+			if b.lenient {
+				limit = MaxLenientEnum
 			}
-			n.hasEnum = true
+			if !ok || len(list) == 0 || len(list) > limit {
+				return fmt.Errorf("enum must have 1 to %d values", limit)
+			}
+			n.hasEnum, n.enumSet = true, make(map[string]struct{}, len(list))
 			for _, x := range list {
-				n.enum = append(n.enum, canonText(x))
+				n.enumSet[canonText(x)] = struct{}{}
 			}
 		case "const":
 			n.hasConst, n.konst = true, canonText(v)
@@ -240,20 +255,28 @@ func (b *builder) fill(o *Obj, n *node, path string, depth int) error {
 			if err != nil {
 				return errors.New("pattern is not an RE2 expression")
 			}
-			n.pattern = re
+			syn, err := syntax.Parse(s, syntax.Perl)
+			if err != nil {
+				return errors.New("pattern is not an RE2 expression")
+			}
+			prog, err := syntax.Compile(syn.Simplify())
+			if err != nil || len(prog.Inst) > MaxPatternInstructions {
+				return fmt.Errorf("pattern compiles to more than %d RE2 instructions", MaxPatternInstructions)
+			}
+			n.pattern, n.patCost = re, len(prog.Inst)
 		case "minimum", "maximum":
 			num, ok := v.(json.Number)
 			if !ok {
 				return fmt.Errorf("%s must be a number", k)
 			}
-			f, err := strconv.ParseFloat(num.String(), 64)
-			if err != nil || math.IsInf(f, 0) {
-				return fmt.Errorf("%s is not a finite number", k)
+			f, ok := ratOfText(num.String())
+			if !ok {
+				return fmt.Errorf("%s is not a number", k)
 			}
 			if k == "minimum" {
-				n.min, n.hasMin = f, true
+				n.minR, n.hasMin = f, true
 			} else {
-				n.max, n.hasMax = f, true
+				n.maxR, n.hasMax = f, true
 			}
 		case "$defs", "$schema":
 			// the root's, read by the caller
@@ -321,18 +344,12 @@ func writeCanon(b *strings.Builder, v any) {
 		b.WriteByte(']')
 	case string:
 		b.WriteString(quote(t))
-	case json.Number:
-		if f, err := strconv.ParseFloat(t.String(), 64); err == nil {
-			b.WriteString(strconv.FormatFloat(f, 'g', -1, 64))
+	case json.Number, float64, int, int64:
+		if r, ok := numRat(t); ok {
+			b.WriteString(ratCanon(r))
 		} else {
-			b.WriteString(t.String())
+			fmt.Fprint(b, t)
 		}
-	case float64:
-		b.WriteString(strconv.FormatFloat(t, 'g', -1, 64))
-	case int:
-		b.WriteString(strconv.Itoa(t))
-	case int64:
-		b.WriteString(strconv.FormatInt(t, 10))
 	case bool:
 		fmt.Fprint(b, t)
 	case nil:
@@ -438,25 +455,113 @@ func compileTree(root *Obj, lenient bool) (*node, error) {
 	return n, graphCheck(n)
 }
 
-// run is one validation.
+// maxExponent bounds the exponent of a number the validator makes a rational of (10^10000 is 33,000 bits); a number beyond it is not a number here.
+const maxExponent = 10000
+
+// ratOfText is the exact value of a JSON number.
+func ratOfText(s string) (*big.Rat, bool) {
+	if len(s) > 1024 {
+		return nil, false
+	}
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		e, err := strconv.Atoi(strings.TrimPrefix(s[i+1:], "+"))
+		if err != nil || e > maxExponent || e < -maxExponent {
+			return nil, false
+		}
+	}
+	r, ok := new(big.Rat).SetString(s)
+	return r, ok
+}
+
+// numRat is the exact value of a number of the instance tree.
+func numRat(v any) (*big.Rat, bool) {
+	switch t := v.(type) {
+	case json.Number:
+		return ratOfText(t.String())
+	case float64:
+		r := new(big.Rat)
+		if r.SetFloat64(t) == nil {
+			return nil, false
+		}
+		return r, true
+	case int:
+		return new(big.Rat).SetInt64(int64(t)), true
+	case int64:
+		return new(big.Rat).SetInt64(t), true
+	}
+	return nil, false
+}
+
+// ratCanon writes a rational so that equal numbers have one text: an integer as its digits, anything else in lowest terms.
+func ratCanon(r *big.Rat) string {
+	if r.IsInt() {
+		return r.Num().String()
+	}
+	return r.RatString()
+}
+
+// run is one validation. The budget counts work, charged BEFORE the operation it pays for (ADR-0001 D141): a visit costs 1, a pattern its program size times
+// the length of the string, a canonical form its bytes, a length count the string's length. An operation that would pass the budget is not run.
 type run struct {
 	ctx    context.Context
 	budget int
-	visits int
+	used   int
+	next   int // used at which the context is looked at next
+	memo   map[uintptr]string
 	fail   *Violation
 }
 
-func (r *run) tick() error {
-	r.visits++
-	if r.visits > r.budget {
+// charge pays for n units of work; ErrBudget when they are not there (the operation must not run), the context's error when it has ended. The
+// context is looked at before every operation of more than 4,096 units and every 1,024 units otherwise.
+func (r *run) charge(n int) error {
+	if n > 4096 {
+		if err := r.ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if n > r.budget-r.used {
 		return ErrBudget
 	}
-	if r.visits&1023 == 0 {
+	r.used += n
+	if r.used >= r.next {
+		r.next = r.used + 1024
 		if err := r.ctx.Err(); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// canon is the canonical text of an instance value, made at most once per validation for a container and charged for its bytes.
+func (r *run) canon(v any) (string, error) {
+	var key uintptr
+	switch t := v.(type) {
+	case map[string]any:
+		if len(t) > 0 {
+			key = reflect.ValueOf(t).Pointer()
+		}
+	case []any:
+		if len(t) > 0 {
+			key = reflect.ValueOf(t).Pointer()
+		}
+	}
+	if key != 0 {
+		if s, ok := r.memo[key]; ok {
+			// made once, but every use of it (a hash for the enum set, a comparison with the const) reads all of it
+			return s, r.charge(len(s))
+		}
+	}
+	s := canonText(v)
+	if err := r.charge(len(s)); err != nil {
+		return "", err
+	}
+	if key != 0 {
+		if r.memo == nil {
+			r.memo = map[uintptr]string{}
+		}
+		r.memo[key] = s
+	}
+	return s, nil
 }
 
 func ptr(parts []string) string {
@@ -471,9 +576,10 @@ func ptr(parts []string) string {
 	return b.String()
 }
 
-// check reports whether inst satisfies n; the first failure is recorded in r.fail unless quiet.
+// check reports whether inst satisfies n; the first failure is recorded in r.fail unless quiet. The instance location written there already has the
+// property names the model chose replaced by "?".
 func (r *run) check(n *node, inst any, at []string, quiet bool) (bool, error) {
-	if err := r.tick(); err != nil {
+	if err := r.charge(1); err != nil {
 		return false, err
 	}
 	bad := func(kw string) (bool, error) {
@@ -490,23 +596,38 @@ func (r *run) check(n *node, inst any, at []string, quiet bool) (bool, error) {
 			return ok, err
 		}
 	}
-	if n.types != 0 && !typeOK(n.types, inst) {
+	var num *big.Rat
+	isNum := false
+	switch inst.(type) {
+	case json.Number, float64, int, int64:
+		isNum = true
+		if n.types != 0 || n.hasMin || n.hasMax {
+			text := ""
+			if jn, ok := inst.(json.Number); ok {
+				text = jn.String()
+			}
+			if err := r.charge(1 + len(text)); err != nil {
+				return false, err
+			}
+			num, _ = numRat(inst)
+		}
+	}
+	if n.types != 0 && !typeOK(n.types, inst, isNum, num) {
 		return bad("type")
 	}
-	if n.hasEnum {
-		got, found := canonText(inst), false
-		for _, e := range n.enum {
-			if e == got {
-				found = true
-				break
+	if n.hasEnum || n.hasConst {
+		got, err := r.canon(inst)
+		if err != nil {
+			return false, err
+		}
+		if n.hasEnum {
+			if _, found := n.enumSet[got]; !found {
+				return bad("enum")
 			}
 		}
-		if !found {
-			return bad("enum")
+		if n.hasConst && got != n.konst {
+			return bad("const")
 		}
-	}
-	if n.hasConst && canonText(inst) != n.konst {
-		return bad("const")
 	}
 	if len(n.anyOf) > 0 {
 		any := false
@@ -527,6 +648,9 @@ func (r *run) check(n *node, inst any, at []string, quiet bool) (bool, error) {
 	switch t := inst.(type) {
 	case string:
 		if n.minLen >= 0 || n.maxLen >= 0 {
+			if err := r.charge(len(t)); err != nil {
+				return false, err
+			}
 			l := utf8.RuneCountInString(t)
 			if n.minLen >= 0 && l < n.minLen {
 				return bad("minLength")
@@ -535,17 +659,12 @@ func (r *run) check(n *node, inst any, at []string, quiet bool) (bool, error) {
 				return bad("maxLength")
 			}
 		}
-		if n.pattern != nil && !n.pattern.MatchString(t) {
-			return bad("pattern")
-		}
-	case json.Number, float64, int, int64:
-		f, ok := numberOf(t)
-		if ok {
-			if n.hasMin && f < n.min {
-				return bad("minimum")
+		if n.pattern != nil {
+			if err := r.charge(n.patCost * (len(t) + 1)); err != nil {
+				return false, err // the match is not run
 			}
-			if n.hasMax && f > n.max {
-				return bad("maximum")
+			if !n.pattern.MatchString(t) {
+				return bad("pattern")
 			}
 		}
 	case []any:
@@ -586,33 +705,26 @@ func (r *run) check(n *node, inst any, at []string, quiet bool) (bool, error) {
 				return bad("additionalProperties") // at the object: the key is the model's and is not named
 			}
 			if n.addl != nil {
-				ok, err := r.check(n.addl, t[k], append(at, k), quiet)
+				ok, err := r.check(n.addl, t[k], append(at, "?"), quiet) // a name the schema does not declare is the model's: never written
 				if err != nil || !ok {
 					return false, err
 				}
 			}
 		}
 	}
+	if isNum && num != nil {
+		if n.hasMin && num.Cmp(n.minR) < 0 {
+			return bad("minimum")
+		}
+		if n.hasMax && num.Cmp(n.maxR) > 0 {
+			return bad("maximum")
+		}
+	}
 	return true, nil
 }
 
-func numberOf(v any) (float64, bool) {
-	switch t := v.(type) {
-	case json.Number:
-		f, err := strconv.ParseFloat(t.String(), 64)
-		return f, err == nil && !math.IsInf(f, 0)
-	case float64:
-		return t, true
-	case int:
-		return float64(t), true
-	case int64:
-		return float64(t), true
-	}
-	return 0, false
-}
-
-func typeOK(mask kindMask, v any) bool {
-	switch t := v.(type) {
+func typeOK(mask kindMask, v any, isNum bool, num *big.Rat) bool {
+	switch v.(type) {
 	case nil:
 		return mask&tNull != 0
 	case bool:
@@ -623,14 +735,12 @@ func typeOK(mask kindMask, v any) bool {
 		return mask&tArray != 0
 	case map[string]any:
 		return mask&tObject != 0
-	default:
-		f, ok := numberOf(t)
-		if !ok {
-			return false
-		}
-		if mask&tNumber != 0 {
-			return true
-		}
-		return mask&tInteger != 0 && f == math.Trunc(f)
 	}
+	if !isNum || num == nil {
+		return false
+	}
+	if mask&tNumber != 0 {
+		return true
+	}
+	return mask&tInteger != 0 && num.IsInt()
 }

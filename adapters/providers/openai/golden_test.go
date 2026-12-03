@@ -117,9 +117,9 @@ func TestGoldenEffortOfAThinkingByDefaultModelDropsItsTemperature(t *testing.T) 
 	}
 }
 
-// the old switch keeps working: every model of the provider takes reasoning_effort, off is low
+// the old switch keeps working: every model of the provider takes reasoning_effort, off is none (a true off)
 func TestGoldenTheOldReasoningEffortSwitchIsTheFourLevelFragment(t *testing.T) {
-	for effort, want := range map[string]string{"off": `"low"`, "low": `"low"`, "medium": `"medium"`, "high": `"high"`} {
+	for effort, want := range map[string]string{"off": `"none"`, "low": `"low"`, "medium": `"medium"`, "high": `"high"`} {
 		body, resp := askBody(t, Config{ReasoningEffort: true}, model.Request{Effort: effort}, "")
 		if field(t, body, "reasoning_effort") != want || resp.Usage.EffortApplied != effort {
 			t.Errorf("%s: %s %q", effort, body, resp.Usage.EffortApplied)
@@ -207,11 +207,11 @@ func TestFragmentsMayNotSetReservedKeys(t *testing.T) {
 	}
 }
 
-// Review 1 nit: the old switch fills in the effort of a model entry that has none (an entry for the structured answer only must not shadow it), and
-// off is the lowest effort the older reasoning models take ("low"), which keeps what the question rewrite sent before
-func TestGoldenTheOldSwitchFillsEntriesWithoutEffortAndMapsOffToLow(t *testing.T) {
+// Review 1 nit: the old switch fills in the effort of a model entry that has none (an entry for the structured answer only must not shadow it); review 2:
+// off is a true off ("none"): it must never turn thinking on, and an off release may have tools
+func TestGoldenTheOldSwitchFillsEntriesWithoutEffortAndMapsOffToNone(t *testing.T) {
 	s := model.ProviderSettings{Models: []model.ModelSettings{{Match: "qwen*", Structured: &model.StructuredPolicy{Mode: model.StructuredJSONObject}}}}
-	for effort, want := range map[string]string{"off": `"low"`, "low": `"low"`, "medium": `"medium"`, "high": `"high"`} {
+	for effort, want := range map[string]string{"off": `"none"`, "low": `"low"`, "medium": `"medium"`, "high": `"high"`} {
 		body, resp := askBody(t, Config{ReasoningEffort: true, Settings: s}, model.Request{Model: "qwen3", Effort: effort}, "")
 		if field(t, body, "reasoning_effort") != want || resp.Usage.EffortApplied != effort {
 			t.Errorf("%s: %s applied %q", effort, body, resp.Usage.EffortApplied)

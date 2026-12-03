@@ -150,3 +150,14 @@ func (h *Harness) Abort(ctx context.Context, c *run.Claim, message string) error
 	h.defaults()
 	return h.fail(ctx, c, run.FailInternal, message)
 }
+
+// panicError is a panic of one of the harness's own goroutines, turned into the error that ends the turn.
+type panicError struct{ what string }
+
+func (e *panicError) Error() string { return "internal error: " + e.what }
+
+func (h *Harness) hook(where string) {
+	if h.panicHook != nil {
+		h.panicHook(where)
+	}
+}

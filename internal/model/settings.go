@@ -116,7 +116,8 @@ func (p ProviderSettings) Fragment(name, effort string) (frag map[string]any, ap
 // answer's format, and the parameters the HOST itself decides (the output limit, the stream options, the number of choices) or that would make the
 // provider constrain the answer apart from the HOST's own settings (a grammar, a guided schema). They are matched without regard to case.
 var ReservedKeys = []string{"model", "messages", "input", "contents", "system", "systemInstruction", "tools", "tool_choice", "toolConfig", "stream", "response_format",
-	"max_tokens", "max_completion_tokens", "stream_options", "n", "grammar", "json_schema", "guided_json", "guided_regex", "guided_grammar"}
+	"max_tokens", "max_completion_tokens", "stream_options", "n", "grammar", "json_schema", "guided_json", "guided_regex", "guided_grammar",
+	"generation_config", "system_instruction", "tool_config", "safety_settings", "cached_content", "functions", "function_call"}
 
 // ReservedKey reports whether a top-level request key is reserved.
 func ReservedKey(k string) bool {

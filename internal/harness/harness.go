@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -171,6 +172,8 @@ type Harness struct {
 	// CancelPoll is how often a run in progress asks the store whether its owner asked to cancel it (default 1 s, D46).
 	CancelPoll time.Duration
 
+	panicHook func(where string) // tests: panics are injected here, to see that none takes the process down
+
 	// Processor is called with the validated answer of an agent that delivers an activity (D133); nil: none.
 	Processor OutputProcessor
 
@@ -276,6 +279,9 @@ type turn struct {
 	cmiFailed    bool                                 // the member's CMI credential could not be renewed: no more calls this turn (D68)
 	kTools       []string                             // the knowledge tools this turn offers (setupKnowledge)
 	structDoc    *structout.Document                  // the structured answer of the attempt being judged (D130)
+	inCall       bool                                 // a model call is in progress (the open step's usage is not recorded yet)
+	callPrompt   int                                  // its estimated prompt tokens
+	callSpent    *spentUsage                          // what the attempts of it that did not hold used
 	attemptUsage *model.Usage                         // the usage of the attempt that held, apart from the attempts before it (metrics are per attempt)
 	lastPrompt   int                                  // the prompt tokens of the last attempt, for the estimate's correction
 	outSchema    map[string]json.RawMessage           // the outputSchema each outward tool listed, pinned for the turn (D71)
@@ -329,6 +335,15 @@ func (t *turn) guardMetric(kind, outcome string) {
 // lost; any other error means the run was finished as failed (or the failure could not be stored).
 func (h *Harness) Run(ctx context.Context, c *run.Claim) (err error) {
 	h.defaults()
+	var t *turn
+	defer func() {
+		// D141: a panic of this turn ends this run, as an internal error, and never the process: the step that was open is finished with the usage known
+		// (estimated when the call was cut), and the stack is logged
+		if r := recover(); r != nil {
+			h.Log.Error("run panicked", "run", c.RunID, "tenant", c.TenantID, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+			err = h.abortTurn(c, t, fmt.Sprint(r))
+		}
+	}()
 	rc, err := h.Store.Context(ctx, c)
 	if err != nil {
 		if errors.Is(err, run.ErrFenced) {
@@ -342,7 +357,7 @@ func (h *Harness) Run(ctx context.Context, c *run.Claim) (err error) {
 		// D35: a run claimed after its deadline does nothing more, not even a call its owner confirmed
 		return h.fail(ctx, c, run.FailTimeout, timeoutMessage)
 	}
-	t := &turn{h: h, ctx: ctx, claim: c, rc: rc, def: rc.Release.Effective(), messages: rc.Messages, stop: run.StopChan(ctx), frontend: map[string]bool{}, visible: map[string]bool{}, external: map[string]bool{}, marked: map[string]bool{}, gatewayExt: map[string]bool{}, repeatable: map[string]bool{}, readOnly: map[string]bool{},
+	t = &turn{h: h, ctx: ctx, claim: c, rc: rc, def: rc.Release.Effective(), messages: rc.Messages, stop: run.StopChan(ctx), frontend: map[string]bool{}, visible: map[string]bool{}, external: map[string]bool{}, marked: map[string]bool{}, gatewayExt: map[string]bool{}, repeatable: map[string]bool{}, readOnly: map[string]bool{},
 		subagents: map[string]agent.EmbeddedSubagent{}, resources: rc.Release.OnDemandResources()}
 	if t.def.NoTools() {
 		// D132: an agent whose answer is structured output, or that thinks (an effort other than off), gets no tool by any path: no gateway tool, no frontend tool, no knowledge tool, no
@@ -385,7 +400,28 @@ func (h *Harness) Run(ctx context.Context, c *run.Claim) (err error) {
 			return h.Store.Finish(ctx, c, run.StatusAwaitingInput, "", "", nil) // nothing changed; keep waiting
 		}
 	}
-	return t.settle(t.proceed())
+	perr := t.proceed()
+	var pe *panicError
+	if errors.As(perr, &pe) { // a goroutine of the turn panicked
+		return h.abortTurn(c, t, pe.what)
+	}
+	return t.settle(perr)
+}
+
+// abortTurn fails a run whose turn panicked, under a context of its own (the run's may be the one that ended).
+func (h *Harness) abortTurn(c *run.Claim, t *turn, why string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if t != nil && t.inCall && t.step > 0 {
+		st := run.Step{Step: t.step, Provider: t.def.Model.Provider, Model: t.def.Model.Model, ErrorCode: "panic", UsageEstimated: true,
+			PromptTokens: t.callPrompt, CompletionTokens: 0}
+		if t.callSpent != nil {
+			st.PromptTokens += t.callSpent.PromptTokens
+			st.CompletionTokens += t.callSpent.CompletionTokens
+		}
+		_ = h.Store.FinishStep(ctx, c, st, nil)
+	}
+	return h.fail(ctx, c, run.FailInternal, "the run stopped on an internal error")
 }
 
 // proceed prepares the tools, resolves the decided calls and runs the loop.
@@ -526,6 +562,12 @@ func (t *turn) watch() func() {
 		timer = time.AfterFunc(d.Sub(t.h.Now()), func() { t.stopCalls(errDeadline) })
 	}
 	go func() {
+		defer func() { // D141: the cancel watcher dying is logged and never takes the process down
+			if r := recover(); r != nil {
+				t.h.Log.Error("cancel watcher panicked", "run", t.claim.RunID, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+			}
+		}()
+		t.h.hook("watcher")
 		tick := time.NewTicker(t.h.CancelPoll)
 		defer tick.Stop()
 		for {
@@ -1263,7 +1305,7 @@ func (t *turn) answerWeb(tc run.ToolCall, o callOutcome, events []agui.Event) er
 	wc := *o.web
 	limit := t.limits.ToolResultBytes
 	// the text is written from the structure when it is valid against the schema the tool listed; idp-web's own text is then not read
-	st, reason := run.ParseStructured(o.schema, o.structured)
+	st, reason := run.ParseStructured(t.callCtx, o.schema, o.structured)
 	if st == nil && wc.Declared == 0 {
 		result := o.result
 		if t.numbering() {
@@ -1627,6 +1669,7 @@ func (t *turn) loop() error {
 			}
 		}
 		resp, st, err := t.callModel(step)
+		t.inCall = false // (cleared here, not by a defer: a panic must still find the call open)
 		if err != nil {
 			if errors.Is(err, errStopped) {
 				// boundary 3 (D47): the attempt that was in progress failed and no other is started; the step's row is closed
@@ -1887,6 +1930,12 @@ func (h *Harness) remember(x cmiclient.Exchange, subject string) {
 	h.memWG.Add(1)
 	go func() {
 		defer h.memWG.Done()
+		defer func() {
+			if r := recover(); r != nil { // D141: logged, never the process
+				h.Log.Error("memory writer panicked", "run", x.RunID, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+			}
+		}()
+		h.hook("memory")
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		count := func(outcome string) {
@@ -1969,10 +2018,12 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 	}
 	st.Provider, st.Model = refs[0].Provider, refs[0].Model
 	t.attempts, t.askedWait, t.askedCap, t.attemptLog = 0, 0, 0, nil
+	t.inCall, t.callPrompt = true, needs.EstimatedInput
 	var lastErr error
 	var failed []run.CandidateFailure // D56: who did not answer, in the order asked
 	var spent spentUsage              // D131: what the attempts whose answer did not hold used; the step records the sum
 	invalidN := 0
+	t.callSpent = &spent
 	// D131, D137: whatever else happens after an answer that did not hold, the step owes what those attempts used, and the run ends as OUTPUT_INVALID
 	owe := func() {
 		if st.PromptTokens+st.CompletionTokens < spent.PromptTokens+spent.CompletionTokens {
@@ -2014,6 +2065,7 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 			resp, err := p.Complete(mctx, model.Request{Model: ref.Model, Instructions: t.def.Instructions, Messages: msgs, Tools: tools,
 				Temperature: temperature, PresencePenalty: presence, MaxOutputTokens: lim.tokens, Effort: t.def.Model.Effort, Output: t.structuredRequest(), Watch: watch}, s.delta)
 			cancel()
+			h.hook("model-call")
 			st.Latency = h.Now().Sub(start)
 			timing := watch.Timing()
 			if err == nil && t.def.Output != nil && s.blocked == "" {

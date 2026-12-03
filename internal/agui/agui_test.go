@@ -90,14 +90,15 @@ func TestACallerCannotMarkAMessageAsAnActivity(t *testing.T) {
 	}
 }
 
-// Review 1 nit: the id of an activity message is the HOST's; a caller's message cannot take it (the run would collide with its own message)
-func TestACallerMessageCannotTakeAnActivityId(t *testing.T) {
+// Review 2: the act_ check is not made here: echoed history (the activity message of an earlier run) must pass; the store refuses a FRESH message with an
+// act_ id (TestAnEchoedActivityMessageIsAcceptedAndAFreshActIdIsRefused)
+func TestValidateDoesNotRefuseAnActIdBecauseItMayBeEchoedHistory(t *testing.T) {
 	var in RunAgentInput
-	raw := `{"threadId":"t","runId":"r","messages":[{"id":"act_r","role":"user","content":"hi"}],"tools":[],"context":[]}`
+	raw := `{"threadId":"t","runId":"r","messages":[{"id":"act_r","role":"assistant","content":"{}","kind":"activity","activityType":"example/plan"}],"tools":[],"context":[]}`
 	if err := json.Unmarshal([]byte(raw), &in); err != nil {
 		t.Fatal(err)
 	}
-	if err := in.Validate(); err == nil || !strings.Contains(err.Error(), "act_") {
+	if err := in.Validate(); err != nil {
 		t.Errorf("%v", err)
 	}
 }

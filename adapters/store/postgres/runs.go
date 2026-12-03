@@ -229,6 +229,9 @@ func (s *Store) CreateRun(ctx context.Context, tenant string, in CreateRunInput)
 				if known[m.ID] || (m.Role == agui.RoleTool && knownResults[m.ToolCallID]) {
 					continue
 				}
+				if strings.HasPrefix(m.ID, "act_") { // D140: the id of an activity is the HOST's; echoed history (known above) is not refused
+					return fail("INVALID", "message ids starting with act_ are the HOST's")
+				}
 				dup := false
 				for _, c := range m.ToolCalls {
 					if knownCalls[c.ID] {

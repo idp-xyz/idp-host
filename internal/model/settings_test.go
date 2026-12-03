@@ -22,3 +22,15 @@ func TestReservedKeysAreCaseInsensitiveAndComplete(t *testing.T) {
 		t.Error("ReservedKey")
 	}
 }
+
+// Review 2: Gemini's snake_case aliases and OpenAI's legacy function parameters are reserved too
+func TestReservedKeysIncludeGeminisSnakeCaseAndOpenAIsLegacyFunctions(t *testing.T) {
+	for _, k := range []string{"generation_config", "system_instruction", "tool_config", "safety_settings", "cached_content", "functions", "function_call", "Function_Call"} {
+		if err := CheckFragment(map[string]any{k: 1}); err == nil {
+			t.Errorf("%s accepted", k)
+		}
+	}
+	if err := CheckFragment(map[string]any{"generation_config": map[string]any{"thinking_config": map[string]any{"thinking_budget": 0}}}); err == nil {
+		t.Error("generation_config itself is reserved: the alias carries the output limit too")
+	}
+}

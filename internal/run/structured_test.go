@@ -3,6 +3,7 @@ package run_test
 // D71: the text of a web result written from its declared structure. The schemas are those idp-web lists (its ADR D34).
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -42,7 +43,7 @@ func readItem(n int, u string, text string, extra map[string]any) map[string]any
 
 func structuredOf(t *testing.T, schema string, raw json.RawMessage) *run.StructuredWeb {
 	t.Helper()
-	st, why := run.ParseStructured(json.RawMessage(schema), raw)
+	st, why := run.ParseStructured(context.Background(), json.RawMessage(schema), raw)
 	if st == nil {
 		t.Fatalf("the structure was not used: %s", why)
 	}
@@ -84,7 +85,7 @@ func TestAnInvalidStructureIsNotUsed(t *testing.T) {
 		"a notice that is unknown":    {idpWebReadSchema, doc(readItem(1, "https://a.example/", "", map[string]any{"notice": "gone"})), run.ReasonViolation},
 	}
 	for name, c := range cases {
-		if st, why := run.ParseStructured(json.RawMessage(c.schema), c.raw); st != nil || why != c.why {
+		if st, why := run.ParseStructured(context.Background(), json.RawMessage(c.schema), c.raw); st != nil || why != c.why {
 			t.Errorf("%s: used %v, reason %q, want %q", name, st != nil, why, c.why)
 		}
 	}

@@ -138,6 +138,9 @@ func inline(v any, defs *Obj, depth int, b *viewBudget) (any, error) {
 				return nil, err
 			}
 			if isLiteral(k) {
+				if err := b.spend(encLen(t.Vals[k])); err != nil {
+					return nil, err
+				}
 				c.set(k, t.Vals[k])
 				continue
 			}
@@ -150,6 +153,10 @@ func inline(v any, defs *Obj, depth int, b *viewBudget) (any, error) {
 		return c, nil
 	case string:
 		return v, b.spend(len(t) + 2)
+	case json.Number:
+		return v, b.spend(len(t.String()))
+	case bool, nil:
+		return v, b.spend(5)
 	case []any:
 		out := make([]any, len(t))
 		for i, x := range t {
@@ -235,4 +242,27 @@ func measure(v any, depth int) (maxDepth, props, enums int) {
 		}
 	}
 	return maxDepth, props, enums
+}
+
+// encLen is the number of bytes a value takes when it is written (what the view's budget counts for a literal).
+func encLen(v any) int {
+	switch t := v.(type) {
+	case *Obj:
+		n := 2
+		for _, k := range t.Keys {
+			n += len(k) + 4 + encLen(t.Vals[k])
+		}
+		return n
+	case []any:
+		n := 2
+		for _, x := range t {
+			n += encLen(x) + 1
+		}
+		return n
+	case string:
+		return len(t) + 2
+	case json.Number:
+		return len(t.String())
+	}
+	return 5
 }

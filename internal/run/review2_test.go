@@ -3,6 +3,7 @@ package run_test
 // The second independent review of D70-D85: the reviewer's probes are the test cases.
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -183,7 +184,7 @@ func TestTheAddressLinesOfAStructuredResultAreSafeToShow(t *testing.T) {
 	}
 	// an address with a control, bidi or format character is not a valid structure: it goes to the fallback
 	for _, u := range []string{"https://a.example/‮evil", "https://a.example/a​b", "https://a.example/a\u0007b", "https://a.example/a⁦b"} {
-		if st, why := run.ParseStructured(json.RawMessage(idpWebSearchSchema), doc(searchItem(7, u, nil))); st != nil || why != run.ReasonUnusable {
+		if st, why := run.ParseStructured(context.Background(), json.RawMessage(idpWebSearchSchema), doc(searchItem(7, u, nil))); st != nil || why != run.ReasonUnusable {
 			t.Errorf("%q: used %v reason %q", u, st != nil, why)
 		}
 	}

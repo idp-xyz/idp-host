@@ -27,12 +27,13 @@ const (
 
 // Why a structured result was not used (the reason field of idp.host/citations.numbered).
 const (
-	ReasonNoSchema  = "no_output_schema"  // the tool listed no outputSchema
-	ReasonNoStruct  = "no_structure"      // the result has no structuredContent
-	ReasonViolation = "schema_violation"  // the structure is not valid against the schema the tool listed
-	ReasonUnusable  = "unusable_entry"    // valid, but an entry is one the HOST would not record (an address that is not http or https...)
-	ReasonBadSchema = "schema_unreadable" // the listed schema could not be compiled
-	ReasonBudget    = "schema_budget"     // validating against the listed schema passed its work budget (D136)
+	ReasonNoSchema  = "no_output_schema"    // the tool listed no outputSchema
+	ReasonNoStruct  = "no_structure"        // the result has no structuredContent
+	ReasonViolation = "schema_violation"    // the structure is not valid against the schema the tool listed
+	ReasonUnusable  = "unusable_entry"      // valid, but an entry is one the HOST would not record (an address that is not http or https...)
+	ReasonBadSchema = "schema_unreadable"   // the listed schema could not be compiled
+	ReasonCanceled  = "validation_canceled" // the call's context ended while the structure was being validated (D141)
+	ReasonBudget    = "schema_budget"       // validating against the listed schema passed its work budget (D136)
 )
 
 var schemaCache sync.Map // schema text -> *jsonschema.Schema (or the error that compiling gave)
@@ -89,7 +90,7 @@ func (s *StructuredWeb) Empty() bool { return len(s.items) == 0 }
 
 // ParseStructured checks a result's structuredContent against the outputSchema the tool listed and reads its entries. When it cannot
 // be used it says why (the Reason constants), never with the content: the caller then renders the result from its text.
-func ParseStructured(schema, structured json.RawMessage) (*StructuredWeb, string) {
+func ParseStructured(ctx context.Context, schema, structured json.RawMessage) (*StructuredWeb, string) {
 	switch {
 	case len(bytes.TrimSpace(schema)) == 0:
 		return nil, ReasonNoSchema
@@ -104,11 +105,14 @@ func ParseStructured(schema, structured json.RawMessage) (*StructuredWeb, string
 	if err != nil {
 		return nil, ReasonViolation
 	}
-	viol, verr := sch.Validate(context.Background(), inst, structout.Budget)
+	viol, verr := sch.Validate(ctx, inst, structout.Budget)
 	if errors.Is(verr, structout.ErrBudget) {
 		return nil, ReasonBudget // D136: a schema whose validation passes its work budget is treated as absent
 	}
-	if verr != nil || viol != nil {
+	if verr != nil { // the context of the call ended (D141): nothing was validated, the text is used
+		return nil, ReasonCanceled
+	}
+	if viol != nil {
 		return nil, ReasonViolation
 	}
 	var doc struct {

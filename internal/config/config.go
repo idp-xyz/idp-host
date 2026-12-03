@@ -31,7 +31,7 @@ type File struct {
 }
 
 // Structured is the HOST's own validator's setting: ValidationBudget is the most (schema node, instance node) visits one validation may make
-// (default 200,000; 1,000 to 50,000,000). A validation that passes it is an answer that does not hold (output.invalid, stage budget), or, for a
+// (default 8,000,000; 1,000 to 50,000,000). A validation that passes it is an answer that does not hold (output.invalid, stage budget), or, for a
 // gateway's outputSchema, a schema that is treated as absent.
 type Structured struct {
 	ValidationBudget int `yaml:"validationBudget"`

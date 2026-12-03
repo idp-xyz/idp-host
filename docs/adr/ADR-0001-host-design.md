@@ -2268,3 +2268,45 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | `generationConfig.maxOutputTokens` 保留 | 去掉 | TestReservedKeysAreCaseInsensitiveAndComplete |
 | 有思考强度的发布件的运行 422（API） | 只对 `output` 生效 | TestAnEffortReleaseAndTheHostsOwnIdsAreRefusedByTheAPI |
 | NUL 在 API 是 422 | 去掉检查 | TestAnEffortReleaseAndTheHostsOwnIdsAreRefusedByTheAPI |
+
+## H1–H3，第二次复核之后（D141–D143；修订 D136、D140）
+
+复核确认前面的复现都已修好或被限住，并发现新校验器的两个必须修的洞，根源相同：**预算数的是访问次数，不是一次访问里做的功。** 以下全部是**决策人委托维护方决定**（2026-12-03），先写测试、跑红，再实现，最后做移除行。
+
+| # | 决定 | 依据 |
+|---|---|---|
+| D141 | **预算数工作单位，在每个贵的操作之前扣。** (1) 一次访问 1 个单位。(2) `pattern`：编译时，RE2 程序（`regexp/syntax`）超过 2 000 条指令的拒绝（两条路径；网关一侧视同没有 schema）；校验时，**匹配之前**扣 `指令数 × (字符串长度 + 1)`，不够就以 `budget` 停下，**不运行匹配**。(3) `const`、`enum`：schema 里的值编译时规范化一次，`enum` 是以规范文本为键的集合（查找是常数）；实例的每个容器在一次校验里至多规范化一次（按容器的指针记忆），并扣它的字节数。(4) `minLength`、`maxLength`：扣字符串长度，再数码点。(5) 数字：扣文本长度。(6) 上下文：每个超过 4 096 单位的操作之前看一次，其余每 1 024 单位看一次，进入校验时也看一次。(7) **网关一侧用调用的上下文**（`ParseStructured(ctx, …)`，harness 传 `callCtx`），不再是 `Background`；上下文结束的结果是 `validation_canceled`，用文字内容。(8) 网关的宽松上限：每个节点至多 4 096 个 `enum` 值，schema 至多 256 KiB，超过视同没有 schema。(9) **缺省预算 8 000 000 单位**，据本机测量定，使最坏情形不超过 250 毫秒：一个单位在一次正则匹配里约 4.7 纳秒（评审的 `[^u-z]{1000}x` 对 250 KiB，250 M 单位用 1.18 秒），一次便宜的访问约 5 纳秒；耗尽 8 M 单位的实测：30 层 `$ref` 加 `anyOf` 链接小叶子 43 毫秒，大 `const` 叶子（匹配一个 60 KB 的数组，每次访问都比较它的 60 KB）6 毫秒，正则耗尽约 40 毫秒；没耗尽的最贵的一项（`const` 对 40 000 个嵌套数组）31 毫秒（`TestTheDefaultBudgetBoundsTheWorstCaseToAQuarterSecond`，断言每项 ≤ 250 毫秒）。**第一版的教训：** 规范化后的 60 KB 文本在每次访问里被比较与哈希，那一步没扣单位，同样的链用 0.45 秒才耗尽 2 M 的预算；现在容器的规范文本**每次被用到都扣它的字节数**（做一次、用一次扣一次），耗尽只要几毫秒（`TestAConstThatMatchesIsChargedForItsBytesOnEveryVisit`）。评审的三个配方：`[^u-z]{1000}x` 对 250 KiB 一次匹配，现在不到 1 毫秒内以 `budget` 停下（不再 1.2 秒）；16×16 嵌套 `anyOf` 里 256 次匹配，约 0.7 毫秒；网关的 30 层 `$ref` 加 `anyOf` 链接 `^a*$` 叶子对 64 KiB，0.2 毫秒，`const` 叶子对 64 KiB 数组 30 毫秒内；20 000 个值的 `enum` 因上限被拒，4 096 个值的 `enum` 对 150 000 个项 49 毫秒（集合查找）。**修订 D136：** 预算的单位与缺省值改为本条；`structured.validationBudget` 的范围仍是 1 000 到 50 000 000，单位是工作单位，缺省 8 000 000。 | 复核必须修 1、2 |
+| D142 | **杂项。** (1) **旧开关 `reasoningEffort: true`：`off` 发 `none`**（真正的关；`off` 不能把思考打开，而且 `off` 允许带工具）；上一轮的 `off` → `low` 撤销（**修订 D140 第 2 点**）。老的推理模型不收 `none` 的，运维按模型写片段；D66 的改写仍然要 `off`。(2) **`act_` 的 id 检查只对线程上还没有的消息做**：放在"线程上已有的消息按 id 跳过"之后（存储里），回传的历史（含上一次运行的活动消息）不再被拒；新消息用 `act_` 的 id 仍然是 422。(3) 保留键再加 Gemini 的下划线别名（`generation_config`、`system_instruction`、`tool_config`、`safety_settings`、`cached_content`）与 OpenAI 的旧参数 `functions`、`function_call`。(4) 网关宽松模式把 `contentEncoding`、`contentMediaType`、`contentSchema` 也当注解。(5) **位置里的名字**：只有当前节点声明的属性名保留，数组下标保留，其余（包括 `additionalProperties` 下模型自己起的名字，全数字的也一样）都是 `?`，在校验当场写成，不再事后猜。(6) **数字精确比较**（两条路径）：`const`、`enum`、`minimum`、`maximum` 与整数判断都用 `big.Rat`；`9007199254740993` 不等于 `…992`，`-0` 等于 `0`，`1e400` 是数，`9007199254740993.5` 不是整数；指数超过 ±10 000 的数不算数。共用的对照测试加了这些值（生成的实例里也有大数与奇怪的数）。 | 复核应修与小问题 |
+| D143 | **视图预算数准确的字节；goroutine 的 `recover()`。** (1) 展开 `$ref` 的视图按写出时的字节数扣，字面值（`enum`、`const`……）与数字也计：评审的 51 KB schema（256 个 194 字节的值，每层复用 3 次共 6 层）以前建出 36.6 MB 的视图不报错，现在被拒。(2) `Harness.Run` 对 panic 有 `recover()`：栈写进日志，打开着的 `run_steps` 行用已知的用量收尾（调用在进行中就是估计的，`usage_estimated`；前面不合格的尝试的真实用量一并算入），运行以 `INTERNAL` 失败；并行工具调用的 goroutine、按序提交的 goroutine 里的 panic 变成结束这一轮的错误，同样走这条路；取消监视器与记忆写入的 goroutine 里的 panic 只记日志。工作进程的 `recover()` 保留，作为最后一道。测试用 `Harness.panicHook` 在各处注入 panic。 | 复核应修 3、4 |
+
+**运行手册要点（给平台）：** `structured.validationBudget` 的单位现在是工作单位，缺省 8 000 000；`reasoningEffort: true` 的 `off` 发 `none`，老的推理模型不收它的要按模型写片段；网关 `outputSchema` 现在有 4 096 个 `enum` 值与 256 KiB 的上限；模式里超过 2 000 条 RE2 指令的 `pattern` 被拒。
+
+**本轮新增的攻击测试：** `TestOneRegexMatchOverALongStringIsChargedBeforeItRuns`、`TestTwoHundredFiftySixMatchesBehindTwoHundredSixtyVisitsAreStopped`、`TestGatewayChainsWithAPatternOrAConstLeafAreBoundedAndHeedTheContext`、`TestACancelledContextStopsAValidationPromptlyMidSequence`、`TestAnExpensivePatternIsRefusedAtCompileOnBothPaths`、`TestGatewayLenientCapsAreEnumValuesAndSchemaBytes`、`TestNumbersAreComparedExactly`、`TestLenientModeTreatsTheContentKeywordsAsAnnotations`、`TestAnAllDigitSegmentIsKeptOnlyUnderAnArray`、`TestInlineRefsViewCountsLiteralsAndNumbers`、`TestAGatewayStructureIsValidatedUnderTheCallsContextAndBudget`、`TestTheDefaultBudgetBoundsTheWorstCaseToAQuarterSecond`、`TestReservedKeysIncludeGeminisSnakeCaseAndOpenAIsLegacyFunctions`、`TestAnEchoedActivityMessageIsAcceptedAndAFreshActIdIsRefused`、`TestAPanicInAParallelToolCallFailsTheRunAndNotTheProcess`、`TestAPanicInTheWatcherOrTheMemoryWriterIsLoggedAndTheRunGoesOn`、`TestAPanicInTheTurnFinishesTheOpenStepWithAnEstimate`。
+
+**移除行（D141–D143）——每一行都跑过：拿掉控制，指定的测试变红，再恢复。**
+
+| 行为 | 移除 | 测试（变红的） |
+|---|---|---|
+| 编译时 `pattern` 的程序大小上限 | 去掉 | TestAnExpensivePatternIsRefusedAtCompileOnBothPaths |
+| 匹配之前扣 `指令数 × 长度` | 只扣 1 | TestGatewayChainsWithAPatternOrAConstLeafAreBoundedAndHeedTheContext, TestOneRegexMatchOverALongStringIsChargedBeforeItRuns, TestTwoHundredFiftySixMatchesBehindTwoHundredSixtyVisitsAreStopped |
+| 规范文本每次被用到都扣字节 | 命中记忆时不扣 | TestAConstThatMatchesIsChargedForItsBytesOnEveryVisit |
+| `enum` 是集合查找 | 改成线性扫描 | TestGatewayLenientCapsAreEnumValuesAndSchemaBytes |
+| 网关 `enum` 至多 4 096 个值 | 去掉上限 | TestGatewayLenientCapsAreEnumValuesAndSchemaBytes |
+| 网关 schema 至多 256 KiB | 去掉上限 | TestGatewayLenientCapsAreEnumValuesAndSchemaBytes |
+| 长度计数先扣单位 | 去掉 | TestALengthCountIsChargedBeforeItIsMade |
+| 网关用调用的上下文 | 改回 `Background` | TestAGatewayStructureIsValidatedUnderTheCallsContextAndBudget |
+| 数字精确比较 | 整数以外的按取整 | TestTheInterpreterAgreesWithTheOracle |
+| `content*` 是注解 | 去掉 | TestLenientModeTreatsTheContentKeywordsAsAnnotations |
+| 模型起的名字写成 `?`（`additionalProperties`） | 写原名 | TestAnAllDigitSegmentIsKeptOnlyUnderAnArray, TestTheLocationOfAViolationNamesOnlyWhatTheSchemaDeclares |
+| 视图预算计字面值 | 去掉 | TestInlineRefsViewCountsLiteralsAndNumbers |
+| 旧开关的 `off` 发 `none` | 改成 `low` | TestReasoningEffortIsSentOnlyToAProviderThatDeclaredIt, TestGoldenTheOldReasoningEffortSwitchIsTheFourLevelFragment, TestGoldenTheOldSwitchFillsEntriesWithoutEffortAndMapsOffToNone, TestTheRewriteIsOneGovernedLowEffortCallWhoseAnswerBecomesTheQuery |
+| `act_` 检查只对新消息 | 对所有消息 | TestAnEchoedActivityMessageIsAcceptedAndAFreshActIdIsRefused, TestAnEffortReleaseAndTheHostsOwnIdsAreRefusedByTheAPI |
+| Gemini 下划线别名与旧函数参数保留 | 去掉 | TestReservedKeysIncludeGeminisSnakeCaseAndOpenAIsLegacyFunctions |
+| 并行工具调用里的 panic 让运行失败 | 去掉 `recover` | (the test process panicked) |
+| 按序提交里的 panic 让运行失败 | 去掉 `recover` | (the test process panicked) |
+| 取消监视器里的 panic 只记日志 | 去掉 `recover` | (the test process panicked) |
+| 记忆写入里的 panic 只记日志 | 去掉 `recover` | (the test process panicked) |
+| panic 时打开的步骤用估计的用量收尾 | 去掉收尾 | TestAPanicInTheTurnFinishesTheOpenStepWithAnEstimate |
+| 第一次规范文本的扣费 | 去掉 | 没有变红：并入"每次被用到都扣"一行（只差第一次，且那次的耗时由实例大小限住） |
+
+（四个 `recover` 的行：拿掉之后测试进程 panic，没有 `--- FAIL` 行，记为变红。）

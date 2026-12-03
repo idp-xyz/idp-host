@@ -654,3 +654,74 @@ func TestAValidationThatPassesTheBudgetIsAnInvalidAnswerAtStageBudget(t *testing
 		t.Errorf("%s %v", m.failCode, inv)
 	}
 }
+
+// Review 2, should-fix 4: the harness's own goroutines do not take the process down
+func panicAt(where string) func(string) {
+	return func(w string) {
+		if w == where {
+			panic("boom at " + where)
+		}
+	}
+}
+
+func TestAPanicInAParallelToolCallFailsTheRunAndNotTheProcess(t *testing.T) {
+	for _, where := range []string{"invoke", "commit"} {
+		e, m := pSetup(t, rd("a", 0), rd("b", 0))
+		e.h.panicHook = panicAt(where)
+		e.h.Store = m
+		_ = e.h.Run(context.Background(), claim)
+		if m.status != run.StatusFailed || m.failCode != run.FailInternal {
+			t.Errorf("%s: %s %s", where, m.status, m.failCode)
+		}
+	}
+}
+
+func TestAPanicInTheWatcherOrTheMemoryWriterIsLoggedAndTheRunGoesOn(t *testing.T) {
+	for _, where := range []string{"watcher", "memory"} {
+		e := setup(t)
+		logs := &soSyncBuf{}
+		e.h.Log = slog.New(slog.NewTextHandler(logs, nil))
+		e.h.panicHook = panicAt(where)
+		spy, c := newCMISpy(t, 201)
+		_ = spy
+		e.h.Remember = rememberer(c)
+		m := runRemembered(t, e, cmiAgent(), user("hello"), nil)
+		if m.status != run.StatusCompleted || !strings.Contains(logs.String(), "boom at "+where) {
+			t.Errorf("%s: %s, log %q", where, m.status, logs.String())
+		}
+	}
+}
+
+// and the open step row of a call that was in progress is finished with the usage known, estimated
+func TestAPanicInTheTurnFinishesTheOpenStepWithAnEstimate(t *testing.T) {
+	e := sSetup([]soReply{{text: soGoodPlan}}, nil)
+	e.h.panicHook = panicAt("model-call")
+	m := newMem(structuredDef(agent.DeliverMessage), user("plan"), run.Input{})
+	sp := &soSpyStore{memStore: m}
+	e.h.Store = sp
+	_ = e.h.Run(context.Background(), claim)
+	if m.status != run.StatusFailed || m.failCode != run.FailInternal {
+		t.Fatalf("%s %s", m.status, m.failCode)
+	}
+	if p, _, est := sp.maxTokens(); p <= 0 || !est {
+		t.Errorf("the step was recorded with %d prompt tokens (estimated %v)", p, est)
+	}
+}
+
+// soSyncBuf is a log buffer that the harness's goroutines and the test may use at once.
+type soSyncBuf struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *soSyncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *soSyncBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}

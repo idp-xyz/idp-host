@@ -8,6 +8,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"runtime/debug"
 	"sort"
 	"sync"
 
@@ -95,7 +97,20 @@ func (t *turn) executeGroup(calls []run.ToolCall) error {
 		ready[i] = make(chan struct{})
 	}
 	committed := make(chan error, 1)
-	go func() { committed <- t.commitInOrder(calls, outs, ready, abort) }()
+	go func() {
+		var e error
+		func() {
+			defer func() { // D141: a panic here ends the turn as an internal error, and not the process
+				if r := recover(); r != nil {
+					t.h.Log.Error("commit of a group panicked", "run", t.claim.RunID, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+					e = &panicError{what: fmt.Sprint(r)}
+				}
+			}()
+			t.h.hook("commit")
+			e = t.commitInOrder(calls, outs, ready, abort)
+		}()
+		committed <- e
+	}()
 
 	sem := make(chan struct{}, t.gateway.parallelLimit())
 	var wg sync.WaitGroup
@@ -146,11 +161,20 @@ launch:
 		go func(i int, tc run.ToolCall, args json.RawMessage, delivers bool) {
 			defer wg.Done()
 			o := callOutcome{}
-			if err := t.h.Store.UpdateToolCall(t.ctx, t.claim, tc.ID, run.CallExecuting, "", false, nil); err != nil {
-				o.err = err
-			} else {
-				o = t.invoke(gctx, tc, args, delivers)
-			}
+			func() {
+				defer func() { // D141: a panic in a call (its result, its structure, its citations) ends the turn as an internal error
+					if r := recover(); r != nil {
+						t.h.Log.Error("tool call panicked", "run", t.claim.RunID, "tool", tc.Tool, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+						o = callOutcome{err: &panicError{what: fmt.Sprint(r)}}
+					}
+				}()
+				t.h.hook("invoke")
+				if err := t.h.Store.UpdateToolCall(t.ctx, t.claim, tc.ID, run.CallExecuting, "", false, nil); err != nil {
+					o.err = err
+				} else {
+					o = t.invoke(gctx, tc, args, delivers)
+				}
+			}()
 			<-sem
 			outs[i] = o
 			close(ready[i])
