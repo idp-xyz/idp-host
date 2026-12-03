@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"math/rand"
 	"strings"
 	"testing"
@@ -44,6 +45,17 @@ func nameList(n int) string {
 func shapes() []shape {
 	req20k := nameList(20000)
 	all20k := keysObj(20000) // every required name is there: the leaf passes, and the chain goes on through it
+	name1k := strings.Repeat("n", 1024)
+	key4k := strings.Repeat("k", 4096)
+	var sixteen []string
+	for i := 0; i < 16; i++ {
+		sixteen = append(sixteen, fmt.Sprintf(`"p%d":{"type":"integer"}`, i))
+	}
+	var sorted []string
+	for i := 0; i < 50; i++ {
+		sorted = append(sorted, fmt.Sprintf(`"%s%04d":1`, strings.Repeat("s", 3900), i))
+	}
+	sevens := strings.Repeat("7", 64)
 	arr := func(n int, item string) string {
 		return "[" + strings.TrimSuffix(strings.Repeat(item+",", n), ",") + "]"
 	}
@@ -51,6 +63,12 @@ func shapes() []shape {
 		{"an object of 30,000 keys against type object", `{"type":"object"}`, keysObj(30000), `{"type":"object","properties":{"k0":{"type":"integer"}},"required":["k0"],"additionalProperties":false}`},
 		{"an object of 30,000 keys against additionalProperties", `{"type":"object","additionalProperties":{"type":"integer"}}`, keysObj(30000), ""},
 		{"20,000 required names", `{"type":"object","required":` + req20k + `}`, all20k, ""},
+		{"a required name of 1,024 bytes", `{"type":"object","required":["` + name1k + `"]}`, `{"` + name1k + `":0}`, `{"type":"object","properties":{"` + name1k + `":{"type":"integer"}},"required":["` + name1k + `"],"additionalProperties":false}`},
+		{"a declared property of 1,024 bytes", `{"type":"object","properties":{"` + name1k + `":{"type":"integer"}}}`, `{"` + name1k + `":0}`, ""},
+		{"16 property names against one key of 4,096 bytes", `{"type":"object","properties":{` + strings.Join(sixteen, ",") + `}}`, `{"` + key4k + `":0}`, ""},
+		{"50 keys of 4,000 bytes sharing a 3,900-byte prefix", `{"type":"object","properties":{"x":{"type":"integer"}}}`, `{` + strings.Join(sorted, ",") + `}`, ""},
+		{"minimum and maximum of 64 digits and exponent 400 against 120,000 ones", `{"type":"array","items":{"minimum":-` + sevens + `e400,"maximum":` + sevens + `e400}}`, arr(120000, "1"), `{"type":"array","items":{"minimum":-` + sevens + `e400,"maximum":` + sevens + `e400}}`},
+		{"minimum and maximum of 64 digits and exponent 400 against one 1", `{"minimum":-` + sevens + `e400,"maximum":` + sevens + `e400}`, `1`, ""},
 		{"a number with a huge exponent against type number", `{"type":"number"}`, `1e10000`, ""},
 		{"a number of 400 digits' exponent, valid, against type number", `{"type":"number"}`, `1e400`, ""},
 		{"a long number against minimum", `{"minimum":1}`, `1` + strings.Repeat("0", 900) + `.5`, ""},
@@ -85,8 +103,8 @@ func measureCost(t *testing.T, label string, sch *Schema, inst string) {
 		t.Errorf("%s: %v (%d units, %v): longer than 300 ms", label, el, units, verr)
 	}
 	// below a few thousand units the time is the fixed cost of the call, not the cost of a unit
-	if units > 5000 && perUnit > 100*slowdown*time.Nanosecond {
-		t.Errorf("%s: %v for %d units is %v a unit (at most 100 ns): work is not charged (%v)", label, el, units, perUnit, verr)
+	if units > 5000 && perUnit > 50*slowdown*time.Nanosecond {
+		t.Errorf("%s: %v for %d units is %v a unit (at most 50 ns): work is not charged (%v)", label, el, units, perUnit, verr)
 	}
 }
 
@@ -157,5 +175,78 @@ func TestAGatewayNumberBeyondExponent400IsNotANumber(t *testing.T) {
 		if err != nil || (v == nil) != ok {
 			t.Errorf("%s: valid=%v err=%v, want valid=%v", in, v == nil, err, ok)
 		}
+	}
+}
+
+// Review 4 (D147): a name or a bound beyond the caps makes the schema absent (gateway) or refused (release); a key beyond 4,096 bytes fails closed on both paths
+func TestTheCapsOnNamesBoundsAndInstanceKeys(t *testing.T) {
+	long := strings.Repeat("n", 1025)
+	ok := strings.Repeat("n", 1024)
+	schemas := map[string][2]string{ // the schema, and whether the release rules take it ("y"/"n")
+		"a property name of 1,025 bytes": {`{"type":"object","properties":{"` + long + `":{"type":"integer"}},"required":["` + long + `"],"additionalProperties":false}`, "n"},
+		"a required name of 1,025 bytes": {`{"type":"object","properties":{"a":{"type":"integer"}},"required":["a","` + long + `"],"additionalProperties":false}`, "n"},
+		"65 significant digits":          {`{"type":"object","properties":{"a":{"type":"integer","minimum":` + strings.Repeat("7", 65) + `}},"required":["a"],"additionalProperties":false}`, "n"},
+		"64 significant digits":          {`{"type":"object","properties":{"a":{"type":"integer","minimum":` + strings.Repeat("7", 64) + `e400}},"required":["a"],"additionalProperties":false}`, "y"},
+		"names of 1,024 bytes":           {`{"type":"object","properties":{"` + ok + `":{"type":"integer"}},"required":["` + ok + `"],"additionalProperties":false}`, "y"},
+	}
+	for name, c := range schemas {
+		_, rerr := Compile(json.RawMessage(c[0]))
+		_, gerr := SafeCompile(json.RawMessage(c[0]))
+		if (rerr == nil) != (c[1] == "y") || (gerr == nil) != (c[1] == "y") {
+			t.Errorf("%s: release err %v, gateway err %v, want accepted=%s", name, rerr, gerr, c[1])
+		}
+	}
+	// (the gateway takes an object that lists no required names, so the property name is judged alone)
+	if _, err := SafeCompile(json.RawMessage(`{"type":"object","properties":{"` + long + `":{"type":"integer"}}}`)); err == nil {
+		t.Error("a property name of 1,025 bytes alone was accepted on the gateway path")
+	}
+	// an instance key of 4,097 bytes is refused by both parsers (the gateway then uses the text, the release says output.invalid at stage parse)
+	key := `{"` + strings.Repeat("k", 4097) + `":0}`
+	if _, err := ParseTree(json.RawMessage(key)); err == nil {
+		t.Error("the gateway's parse took a key of 4,097 bytes")
+	}
+	if _, err := Parse([]byte(key), 1<<20, 32); err == nil || err.(*ParseError).Stage != "parse" {
+		t.Errorf("the strict parse: %v", err)
+	}
+	if _, err := ParseTree(json.RawMessage(`{"` + strings.Repeat("k", 4096) + `":0}`)); err != nil {
+		t.Errorf("a key of 4,096 bytes: %v", err)
+	}
+}
+
+// The charges are pinned to the model (D147). At the caps the byte-proportional charges are second-order for the time test (the caps bound the worst case, and the charges
+// overlap: a sort that is charged by its bytes covers the lookups), so each is also pinned by the units it charges for a known input: take one away and its test fails.
+func TestTheChargesArePinnedToTheSizeOfWhatTheyRead(t *testing.T) {
+	units := func(schema, inst string) int {
+		t.Helper()
+		sch, err := SafeCompile(json.RawMessage(schema))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tree, _ := ParseTree(json.RawMessage(inst))
+		_, u, err := sch.validate(context.Background(), tree, Budget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	name := strings.Repeat("n", 1024)
+	// a visit (1) and the required name: 1 + len/64
+	if got, want := units(`{"type":"object","required":["`+name+`"]}`, `{"`+name+`":0}`), 1+(1+1024/64); got != want {
+		t.Errorf("required: %d units, want %d", got, want)
+	}
+	// a visit, the pass over the keys (k), the sort (k + k*lg + bytes*lg/16, lg = 2 for one key) and the lookup of the key (1 + len/64)
+	key := strings.Repeat("k", 4096)
+	if got, want := units(`{"type":"object","properties":{"p":{"type":"integer"}}}`, `{"`+key+`":0}`), 1+1+(1+1*2+4096*2/16)+(1+4096/64); got != want {
+		t.Errorf("keys: %d units, want %d", got, want)
+	}
+	// a visit, the number (1 + its text), and each comparison: 1 + (the bits of both)/64
+	bound, _ := new(big.Rat).SetString(strings.Repeat("7", 64) + "e400")
+	bb := bound.Num().BitLen() + bound.Denom().BitLen()
+	cmp := 1 + (2+bb)/64
+	if got, want := units(`{"minimum":-`+strings.Repeat("7", 64)+`e400}`, `1`), 1+2+cmp; got != want {
+		t.Errorf("minimum: %d units, want %d", got, want)
+	}
+	if got, want := units(`{"maximum":`+strings.Repeat("7", 64)+`e400}`, `1`), 1+2+cmp; got != want {
+		t.Errorf("maximum: %d units, want %d", got, want)
 	}
 }

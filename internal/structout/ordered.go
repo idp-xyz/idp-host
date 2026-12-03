@@ -79,6 +79,9 @@ func readValue(dec *json.Decoder, depth int) (any, error) {
 					return nil, err
 				}
 				k, _ := kt.(string)
+				if len(k) > MaxKeyBytes {
+					return nil, errors.New("an object key is too long")
+				}
 				if _, dup := o.Vals[k]; dup {
 					return nil, errors.New("duplicate key")
 				}

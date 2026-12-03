@@ -59,6 +59,8 @@ type node struct {
 	pattern            *regexp.Regexp
 	patCost            int // instructions of the RE2 program: validating a string costs patCost x its length units
 	minR, maxR         *big.Rat
+	minBits, maxBits   int // the size of each bound (numerator and denominator), charged at every comparison
+	reqCost            int // the sum over the required names of 1 + len/64, made at compile
 	hasMin, hasMax     bool
 }
 
@@ -70,6 +72,14 @@ var annotations = map[string]bool{"title": true, "description": true, "$comment"
 	"contentEncoding": true, "contentMediaType": true, "contentSchema": true}
 
 // MaxPatternInstructions bounds the compiled RE2 program of a pattern; MaxLenientEnum and MaxLenientSchemaBytes bound a gateway's schema.
+// The structural caps of D147: a property or required name longer than MaxNameBytes, or a minimum or maximum of more than MaxBoundDigits significant digits, makes a
+// schema absent (gateway) or refused (release); an object key of an instance longer than MaxKeyBytes fails closed on both paths.
+const (
+	MaxNameBytes   = 1024
+	MaxBoundDigits = 64
+	MaxKeyBytes    = 4096
+)
+
 const (
 	MaxPatternInstructions = 2000
 	MaxLenientEnum         = 4096
@@ -157,6 +167,9 @@ func (b *builder) fill(o *Obj, n *node, path string, depth int) error {
 			}
 			n.props = map[string]*node{}
 			for _, name := range po.Keys {
+				if len(name) > MaxNameBytes {
+					return fmt.Errorf("a property name is longer than %d bytes", MaxNameBytes)
+				}
 				c, err := b.build(po.Vals[name], path+"/properties/"+escape(name), depth+1, nil)
 				if err != nil {
 					return err
@@ -174,7 +187,11 @@ func (b *builder) fill(o *Obj, n *node, path string, depth int) error {
 				if !ok {
 					return errors.New("required must list names")
 				}
+				if len(s) > MaxNameBytes {
+					return fmt.Errorf("a required name is longer than %d bytes", MaxNameBytes)
+				}
 				n.required = append(n.required, s)
+				n.reqCost += 1 + len(s)/64
 			}
 		case "additionalProperties":
 			if bv, ok := v.(bool); ok {
@@ -271,13 +288,14 @@ func (b *builder) fill(o *Obj, n *node, path string, depth int) error {
 				return fmt.Errorf("%s must be a number", k)
 			}
 			f, ok := ratOfText(num.String())
-			if !ok {
-				return fmt.Errorf("%s is not a number", k)
+			if !ok || sigDigits(num.String()) > MaxBoundDigits {
+				return fmt.Errorf("%s is not a number of at most %d significant digits", k, MaxBoundDigits)
 			}
+			bits := f.Num().BitLen() + f.Denom().BitLen()
 			if k == "minimum" {
-				n.minR, n.hasMin = f, true
+				n.minR, n.hasMin, n.minBits = f, true, bits
 			} else {
-				n.maxR, n.hasMax = f, true
+				n.maxR, n.hasMax, n.maxBits = f, true, bits
 			}
 		case "$defs", "$schema":
 			// the root's, read by the caller
@@ -475,6 +493,26 @@ func ratOfText(s string) (*big.Rat, bool) {
 	return r, ok
 }
 
+// sigDigits is the number of significant digits of a number's text: the digits of the mantissa without the leading zeros.
+func sigDigits(text string) int {
+	if i := strings.IndexAny(text, "eE"); i >= 0 {
+		text = text[:i]
+	}
+	n := 0
+	started := false
+	for _, c := range text {
+		if c >= '0' && c <= '9' {
+			if c != '0' {
+				started = true
+			}
+			if started {
+				n++
+			}
+		}
+	}
+	return n
+}
+
 // numRat is the exact value of a number of the instance tree.
 func numRat(v any) (*big.Rat, bool) {
 	switch t := v.(type) {
@@ -562,6 +600,18 @@ func (r *run) rat(v any) (*big.Rat, bool, error) {
 	return x, ok, nil
 }
 
+// sortCost is what listing and sorting the keys of an object costs: the comparisons (k log k) and the bytes they read (a comparison reads up to the common
+// prefix), and one pass over the keys to add their lengths up. It is charged before the keys are listed (D147).
+func sortCost(t map[string]any) int {
+	k := len(t)
+	total := 0
+	for key := range t {
+		total += len(key)
+	}
+	lg := bits.Len(uint(k)) + 1
+	return k + k*lg + total*lg/16
+}
+
 // canonInst writes the canonical text of an instance value, charging for every node and every byte as it goes, so that nothing is built before it is paid for.
 func (r *run) canonInst(b *strings.Builder, v any) error {
 	if err := r.charge(1); err != nil {
@@ -570,7 +620,10 @@ func (r *run) canonInst(b *strings.Builder, v any) error {
 	switch t := v.(type) {
 	case map[string]any:
 		k := len(t)
-		if err := r.charge(k * (bits.Len(uint(k)) + 1)); err != nil {
+		if err := r.charge(k); err != nil { // the pass that adds the lengths up
+			return err
+		}
+		if err := r.charge(sortCost(t)); err != nil {
 			return err
 		}
 		keys := make([]string, 0, k)
@@ -615,6 +668,9 @@ func (r *run) canonInst(b *strings.Builder, v any) error {
 			return err
 		}
 		if ok {
+			if err := r.charge(1 + (x.Num().BitLen()+x.Denom().BitLen())/16); err != nil { // writing the digits of a big number
+				return err
+			}
 			b.WriteString(ratCanon(x))
 		} else {
 			fmt.Fprint(b, t)
@@ -779,7 +835,7 @@ func (r *run) check(n *node, inst any, at []string, quiet bool) (bool, error) {
 		}
 	case map[string]any:
 		// every loop is paid for before it runs: the required names, the enumeration and the sort of the keys, and each iteration over them (D144)
-		if err := r.charge(len(n.required)); err != nil {
+		if err := r.charge(n.reqCost); err != nil { // each required name is hashed whole
 			return false, err
 		}
 		for _, name := range n.required {
@@ -788,7 +844,10 @@ func (r *run) check(n *node, inst any, at []string, quiet bool) (bool, error) {
 			}
 		}
 		if len(n.props) > 0 || n.noAddl || n.addl != nil {
-			if err := r.charge(len(t) * (bits.Len(uint(len(t))) + 1)); err != nil {
+			if err := r.charge(len(t)); err != nil { // the pass that adds the lengths up
+				return false, err
+			}
+			if err := r.charge(sortCost(t)); err != nil {
 				return false, err
 			}
 			keys := make([]string, 0, len(t))
@@ -797,7 +856,7 @@ func (r *run) check(n *node, inst any, at []string, quiet bool) (bool, error) {
 			}
 			sort.Strings(keys)
 			for _, k := range keys {
-				if err := r.charge(1); err != nil {
+				if err := r.charge(1 + len(k)/64); err != nil { // the lookup hashes the whole key
 					return false, err
 				}
 				if c, ok := n.props[k]; ok {
@@ -820,11 +879,22 @@ func (r *run) check(n *node, inst any, at []string, quiet bool) (bool, error) {
 		}
 	}
 	if isNum && num != nil {
-		if n.hasMin && num.Cmp(n.minR) < 0 {
-			return bad("minimum")
+		ib := num.Num().BitLen() + num.Denom().BitLen()
+		if n.hasMin {
+			if err := r.charge(1 + (ib+n.minBits)/64); err != nil { // a comparison reads both numbers
+				return false, err
+			}
+			if num.Cmp(n.minR) < 0 {
+				return bad("minimum")
+			}
 		}
-		if n.hasMax && num.Cmp(n.maxR) > 0 {
-			return bad("maximum")
+		if n.hasMax {
+			if err := r.charge(1 + (ib+n.maxBits)/64); err != nil {
+				return false, err
+			}
+			if num.Cmp(n.maxR) > 0 {
+				return bad("maximum")
+			}
 		}
 	}
 	return true, nil

@@ -148,6 +148,9 @@ func (p *parser) object() (any, bool) {
 		if !ok {
 			return nil, false
 		}
+		if len(k) > MaxKeyBytes {
+			return p.fail("an object key is too long")
+		}
 		if _, dup := m[k]; dup {
 			return p.fail("a key is repeated")
 		}

@@ -2338,3 +2338,30 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | 扣费先于解析（数字） | 只扣 1 | 没有变红：有指数上限和记忆在前面，这一处是它们之后的第三道（单独拿掉没有可观察的差别），不算守卫 |
 
 （成本模型测试要在两条路径上、直接与放在翻倍链后面都守得住：最初 `required` 的形状用了一个缺最后一个名字的实例，叶子失败，链不继续，移除行没有变红；改成全部名字都在之后变红。）
+
+## H1–H3，第四次复核之后（D147；修订 D144）
+
+复核用四种办法打破了成本模型，共同点：调用的代价随键的长度或数的大小增长，扣费却按个数。最坏情形是几秒，不是几小时，而且上下文在每次扣费时都会停下它；所以这是校准，不是漏洞。D145、D146 不变。以下是**决策人委托维护方决定**（2026-12-03），先写测试、跑红，再实现，最后做移除行。
+
+| # | 决定 | 依据 |
+|---|---|---|
+| D147 | **按字节扣费，再加结构性上限。** (1) `required` 的每个名字扣 `1 + 长度/64`，每个节点的和在编译时算好。(2) 每次属性查找扣 `1 + 键长/64`（查找要对整个键做哈希；Go 的小 map 快路径让 8 个以下的名字看不出来，所以新的形状用 16 个名字）。(3) 键的排序在列举之前扣 `k + k·lg + 总字节·lg/16`（`lg = ⌊log2 k⌋+1`；比较要读到公共前缀那么长；`check` 和 `canonInst` 都用）。(4) 每次 `big.Rat` 比较（`minimum`、`maximum`）之前扣 `1 + (实例位数 + 界的位数)/64`，界的位数在编译时算好；规范化写出一个大数之前扣 `1 + 位数/16`。**除数是测出来的，不是猜的：** 先写形状（下）并跑红，再调到每单位的耗时落在 50 纳秒以内。(5) **结构性上限：** 属性名与 `required` 的名字超过 1 024 字节、`minimum`/`maximum` 超过 64 位有效数字，使网关的 schema 视同没有、发布件被编译拒绝；实例里超过 4 096 字节的对象键在两条路径上都按失败处理（网关用文字内容；发布件是 `output.invalid`，`stage: parse`），在解析时就拒绝，所以评审的 200 KB 键根本进不了校验。(6) **阈值不再自相矛盾：** 成本模型测试的每单位上限从 100 改为 50 纳秒（5 M 单位 × 50 纳秒 = 250 毫秒），保留每次校验 300 毫秒；`-race` 下都 ×12。 (7) **形状**（各在两条路径上、直接与放在 30 层 `$ref`+`anyOf` 链后面、各在上限之内）：1 024 字节的 `required` 名字；1 024 字节的已声明属性；16 个属性名对一个 4 096 字节的键；50 个 4 000 字节、共享 3 900 字节前缀的键；64 位有效数字、指数 400 的 `minimum`/`maximum` 对 120 000 个 `1` 以及对单个 `1`。上限之外的单独由 `TestTheCapsOnNamesBoundsAndInstanceKeys` 测（边界两侧）。 (8) **重新测量（5 M 单位缺省保持）：** 127 次校验里最慢 140 毫秒（链后面的深数组），每单位最高 35 纳秒（上限 50）；评审的 `minimum`/`maximum` 形状在加这一条之前是每单位 98 纳秒、491 毫秒，现在在 140 毫秒与 35 纳秒之内。 | 复核必须修 |
+
+**运行手册要点（给平台）：** 网关结果的 schema 里超过 1 024 字节的名字、超过 64 位有效数字的 `minimum`/`maximum` 使这个 schema 视同没有；实例里超过 4 096 字节的键使这个结果用文字内容（发布件一侧是 `output.invalid`，`stage: parse`）。
+
+**移除行（D147）——每一行都跑过：拿掉控制，指定的测试变红，再恢复。**
+
+| 行为 | 移除 | 测试（变红的） |
+|---|---|---|
+| `required` 的名字按字节扣 | 按个数扣（每个 1） | TestTheChargesArePinnedToTheSizeOfWhatTheyRead |
+| 属性查找按键的字节扣 | 按个数扣 | TestTheChargesArePinnedToTheSizeOfWhatTheyRead |
+| 键的排序按读的字节扣 | 只按 `k·lg` 扣 | TestTheChargesArePinnedToTheSizeOfWhatTheyRead |
+| `minimum` 的比较按两边的位数扣 | 扣 1 | TestTheChargesArePinnedToTheSizeOfWhatTheyRead |
+| `maximum` 的比较按两边的位数扣 | 扣 1 | TestTheChargesArePinnedToTheSizeOfWhatTheyRead |
+| 属性名超过 1 024 字节使 schema 视同没有 | 去掉上限 | TestTheCapsOnNamesBoundsAndInstanceKeys |
+| `required` 的名字超过 1 024 字节 | 去掉上限 | TestTheCapsOnNamesBoundsAndInstanceKeys |
+| `minimum`/`maximum` 超过 64 位有效数字 | 去掉上限 | TestTheCapsOnNamesBoundsAndInstanceKeys |
+| 实例的键超过 4 096 字节按失败处理（网关解析） | 去掉上限 | TestTheCapsOnNamesBoundsAndInstanceKeys |
+| 实例的键超过 4 096 字节是 `output.invalid`（严格解析） | 去掉上限 | TestTheCapsOnNamesBoundsAndInstanceKeys |
+
+**一个诚实的发现：** 加了结构性上限之后，按字节的扣费在时间上已是二阶的：上限把最坏情形限得很紧，而且几项扣费互相重叠（按总字节扣的排序已经盖住了查找）。拿掉其中一项，**成本模型的时间测试不再变红**（第一次移除行就是这样：前五行没有变红）。所以另写了 `TestTheChargesArePinnedToTheSizeOfWhatTheyRead`：对已知的输入，按模型算出该扣多少单位（`required` 的 1 024 字节名字 18 单位；4 096 字节的键 582 单位，其中排序 515、查找 65；64 位有效数字、指数 400 的 `minimum`、`maximum` 各 28 单位），逐项钉住；上面前五行的移除由它变红，上限的几行由 `TestTheCapsOnNamesBoundsAndInstanceKeys` 变红。成本模型的时间测试仍然是守卫（它抓的是没人想到的新循环）。
