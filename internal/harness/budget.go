@@ -113,6 +113,9 @@ func (t *turn) modelTools() []model.ToolSpec {
 		}
 		out = append(out, tool)
 	}
+	if len(out) == 0 && !wrap {
+		return t.tools // D159: no tool block in the history with an empty list: the definitions stay, a call of a withdrawn tool is denied and not counted
+	}
 	return out
 }
 

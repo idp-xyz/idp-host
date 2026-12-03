@@ -2375,8 +2375,8 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | D148 | **不能交付的运行不提供交付工具。** `prepareTools` 不把带 `idp-delivery` 属性的工具交给 `Input.Delivery` 为假的运行（子运行与没有交付的根运行）。工具仍在 `visible` 里，被强行调用时在发往网关之前、不论有没有写 `target`，都得到可以照着做的拒绝："这个运行不能交付文件。在回答里写明工作区号和文件路径，交给调用你的一方；不要再调用这个工具。"（后接英文对照）。该拒绝计入 D152 | 没有票据的调用只会被拒；与其让模型去试，不如不给，给了也要说清楚改做什么 |
 | D149 | **D41 ② 的收尾只在"能交付、且有没交付的文件"时开始。** `wrappingUp()` 要求 `Input.Delivery` 为真、有未撤下的交付工具，并且对话里读得出沙箱工作区有未交付的文件：成功的 `sandbox_write_file` 之后没有对该路径的成功导出，或成功的 `sandbox_run` 之后没有成功的导出（不询问沙箱，只读已存的调用；导出一个文件即视为这之前命令产生的文件已处置）。"有一个交付工具"不再算数 | 否则较长的联网运行到最后两步只剩 `document_export`，模型被逼着去生成一个 PDF |
 | D150 | **交给成员的文字也过 D28 护栏。** 工具参数里 `format: idp-member-text` 的属性，在调用之前过租户与发布件的禁用模式；命中就拒绝调用（`blocked pattern`，不含原文），不改写、不脱敏。别的属性里的同样文字不受影响 | 这些文字会原样出现在成员拿到的文件里，绕过了回答的输出护栏 |
-| D151 | **失败的认定（键）。** 键为（工具，类别，代码）：HOST 的拒绝用固定代码（`cannot_deliver`、`member_text_blocked`、`wrap_up`、`not_available` 等，其余按规范化文本的哈希）；网关错误用 RPC 代码，-32602 再加规范化后的原因；HTTP 错误用状态码；工具自己的错误用结构化的 `errorCode`（HOST 在结果里追加一行 `errorCode: X`，使它随消息存下来；`structuredContent.errorCode` 与文本里的 `errorCode` 同样被读），没有就用文本的哈希。哈希之前：去掉调用参数里的字符串值（错误常回显它们）、转小写、再去掉引号里的字符串、UUID、路径、十六进制串、数字。`openWorldHint` 为真的工具（或对外工具）另加参数摘要。**不计入：** -32029、429、5xx、工具超时、沙箱容量不足或忙、被打断、成员拒绝与确认过期、"调用前运行已结束"。策略拒绝（DENIED）**计入**；它在 `classify` 里决定，经 `answerDenied` 计数 | 同一种失败换参数也是同一种；开放世界的工具一组网址同样失败不该把运行停住；服务端的暂时状况不是模型的错 |
-| D152 | **怎么执行。** 调用照常执行，之后在结果后面附提示（以 `\n\n[HOST] ` 开头，判定类别前先切掉）；不预判。同一步（同一条助手消息）里同一个键只计一次，并行的一组（D53）计一次。同一工具成功一次，它的所有键与总数清零。计数每个 turn 从已存的工具消息重建（上一条用户消息之后的消息，即本次运行的），所以续跑与被重新认领不会丢；只有网关工具才计 | 提示附在结果后面，模型改正参数后的重试不会被拦（D39） |
+| D151 | **失败的认定（键）。** 键为（工具，类别，代码）：HOST 的拒绝用固定代码（`cannot_deliver`、`member_text_blocked`、`wrap_up`、`not_available` 等，其余按规范化文本的哈希）；网关错误用 RPC 代码，-32602 再加规范化后的原因；HTTP 错误用状态码；工具自己的错误用 `structuredContent.errorCode`（D156：写在消息的 HOST 注记里），没有就用文本的哈希。（本条原先写的是"HOST 追加一行 `errorCode` 并从文本里读"：当时没有实现，复核发现后改为 D156。）哈希之前：去掉调用参数里的字符串值（错误常回显它们）、转小写、再去掉引号里的字符串、UUID、路径、十六进制串、数字。`openWorldHint` 为真的工具（或对外工具）另加参数摘要。**不计入**（D156 起只由结构化信号决定，见下）：-32029、429、5xx、工具超时、结构化 `errorCode` 为 `capacity`、`rate_limited`、`busy`、`timeout`、被打断、成员拒绝与确认过期、"调用前运行已结束"。策略拒绝（DENIED）**计入**；它在 `classify` 里决定，经 `answerDenied` 计数 | 同一种失败换参数也是同一种；开放世界的工具一组网址同样失败不该把运行停住；服务端的暂时状况不是模型的错 |
+| D152 | **怎么执行。** 调用照常执行，之后给结果附提示（D157：存在消息的 HOST 注记里）；不预判。同一步（同一条助手消息）里同一个键只计一次，并行的一组（D53）计一次。同一工具成功一次，它的所有键与总数清零。计数每个 turn 从已存的工具消息重建（上一条用户消息之后的消息，即本次运行的），所以续跑与被重新认领不会丢；只有网关工具才计 | 提示附在结果后面，模型改正参数后的重试不会被拦（D39） |
 | D153 | **阈值。** 同一个键第 3 次失败附提示（第 3、4 次），第 5 次**撤下这个工具**：之后不在工具表里，被调用就记为 DENIED（`withdrawn`，不再计数），运行不失败，模型的文字回答保留。同一个工具不论哪个键，累计第 8 次失败也撤下。成功清零，但已撤下的不恢复 | 防止在两种错误之间来回切换 |
 | D154 | **提示措辞与事件。** 根运行："告诉成员原因，或者改用别的办法"；子运行："在回答里说明原因和没能完成的部分，交给调用你的一方"（各带英文对照）。事件 `idp.host/tool.loop {tool, class, code, count, action: advise\|withdraw}`，`class` 为 `rpc`、`http`、`transport`、`tool`、`host`；`code` 为代码或哈希前缀；达到总数上限时 `count` 是总数。**不带错误原文**。事件名写在文档里 | 事件给运营看，原文可能含成员的内容（H6） |
 | D155 | **子运行不拿票据（D37 不变）。** 子智能体把文件留在成员的沙箱工作区，在回答里写明工作区号与路径，能交付的父运行用 `sandbox_export_file` 交付；沙箱的 `files.For` 检查文件属于成员。HOST 没有为子运行增加任何票据逻辑 | §6.1 |
@@ -2405,3 +2405,46 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | 策略拒绝计入 | `answerDenied` 不计数 | TestAPolicyDenialCounts |
 
 （跑移除行时有两行最初"没有变红"，原因都是测试没有真正守住：成员文字那一行拿掉检查后出现编译错误，不算变红，改为 `&& false` 后变红；收尾要求能交付那一行原来没有测试，补了 `TestARunThatCannotDeliverHasNoWrapUp`；"成功清零"先误移了总数的清零，改为移除键的清零后变红。）
+
+### 对 c2130d5 的代码复核（D156–D163；决策人委托维护方决定，2026-12-03）
+
+复核认为子运行不交付、强行调用的拒绝、D41 兜底、实时键与重建键一致、每步去重、清零、DENIED 计数、`-race` 都成立。必须修一项，应修六项，小项六个；先写测试、跑红，再实现，最后做移除行。
+
+| # | 决定 | 依据 |
+|---|---|---|
+| D156 | **失败的性质只由结构化信号决定，存在消息的 HOST 注记里。** `agui.Message` 增加 `host {run, signal, advice}`：只有 HOST 写；调用方送来的消息在 `Validate` 里清掉；API 的消息列表与 A2A 任务不输出它；提供商适配器不读它。`signal` 为 `ignored`（不计入）或 `类别[:代码]`：`rpc:<码>`、`http:<状态>`、`tool[:<errorCode>]`、`transport`、`host:<码>`。来源：`RPCError` 的 `HTTPStatus` ≥ 500 或 429、-32029、`HTTPError` 5xx/429、HOST 自己的工具超时、结构化 `errorCode` ∈ {`capacity`,`rate_limited`,`busy`,`timeout`}（不分大小写）一律 `ignored`——idp-mcp 把 502/503/504 作为带 HTTP 状态的 -32603 返回，之前被当作 rpc 失败计数；沙箱把 `errorCode` 只放在 `structuredContent`，文本里没有，之前读不到。没有信号的错误消息（被打断、成员拒绝、过期、"调用前运行已结束"、旧数据）不计。**任何情况下都不从工具或上游的文字里找关键词**：之前 `out/capacity-plan.pdf` 与 "Text file busy" 使失败永远不计数（12 次相同失败 0 个事件）。文字只用来求哈希 | 文字是对方写的：既不能由它决定"这次不算"，也不能靠它伪造 |
+| D157 | **提示在 HOST 自己的通道里，不在不可信的结果里。** 提示存在 `host.advice`，组装请求时接在该工具消息内容的**包装之后**（`</untrusted>` 之后；没有内容时先写 `error: …`）；结果文字原样，计数从不读提示。删除 `[HOST]` 标记与 `cutAdvice`。结果里伪造的 `[HOST] … withdrawn …` 既不改键，也不是 HOST 的话 | 之前的提示在包装之内，网页可以伪造一行同样的话，`cutAdvice` 还会在伪造的标记处截断哈希 |
+| D158 | **开放世界的工具不被"任意键累计 8 次"撤下。** 8 次的总数只对不是开放世界的工具；开放世界的工具另有一个上限：同一个（类别，代码）不论参数摘要，累计 12 次，且每步最多计一次（一组并行的 8 个网址只计 1）。同一个键（含参数摘要）第 5 次仍撤下 | 一组网址以同样的方式失败，不该因为总数把 `fetch` 撤掉 |
+| D159 | **撤下最后一个工具时仍发送工具定义。** `modelTools` 在撤下之后为空（且不是收尾）时，仍发送全部定义，历史里的工具块因此不会配上空的工具表（Anthropic 可能拒绝）；对已撤下工具的调用由 HOST 拒绝（DENIED，"撤下"的文字），**不计数**。模型因此要从拒绝的文字里知道不能再调 | 复核第 2 条 |
+| D160 | **运行的范围按"本运行写的消息"，不按"最后一条用户消息"。** HOST 在它存的每条工具消息的 `host.run` 里写运行的 id；重建计数与 `undelivered()` 只看 `host.run` 等于本运行的消息（调用本身按 id 在整个线程里找）。所以前端工具续跑（没有新的用户消息）不继承上一个运行的失败，较早一轮的 `sandbox_run` 也不会让后面一轮的收尾只剩导出；没有 `host` 的旧消息不计 | 复核 S4、小项 1 |
+| D161 | **交给成员的文字，检查原文与渲染后的样子。** 先按 Schema 找出所有标了 `idp-member-text` 的值：属性、嵌套对象、数组元素；原文和以下两种形式都过 D28 的禁用模式：去掉 HTML 注释与标签、把强调、行内代码、链接的写法还原成文字、去掉列表与标题的前导，再各把换行连起来（不加空格，对应中日韩字符间的软换行）和换成空格。`Pro<b></b>ject`、`Pro<!-- x -->ject`、`Pro<span>ject</span>`、`机密\n项目` 都被拒。**剩余风险：** 渲染器总可能与这里的规整不一样（例如实体、别的方言、将来换了 md2pdf 的版本）；这一道不能替代渲染之后对成品的检查，沙箱一侧（`document_export`）也该有自己的检查 | 复核 S5 |
+| D162 | **哈希的小项。** 去掉按文字匹配 HOST 拒绝代码的表（`must be attachment:n` 从来匹配不上真正的 `attachment:N`）：HOST 自己的固定拒绝用固定代码，其余用规范化文字的哈希（数字已去掉，所以 `attachment:2` 与 `attachment:5` 同一个）；`quotedRE` 不再把撇号当引号；`argsDigest` 在实时与重建两边用同一种规范化（空的或无效的参数都是 `{}`）。 | 复核小项 3、4、5 |
+| D163 | **撤下之后的拒绝，子运行要说文件在哪。** 子运行里对已撤下工具的调用，拒绝文字还说"如果有文件，在回答里写明工作区号和文件路径" | 复核小项 6 |
+
+**已知缺口（不在这一批里修）：**
+- 被拒绝的 `document_export` 调用，其参数仍会作为 `TOOL_CALL_ARGS` 事件流出，Workspace 在"参数"里显示这段文字。事件里的参数是模型写的原文，护栏拒绝的是调用，不是显示。
+- 交回路径：子智能体把文件留在工作区、由父运行用 `sandbox_export_file` 交付时，这个交付不做 `idp-member-text` 检查（交付的是文件，不是参数文字）。
+- 路线图条目（路线图在上一级仓库，本仓库不改）：`platform-roadmap.md` 加一条"交给成员的内容的检查：事件流里的参数、`sandbox_export_file` 交付的文件、渲染之后的成品"。
+
+**这次先跑红的测试：** TestGatewayAnswersThatAreTransientAreNeverCounted、TestTheSandboxsStructuredCodesAreReadAndTransientOnesNeverCounted、TestSandboxFailuresWithTransientCodesNeverAdviseOrWithdraw、TestAToolsStructuredErrorCodeIsTheKey、TestTheAdviceIsOutsideTheUntrustedResultAndAForgedOneIsNot、TestWordsInTheTextNeverDecideThatAFailureIsTransient、TestEightAddressesDoNotWithdrawAnOpenWorldTool、TestAnEarlierRunsSandboxCallsAndFailuresAreNotThisRuns、TestMemberTextIsCheckedAsItIsRendered、TestNestedMemberTextIsChecked、TestTheLastToolWithdrawnStillLeavesTheDefinitionsInTheRequest、TestTheKeyIsStableAndReadsNoWordsAsSignals、TestAWithdrawnToolInASubagentRunSaysWhereTheFileIs。（前几个在函数还是空桩时因行为红；其余在行为上红。）已有测试随之改动：假网关的 `Structured` 可选地也给错误结果（`StructuredOnError`），黄金文件的比较不含 `host`，几处 `%q` 打印改为 `%v`（消息结构有了指针字段，`go vet` 不再接受）。
+
+**移除行（D156–D163）——每一行都跑过：拿掉控制，指定的测试变红，再恢复。**
+
+| 行为 | 移除 | 测试（变红的） |
+|---|---|---|
+| RPC 带 5xx/429 的状态不计 | 去掉状态判断 | TestGatewayAnswersThatAreTransientAreNeverCounted |
+| 暂时性的 errorCode 不计 | 去掉集合 | TestTheSandboxs…、TestSandboxFailuresWithTransientCodes… |
+| 读 `structuredContent.errorCode` | 总是 `tool` | TestTheSandboxs…、TestAToolsStructuredErrorCodeIsTheKey |
+| 提示在包装之后 | 不接 | TestTheAdviceIsOutsideTheUntrustedResultAndAForgedOneIsNot |
+| 只看信号 | 没有信号的错误也计 | TestTheKeyIsStableAndReadsNoWordsAsSignals |
+| 开放世界另有上限 | 仍用总数 | TestEightAddressesDoNotWithdrawAnOpenWorldTool |
+| `undelivered()` 按运行 | 去掉 `host.run` 判断 | TestAnEarlierRunsSandboxCallsAndFailuresAreNotThisRuns |
+| 重建按运行 | 去掉 `host.run` 判断 | TestAnEarlierRunsSandboxCallsAndFailuresAreNotThisRuns |
+| 渲染后的形式 | 只查原文 | TestMemberTextIsCheckedAsItIsRendered |
+| 数组元素里的成员文字 | 不进数组 | TestNestedMemberTextIsChecked |
+| 嵌套对象里的成员文字 | 不进对象 | TestNestedMemberTextIsChecked |
+| 撤下最后一个工具仍发定义 | 发空表 | TestTheLastToolWithdrawnStillLeavesTheDefinitionsInTheRequest |
+| 撇号不是引号 | 当作引号 | TestTheKeyIsStableAndReadsNoWordsAsSignals |
+| 参数规范化一致 | 不规范化 | TestTheKeyIsStableAndReadsNoWordsAsSignals |
+| 子运行的撤下文字 | 总用根运行的 | TestAWithdrawnToolInASubagentRunSaysWhereTheFileIs |
+| 撤下之后的拒绝不计数 | `answerDenied` 总是给信号 | **没有变红**：`observe` 对已撤下的工具本来就直接返回（同一条保证有两道），不算守卫 |

@@ -288,7 +288,7 @@ type turn struct {
 	outSchema    map[string]json.RawMessage           // the outputSchema each outward tool listed, pinned for the turn (D71)
 	lg           *loopGuard                           // the failures of the run's tools, rebuilt from the stored thread (D152)
 	openWorld    map[string]bool                      // gateway tool -> the gateway lists it with openWorldHint true
-	memberText   map[string][]string                  // gateway tool -> the properties that take text for the member (D150)
+	memberText   map[string]map[string]any            // gateway tool -> its input schema, when a property of it takes text for the member (D150)
 }
 
 // ctxLock is a mutex whose wait ends with a context: a call that is cancelled or past its deadline does not stay queued behind a renewal that
@@ -361,7 +361,7 @@ func (h *Harness) Run(ctx context.Context, c *run.Claim) (err error) {
 		// D35: a run claimed after its deadline does nothing more, not even a call its owner confirmed
 		return h.fail(ctx, c, run.FailTimeout, timeoutMessage)
 	}
-	t = &turn{h: h, ctx: ctx, claim: c, rc: rc, def: rc.Release.Effective(), messages: rc.Messages, stop: run.StopChan(ctx), frontend: map[string]bool{}, visible: map[string]bool{}, external: map[string]bool{}, marked: map[string]bool{}, gatewayExt: map[string]bool{}, repeatable: map[string]bool{}, readOnly: map[string]bool{}, openWorld: map[string]bool{}, memberText: map[string][]string{},
+	t = &turn{h: h, ctx: ctx, claim: c, rc: rc, def: rc.Release.Effective(), messages: rc.Messages, stop: run.StopChan(ctx), frontend: map[string]bool{}, visible: map[string]bool{}, external: map[string]bool{}, marked: map[string]bool{}, gatewayExt: map[string]bool{}, repeatable: map[string]bool{}, readOnly: map[string]bool{}, openWorld: map[string]bool{}, memberText: map[string]map[string]any{},
 		subagents: map[string]agent.EmbeddedSubagent{}, resources: rc.Release.OnDemandResources()}
 	if t.def.NoTools() {
 		// D132: an agent whose answer is structured output, or that thinks (an effort other than off), gets no tool by any path: no gateway tool, no frontend tool, no knowledge tool, no
@@ -749,8 +749,8 @@ func (t *turn) prepareTools() error {
 			if tool.Annotations.OpenWorldHint {
 				t.openWorld[tool.Name] = true
 			}
-			if names := memberTextProperties(tool.InputSchema); len(names) > 0 {
-				t.memberText[tool.Name] = names
+			if sc := memberTextSchema(tool.InputSchema); sc != nil {
+				t.memberText[tool.Name] = sc
 			}
 			if tool.Annotations.ReadOnlyHint {
 				t.readOnly[tool.Name] = true // D53: only the gateway's read-only statement, not idempotent
@@ -1282,7 +1282,21 @@ func (t *turn) answerWith(tc run.ToolCall, state, result, errText string, events
 
 // answerSourced is answerWith that also records the sources the call's result carried (D49), in the same transaction.
 func (t *turn) answerSourced(tc run.ToolCall, state, result, errText string, src *run.SourceBatch, events ...agui.Event) error {
-	msg := agui.Message{ID: "tool_" + tc.ID, Role: agui.RoleTool, ToolCallID: tc.ID, Content: result, Error: errText}
+	return t.answerNote(tc, state, result, errText, hostNote{}, src, events...)
+}
+
+// hostNote is what the HOST writes on a tool message besides the result (D156).
+type hostNote struct{ signal, advice string }
+
+// toolMessage is the thread's message of a call's answer, stamped with the run that wrote it.
+func (t *turn) toolMessage(tc run.ToolCall, result, errText string, n hostNote) agui.Message {
+	return agui.Message{ID: "tool_" + tc.ID, Role: agui.RoleTool, ToolCallID: tc.ID, Content: result, Error: errText,
+		Host: &agui.HostMeta{Run: t.rc.Run.ID, Signal: n.signal, Advice: n.advice}}
+}
+
+// answerNote is answerSourced with the HOST's note on the message.
+func (t *turn) answerNote(tc run.ToolCall, state, result, errText string, n hostNote, src *run.SourceBatch, events ...agui.Event) error {
+	msg := t.toolMessage(tc, result, errText, n)
 	content := result
 	if errText != "" {
 		if content == "" {
@@ -1299,7 +1313,7 @@ func (t *turn) answerSourced(tc run.ToolCall, state, result, errText string, src
 
 // buildAnswer is the answer of a call as the store writes it (see answerSourced).
 func (t *turn) buildAnswer(tc run.ToolCall, state, result, errText string, src *run.SourceBatch, used int, events ...agui.Event) run.Answer {
-	msg := agui.Message{ID: "tool_" + tc.ID, Role: agui.RoleTool, ToolCallID: tc.ID, Content: result, Error: errText}
+	msg := t.toolMessage(tc, result, errText, hostNote{})
 	content := result
 	if errText != "" && content == "" {
 		content = "error: " + errText
@@ -1376,11 +1390,13 @@ type callOutcome struct {
 	authConn               string            // D61: the connection the member has not authorized, when the result says so
 	deliver                *agui.Event       // the file.delivered event of a delivering call
 	res                    *mcpclient.CallResult
-	ok                     bool  // the call went through and the tool did not report an error
-	interrupted            bool  // the deadline or a cancel reached the call (D46)
-	failure                error // the credential cannot be used (D38), or a store error from asking for it: the run ends with it
-	err                    error // a store error before the call was sent
-	skipped                bool  // a group's call that was not started
+	signal                 string // D156: how the call failed, as the loop guard reads it (class[:code], or "ignored"); the HOST's note on the message
+	advice                 string // the loop guard's advice, which the model reads after the result
+	ok                     bool   // the call went through and the tool did not report an error
+	interrupted            bool   // the deadline or a cancel reached the call (D46)
+	failure                error  // the credential cannot be used (D38), or a store error from asking for it: the run ends with it
+	err                    error  // a store error before the call was sent
+	skipped                bool   // a group's call that was not started
 }
 
 // execute runs a confirmed or automatic call: a sub-agent delegation, a resource read, or a gateway
@@ -1413,7 +1429,7 @@ func (t *turn) execute(tc run.ToolCall) (bool, error) {
 		return false, err
 	}
 	if refusal != "" {
-		return t.settleOutcome(tc, callOutcome{state: run.CallFailed, errText: refusal}) // counted by the loop guard like any failure
+		return t.settleOutcome(tc, t.hostRefusal(tc, refusal)) // counted by the loop guard like any failure
 	}
 	if err := h.Store.UpdateToolCall(t.ctx, t.claim, tc.ID, run.CallExecuting, "", false, nil); err != nil {
 		return false, err
@@ -1450,7 +1466,7 @@ func (t *turn) settleOutcome(tc run.ToolCall, o callOutcome) (bool, error) {
 	if o.web != nil && o.ok {
 		err = t.answerWeb(tc, o, events)
 	} else {
-		err = t.answerSourced(tc, o.state, o.result, o.errText, nil, events...)
+		err = t.answerNote(tc, o.state, o.result, o.errText, hostNote{signal: o.signal, advice: o.advice}, nil, events...)
 	}
 	if err != nil {
 		return o.ok, err
@@ -1479,6 +1495,7 @@ func (t *turn) invoke(ctx context.Context, tc run.ToolCall, args json.RawMessage
 	start := h.Now()
 	cctx, cancel := context.WithTimeout(ctx, h.ToolTimeout)
 	res, err := t.gateway.Client.CallTool(cctx, t.gateway.Endpoint, bearer, tc.Tool, args)
+	timedOut := errors.Is(cctx.Err(), context.DeadlineExceeded) // the HOST's own tool timeout (it is not the run's deadline: that is `reached`)
 	cancel()
 	if err != nil && reached() {
 		return callOutcome{interrupted: true}
@@ -1496,6 +1513,7 @@ func (t *turn) invoke(ctx context.Context, tc run.ToolCall, args json.RawMessage
 		}
 		cctx, cancel := context.WithTimeout(ctx, h.ToolTimeout)
 		res, err = t.gateway.Client.CallTool(cctx, t.gateway.Endpoint, bearer, tc.Tool, args)
+		timedOut = errors.Is(cctx.Err(), context.DeadlineExceeded)
 		cancel()
 		if err != nil && reached() {
 			return callOutcome{interrupted: true}
@@ -1513,7 +1531,7 @@ func (t *turn) invoke(ctx context.Context, tc run.ToolCall, args json.RawMessage
 		if h.Metrics != nil {
 			h.Metrics.ToolCall(t.gateway.Name, outcome, h.Now().Sub(start))
 		}
-		return callOutcome{state: run.CallFailed, errText: "tool call failed: " + t.toolCallError(err)}
+		return callOutcome{state: run.CallFailed, errText: "tool call failed: " + t.toolCallError(err), signal: signalForError(err, timedOut)}
 	}
 	text := t.redactTickets(res.Text(t.limits.ToolResultBytes))
 	// D72: in a run that numbers citations what a tool returns cannot carry a number of its own. The text of an outward tool's result is
@@ -1528,7 +1546,7 @@ func (t *turn) invoke(ctx context.Context, tc run.ToolCall, args json.RawMessage
 		h.Metrics.ToolCall(t.gateway.Name, outcome, h.Now().Sub(start))
 	}
 	if res.IsError {
-		o := callOutcome{state: run.CallFailed, result: text, errText: "the tool reported an error", res: res}
+		o := callOutcome{state: run.CallFailed, result: text, errText: "the tool reported an error", res: res, signal: signalForResult(res)}
 		// D61: a tool the gateway marked external (the bridge's tools) says in the structured part that the member has not
 		// authorized its service. For any other tool the key means nothing. The model reads the tool's own text, as before.
 		if t.gatewayExt[tc.Tool] {
@@ -2502,7 +2520,7 @@ func (t *turn) classify(step int, msg agui.Message) ([]run.ToolCall, []agui.Even
 		case t.frontend[tc.Tool]:
 			tc.State = run.CallFrontend
 		case t.lg != nil && t.lg.withdrawn[tc.Tool]:
-			tc.State, tc.Result = run.CallDenied, refusalWithdrawn // D153
+			tc.State, tc.Result = run.CallDenied, t.withdrawnText() // D153
 			events = append(events, agui.Custom(agui.CustomToolDenied, map[string]any{"toolCallId": tc.ID, "tool": tc.Tool, "reason": "withdrawn"}))
 		case !t.visible[tc.Tool] && !t.hostTool(tc.Tool):
 			tc.State, tc.Result = run.CallDenied, "tool not available to this agent"
@@ -2805,6 +2823,13 @@ func (t *turn) guardedMessages() ([]agui.Message, error) {
 			m.Content = content
 		} else {
 			m.Content = body
+		}
+		if m.Role == agui.RoleTool && m.Host != nil && m.Host.Advice != "" {
+			// D157: the HOST's advice is read after the result and outside what is untrusted, so that no result can write it
+			if m.Content == "" && m.Error != "" {
+				m.Content = "error: " + m.Error
+			}
+			m.Content += "\n\n" + m.Host.Advice
 		}
 		msgs = append(msgs, m)
 	}

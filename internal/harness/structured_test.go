@@ -182,7 +182,7 @@ func TestContinuingAPageWithNextOffsetAndTheNoticesAreShownToTheModel(t *testing
 	msgs := toolMessages2(m)
 	if !strings.Contains(msgs[0].Content, "(bytes 0–50 of 120; the rest: web_fetch with offset 50)") || !strings.Contains(msgs[1].Content, "(bytes 50–100 of 120; the rest: web_fetch with offset 100)") ||
 		!strings.Contains(msgs[2].Content, "(nothing at this offset: the page text is shorter)") {
-		t.Errorf("%q", msgs)
+		t.Errorf("%v", msgs)
 	}
 	for _, mm := range msgs {
 		if !strings.HasPrefix(mm.Content, "[1] ") { // one address, one number, however many parts are read

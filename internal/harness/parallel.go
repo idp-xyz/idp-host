@@ -139,7 +139,7 @@ launch:
 			break
 		}
 		if refusal != "" {
-			outs[i] = callOutcome{state: run.CallFailed, errText: refusal}
+			outs[i] = t.hostRefusal(tc, refusal)
 			close(ready[i])
 			continue
 		}

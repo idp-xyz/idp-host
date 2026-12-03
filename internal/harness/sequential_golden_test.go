@@ -64,7 +64,7 @@ func transcript(m *memStore) string {
 	defer m.mu.Unlock()
 	var sb strings.Builder
 	sb.WriteString("THREAD\n")
-	for _, msg := range m.rc.Messages {
+	for _, msg := range agui.WithoutHost(m.rc.Messages) { // the HOST's notes are not part of what the golden file pins
 		b, _ := json.Marshal(msg)
 		sb.Write(b)
 		sb.WriteString("\n")

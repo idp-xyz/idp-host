@@ -516,7 +516,7 @@ func (a *API) Handler() http.Handler {
 	}))
 	mux.Handle("GET /v1/threads/{id}/messages", a.role(user, func(r *http.Request, p authorization.Principal) (int, any, error) {
 		out, err := a.Store.ListMessages(r.Context(), p.Tenant, ownerScope(p), r.PathValue("id"))
-		return 200, map[string]any{"messages": out}, err
+		return 200, map[string]any{"messages": agui.WithoutHost(out)}, err
 	}))
 	mux.Handle("GET /v1/threads/{id}/runs", a.role(user, func(r *http.Request, p authorization.Principal) (int, any, error) {
 		out, err := a.Store.ListRuns(r.Context(), p.Tenant, ownerScope(p), r.PathValue("id"))

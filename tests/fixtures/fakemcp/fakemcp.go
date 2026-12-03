@@ -30,6 +30,8 @@ type Tool struct {
 	Content func(args map[string]any) []map[string]any
 	// Structured, when set, gives the result's structuredContent.
 	Structured func(args map[string]any) any
+	// StructuredOnError also gives it when the result is an error (idp-sandbox puts its errorCode there).
+	StructuredOnError bool
 	// HandleAs, when set, answers instead of Handle and Structured with the caller's bearer too, for a tool whose answer
 	// depends on who asks (idp-web numbers its sources per caller).
 	HandleAs func(bearer string, args map[string]any) (text string, structured any, isError bool)
@@ -273,7 +275,7 @@ func (s *Server) Handler() http.Handler {
 					if t.Content != nil {
 						res["content"] = append(res["content"].([]map[string]any), t.Content(args)...)
 					}
-					if t.Structured != nil && !isErr {
+					if t.Structured != nil && (!isErr || t.StructuredOnError) {
 						res["structuredContent"] = t.Structured(args)
 					}
 					s.write(w, req.ID, res, nil, 200)

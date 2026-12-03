@@ -42,6 +42,27 @@ type Message struct {
 	// the HOST sets them; a message a caller supplies has them cleared.
 	Kind         string `json:"kind,omitempty"`
 	ActivityType string `json:"activityType,omitempty"`
+	// Host is what the HOST knows of a tool message and the model is not told as part of the result (D156): which run wrote it, how the call
+	// failed (a structured signal, never read from the text), and the advice the loop guard adds. It is stored with the thread, cleared from
+	// every message a caller supplies and left out of what the API lists.
+	Host *HostMeta `json:"host,omitempty"`
+}
+
+// HostMeta is the HOST's own note on a tool message.
+type HostMeta struct {
+	Run    string `json:"run,omitempty"`    // the run that wrote the message
+	Signal string `json:"signal,omitempty"` // class[:code] of a failure; empty for a call that did not fail in a way the loop guard counts
+	Advice string `json:"advice,omitempty"` // read by the model after the (untrusted) result, never inside it
+}
+
+// WithoutHost returns the messages as the API shows them: without the HOST's notes.
+func WithoutHost(msgs []Message) []Message {
+	out := make([]Message, len(msgs))
+	for i, m := range msgs {
+		m.Host = nil
+		out[i] = m
+	}
+	return out
 }
 
 // KindActivity is the Kind of the thread message of an activity.
@@ -96,6 +117,7 @@ type rawMessage struct {
 	Error        string          `json:"error"`
 	Kind         string          `json:"kind"`
 	ActivityType string          `json:"activityType"`
+	Host         *HostMeta       `json:"host"`
 }
 
 // UnmarshalJSON accepts string content or an array of text content parts.
@@ -108,7 +130,7 @@ func (m *Message) UnmarshalJSON(b []byte) error {
 	if err != nil {
 		return err
 	}
-	*m = Message{ID: r.ID, Role: r.Role, Content: content, Name: r.Name, ToolCalls: r.ToolCalls, ToolCallID: r.ToolCallID, Error: r.Error, Kind: r.Kind, ActivityType: r.ActivityType}
+	*m = Message{ID: r.ID, Role: r.Role, Content: content, Name: r.Name, ToolCalls: r.ToolCalls, ToolCallID: r.ToolCallID, Error: r.Error, Kind: r.Kind, ActivityType: r.ActivityType, Host: r.Host}
 	return nil
 }
 
@@ -143,7 +165,7 @@ func contentText(raw json.RawMessage) (string, error) {
 
 // Validate checks a message as received from a caller.
 func (m *Message) Validate() error {
-	m.Kind, m.ActivityType = "", "" // only the HOST marks a message as an activity
+	m.Kind, m.ActivityType, m.Host = "", "", nil // only the HOST marks a message as an activity, or writes a note on one
 
 	if !ValidID(m.ID) {
 		return errors.New("message id is required")

@@ -181,7 +181,7 @@ func TestSearchReadAndFindCallTheCMIAndNumberWhatTheModelIsGiven(t *testing.T) {
 		!strings.Contains(msgs[1].Content, "[4] Returns") || !strings.Contains(msgs[1].Content, "[5] Returns") || strings.Contains(msgs[1].Content, "[6]") || !strings.Contains(msgs[2].Content, "[5] Returns policy") ||
 		!strings.Contains(msgs[2].Content, "where: page 3; Pricing") || !strings.Contains(msgs[2].Content, "at characters (offset+length)") ||
 		!strings.Contains(msgs[0].Content, "document: doc-1;") {
-		t.Fatalf("%q", msgs)
+		t.Fatalf("%v", msgs)
 	}
 	// the three calls were made to the three endpoints, each time as the member
 	reqs := fc.Requests()
@@ -210,7 +210,7 @@ func TestTheCounterStartsWhereTheTreeLeftOff(t *testing.T) {
 	runKnow(t, e, m)
 	pk := packages(m)
 	if len(pk) != 1 || pk[0]["firstIndex"] != float64(12) || !strings.Contains(toolMessages2(m)[0].Content, "[12] Returns policy") {
-		t.Fatalf("%v %q", pk, toolMessages2(m))
+		t.Fatalf("%v %v", pk, toolMessages2(m))
 	}
 }
 

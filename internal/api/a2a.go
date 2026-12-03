@@ -195,7 +195,7 @@ func (a *API) task(ctx context.Context, p authorization.Principal, runID string,
 	if err != nil {
 		return a2a.Task{}, err
 	}
-	return a2a.TaskOf(r, msgs, historyLength), nil
+	return a2a.TaskOf(r, agui.WithoutHost(msgs), historyLength), nil
 }
 
 // a2aSend handles message/send (optionally blocking) and message/stream.
