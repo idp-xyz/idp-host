@@ -560,6 +560,9 @@ func DefaultScript(messages []Message, tools []string) Turn {
 			break
 		}
 	}
+	if t, ok := loopFlow(messages, tools); ok {
+		return t
+	}
 	has := func(name string) bool {
 		for _, t := range tools {
 			if t == name || strings.HasSuffix(t, "__"+name) {
@@ -1214,4 +1217,46 @@ func logRequestBody(raw []byte) {
 		one.WriteString(strings.NewReplacer("\r", " ", "\n", " ").Replace(string(raw)))
 	}
 	fmt.Fprintf(LogOut, "request-body %s\n", one.Bytes())
+}
+
+// loopCallLimit is the most calls the loop: flow makes, so that the double cannot spin forever.
+const loopCallLimit = 12
+
+// loopFlow: the last user message is "loop: <tool> <JSON args>". While the tool is offered, every step calls it with exactly those arguments
+// (byte for byte, whatever the earlier results were). Once it is not offered (the host withdrew it, or the request never had it) the
+// answer is "Loop ended: <tool> is not offered". After loopCallLimit calls it answers "Loop stopped after 12 calls".
+func loopFlow(messages []Message, tools []string) (Turn, bool) {
+	var rest string
+	calls := 0
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role == "assistant" {
+			calls += len(messages[i].ToolCalls)
+		}
+		if messages[i].Role == "user" {
+			r, ok := strings.CutPrefix(messages[i].Content, "loop:")
+			if !ok {
+				return Turn{}, false
+			}
+			rest = strings.TrimPrefix(r, " ")
+			break
+		}
+	}
+	if rest == "" {
+		return Turn{}, false
+	}
+	name, args, _ := strings.Cut(rest, " ")
+	offered := ""
+	for _, t := range tools {
+		if t == name || strings.HasSuffix(t, "__"+name) {
+			offered = t
+			break
+		}
+	}
+	switch {
+	case offered == "":
+		return Turn{Text: "Loop ended: " + name + " is not offered"}, true
+	case calls >= loopCallLimit:
+		return Turn{Text: fmt.Sprintf("Loop stopped after %d calls", loopCallLimit)}, true
+	}
+	return Turn{Reasoning: "the call again", ToolCalls: []Call{{Name: offered, Args: args}}}, true
 }
