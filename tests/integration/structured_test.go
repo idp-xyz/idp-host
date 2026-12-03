@@ -1,6 +1,6 @@
 package integration
 
-// Structured output, the thinking effort and the activity event on real PostgreSQL (ADR-0001 D126-D135): the paths S1 (a) to (e) of the design, the
+// Structured output, the thinking effort and the activity event on real PostgreSQL (ADR-0001 D127-D135): the paths S1 (a) to (e) of the design, the
 // 422s of a structured agent, the compile check against what a provider declares, the order of the schema's fields through the draft and the sealed
 // release, and the deletion of an activity.
 
@@ -21,7 +21,7 @@ import (
 	"idp-host/tests/fixtures/fakemodel"
 )
 
-const itSchema = `{"type":"object","properties":{"zeta":{"type":"string","description":"the z field","maxLength":10},"alpha":{"type":"integer","minimum":1,"maximum":200}},"required":["zeta","alpha"],"additionalProperties":false}`
+const itSchema = `{"type":"object","properties":{"summary":{"type":"string","description":"the z field","maxLength":10},"id":{"type":"integer","minimum":1,"maximum":200}},"required":["summary","id"],"additionalProperties":false}`
 
 func structuredDefinition(delivery, provider string) agent.Definition {
 	d := agent.Definition{Instructions: "Plan.", Model: agent.ModelProfile{Provider: provider, Model: "fake-1", Effort: model.EffortLow},
@@ -65,7 +65,7 @@ func eventsOfType(evs []map[string]any, typ string) []map[string]any {
 func TestS1StructuredAnswerAsAMessageWithTheMappedRequest(t *testing.T) {
 	x := structuredEnv(t)
 	x.model.Script = func([]fakemodel.Message, []string) fakemodel.Turn {
-		return fakemodel.Turn{Text: `{"zeta":"a","alpha":5.0}`, Reasoning: "thinking out loud"}
+		return fakemodel.Turn{Text: `{"summary":"a","id":5.0}`, Reasoning: "thinking out loud"}
 	}
 	x.publish("planner", structuredDefinition(agent.DeliverMessage, "constrained"))
 	r := x.must(202, "POST", "/v1/agents/planner/runs", "carol", runBody("s1-msg", "plan it"), "Idempotency-Key", "s1-1")
@@ -79,17 +79,17 @@ func TestS1StructuredAnswerAsAMessageWithTheMappedRequest(t *testing.T) {
 	for _, e := range eventsOfType(evs, agui.EventTextMessageContent) {
 		text += e["delta"].(string)
 	}
-	if text != `{"zeta":"a","alpha":5}` || len(eventsOfType(evs, agui.EventTextMessageStart)) != 1 {
+	if text != `{"summary":"a","id":5}` || len(eventsOfType(evs, agui.EventTextMessageStart)) != 1 {
 		t.Errorf("the message is %q (%v)", text, types)
 	}
 	msgs, _ := x.store.ListMessages(context.Background(), x.tenantA, "carol", "s1-msg")
-	if len(msgs) != 2 || msgs[1].Content != `{"zeta":"a","alpha":5}` || msgs[1].Kind != "" {
+	if len(msgs) != 2 || msgs[1].Content != `{"summary":"a","id":5}` || msgs[1].Kind != "" {
 		t.Errorf("thread %+v", msgs)
 	}
 	// (d) what the double was sent
 	bodies := x.model.Bodies()
 	last := bodies[len(bodies)-1]
-	want := `"response_format":{"json_schema":{"name":"answer","schema":{"type":"object","properties":{"zeta":{"type":"string","description":"the z field"},"alpha":{"type":"integer","minimum":1,"maximum":200}},"required":["zeta","alpha"],"additionalProperties":false},"strict":true},"type":"json_schema"}`
+	want := `"response_format":{"json_schema":{"name":"answer","schema":{"type":"object","properties":{"summary":{"type":"string","description":"the z field"},"id":{"type":"integer","minimum":1,"maximum":200}},"required":["summary","id"],"additionalProperties":false},"strict":true},"type":"json_schema"}`
 	if !strings.Contains(last, want) || !strings.Contains(last, `"chat_template_kwargs":{"enable_thinking":true}`) {
 		t.Errorf("the request was: %s", last)
 	}
@@ -107,7 +107,7 @@ func TestS1StructuredAnswerAsAMessageWithTheMappedRequest(t *testing.T) {
 func TestS1StructuredAnswerAsAnActivityReplaysAndItsThreadMessageIsMarked(t *testing.T) {
 	x := structuredEnv(t)
 	x.model.Script = func([]fakemodel.Message, []string) fakemodel.Turn {
-		return fakemodel.Turn{Text: `{"zeta":"a","alpha":5}`}
+		return fakemodel.Turn{Text: `{"summary":"a","id":5}`}
 	}
 	x.publish("planner", structuredDefinition(agent.DeliverActivity, "constrained"))
 	r := x.must(202, "POST", "/v1/agents/planner/runs", "carol", runBody("s1-act", "plan it"), "Idempotency-Key", "s1-2")
@@ -121,7 +121,7 @@ func TestS1StructuredAnswerAsAnActivityReplaysAndItsThreadMessageIsMarked(t *tes
 		}
 		// run_events keeps its payload as jsonb, which sorts the keys of the content object: the values are the validated ones, the key order of the
 		// event is not the model's (the thread message, a string, keeps it)
-		if c, _ := json.Marshal(acts[0]["content"]); string(c) != `{"alpha":5,"zeta":"a"}` {
+		if c, _ := json.Marshal(acts[0]["content"]); string(c) != `{"id":5,"summary":"a"}` {
 			t.Errorf("content %s", c)
 		}
 		if len(eventsOfType(evs, agui.EventTextMessageStart)) != 0 {
@@ -131,7 +131,7 @@ func TestS1StructuredAnswerAsAnActivityReplaysAndItsThreadMessageIsMarked(t *tes
 	got := x.must(200, "GET", "/v1/threads/s1-act/messages", "carol", nil)
 	list := got["messages"].([]any)
 	m := list[len(list)-1].(map[string]any)
-	if m["kind"] != "activity" || m["activityType"] != "example/plan" || m["id"] != "act_"+id || m["content"] != `{"zeta":"a","alpha":5}` || m["role"] != "assistant" {
+	if m["kind"] != "activity" || m["activityType"] != "example/plan" || m["id"] != "act_"+id || m["content"] != `{"summary":"a","id":5}` || m["role"] != "assistant" {
 		t.Errorf("%v", m)
 	}
 	// (e) the conversation's deletion removes the activity and the JSON message
@@ -149,7 +149,7 @@ func TestS1StructuredAnswerAsAnActivityReplaysAndItsThreadMessageIsMarked(t *tes
 func TestS1AnAnswerThatDoesNotHoldEndsAsOutputInvalidWithNoContentEvent(t *testing.T) {
 	x := structuredEnv(t)
 	x.model.Script = func([]fakemodel.Message, []string) fakemodel.Turn {
-		return fakemodel.Turn{Text: "```json\n{\"zeta\":\"SECRET-ANSWER\",\"alpha\":5}\n```"}
+		return fakemodel.Turn{Text: "```json\n{\"summary\":\"SECRET-ANSWER\",\"id\":5}\n```"}
 	}
 	x.publish("planner", structuredDefinition(agent.DeliverActivity, "constrained"))
 	r := x.must(202, "POST", "/v1/agents/planner/runs", "carol", runBody("s1-bad", "plan it"), "Idempotency-Key", "s1-3")
@@ -187,7 +187,7 @@ func TestS1AnAnswerThatDoesNotHoldEndsAsOutputInvalidWithNoContentEvent(t *testi
 func TestAStructuredAgentRefusesToolsEffortOptionsAndAnActivityOverA2A(t *testing.T) {
 	x := structuredEnv(t)
 	x.model.Script = func([]fakemodel.Message, []string) fakemodel.Turn {
-		return fakemodel.Turn{Text: `{"zeta":"a","alpha":5}`}
+		return fakemodel.Turn{Text: `{"summary":"a","id":5}`}
 	}
 	x.publish("planner", structuredDefinition(agent.DeliverActivity, "constrained"))
 	x.publish("messenger", structuredDefinition(agent.DeliverMessage, "constrained"))
@@ -224,7 +224,7 @@ func TestAStructuredAgentRefusesToolsEffortOptionsAndAnActivityOverA2A(t *testin
 	x.drive()
 	task := res["result"].(map[string]any)
 	got := x.must(200, "POST", "/a2a/agents/messenger", "carol", map[string]any{"jsonrpc": "2.0", "id": "3", "method": "tasks/get", "params": map[string]any{"id": task["id"]}})["result"].(map[string]any)
-	if txt := got["artifacts"].([]any)[0].(map[string]any)["parts"].([]any)[0].(map[string]any)["text"]; txt != `{"zeta":"a","alpha":5}` {
+	if txt := got["artifacts"].([]any)[0].(map[string]any)["parts"].([]any)[0].(map[string]any)["text"]; txt != `{"summary":"a","id":5}` {
 		t.Errorf("%v", txt)
 	}
 }
@@ -236,13 +236,13 @@ func TestTheReleaseKeepsTheSchemasKeyOrderAndTheCompileChecksEachCandidate(t *te
 	_, rawAgent := rawStatus(t, "GET", x.api.URL+"/api/v1/agents/ordered", x.tokens["alice"], nil)
 	raw := []byte(rawAgent)
 	_ = ag
-	if z, a := strings.Index(string(raw), `"zeta"`), strings.Index(string(raw), `"alpha"`); z < 0 || z > a {
+	if z, a := strings.Index(string(raw), `"summary":{`), strings.Index(string(raw), `"id":{`); z < 0 || a < 0 || z > a {
 		t.Errorf("the draft lost the order: %s", raw)
 	}
 	rel := x.must(201, "POST", "/api/v1/agents/ordered/releases", "alice", nil)
 	_, relRaw := rawStatus(t, "GET", x.api.URL+"/api/v1/releases/"+rel["releaseId"].(string), x.tokens["alice"], nil)
 	doc := []byte(relRaw)
-	if z, a := strings.Index(string(doc), `"zeta"`), strings.Index(string(doc), `"alpha"`); z < 0 || z > a {
+	if z, a := strings.Index(string(doc), `"summary":{`), strings.Index(string(doc), `"id":{`); z < 0 || a < 0 || z > a {
 		t.Errorf("the release lost the order: %s", doc)
 	}
 	views, _ := rel["outputViews"].([]any)

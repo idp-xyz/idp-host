@@ -13,7 +13,7 @@ import (
 	"idp-host/tests/fixtures/fakemodel"
 )
 
-// D126, D129: the operator's effort fragment is merged into the request (what it contains is the operator's word), the parameters that go with it
+// D127, D129: the operator's effort fragment is merged into the request (what it contains is the operator's word), the parameters that go with it
 // are dropped, and a structured answer is asked for in the prompt only: the native modes are not used yet.
 func TestGoldenEffortFragmentAndStructuredPrompt(t *testing.T) {
 	fake := fakemodel.New()

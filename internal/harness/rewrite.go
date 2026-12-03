@@ -17,7 +17,7 @@ const DefaultRewriteTimeout = 8 * time.Second
 
 // RewriteQuestion is the managed model call of the question rewrite (D66, D63-1(b)): the release's own model profile decides
 // who answers (the router orders the candidates as for a step), the call has an output limit of cmiclient.RewriteMaxOutput
-// tokens, thinking effort off (D126) and Harness.RewriteTimeout for everything, each candidate is tried once (no retry: a slow
+// tokens, thinking effort off (D127) and Harness.RewriteTimeout for everything, each candidate is tried once (no retry: a slow
 // rewrite is worse than none), the tenant's and the release's output patterns are applied to the answer, the span is made the same
 // way a step's request is, and the call is counted by the step metric. The router is not told how it went: its numbers order the
 // candidates for a run's steps. Its use is in the event (provider, model, tokens, how long) and in Usage, which the API records

@@ -46,6 +46,16 @@ data:
         kind: openai
         baseUrl: https://models.example.com/v1
         apiKeyFile: /etc/idp/provider-keys/default
+        # Thinking effort and structured output (ADR-0001 D127, D129). Left out, nothing of it is sent: a release with `output` is then asked in the
+        # prompt only and the HOST validates; the fragments below are the model server's own parameters, verified against its documentation first.
+        # models:
+        #   - match: "qwen*"
+        #     effort:
+        #       off: {chat_template_kwargs: {enable_thinking: false}}
+        #       low: {chat_template_kwargs: {enable_thinking: true}}
+        #     effortFallback: nearest
+        #     dropParams: []
+        # structuredOutput: {mode: json_schema, strict: false, inlineRefs: true, drop: [], limits: {maxDepth: 16}}
     gateways:
       - name: edge
         endpoint: https://idp-mcp-gateway-edge-1.idp-mcp.svc.cluster.local:3220/mcp

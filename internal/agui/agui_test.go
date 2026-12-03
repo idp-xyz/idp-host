@@ -74,3 +74,18 @@ func TestEvents(t *testing.T) {
 		t.Fatalf("%s", b)
 	}
 }
+
+// ADR-0001 D133: only the HOST marks a message as an activity; one a caller supplies has the marks cleared
+func TestACallerCannotMarkAMessageAsAnActivity(t *testing.T) {
+	var in RunAgentInput
+	raw := `{"threadId":"t","runId":"r","messages":[{"id":"m1","role":"user","content":"hi","kind":"activity","activityType":"a2ui-surface"}],"tools":[],"context":[]}`
+	if err := json.Unmarshal([]byte(raw), &in); err != nil {
+		t.Fatal(err)
+	}
+	if err := in.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if m := in.Messages[0]; m.Kind != "" || m.ActivityType != "" {
+		t.Errorf("%+v", m)
+	}
+}

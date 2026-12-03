@@ -426,7 +426,7 @@ func TestTheProcessorGetsTheValidatedAnswerAndItsEventsComeAfterTheActivity(t *t
 	}
 }
 
-// D126: the effort is the release's; usage says what was asked and what was applied, and the thinking tokens
+// D127: the effort is the release's; usage says what was asked and what was applied, and the thinking tokens
 func TestTheReleasesEffortIsRequestedAndReportedInUsage(t *testing.T) {
 	e := sSetup([]soReply{{text: soGoodPlan, usage: model.Usage{PromptTokens: 10, CompletionTokens: 50, ReasoningTokens: 40, EffortApplied: "low"}}}, nil)
 	d := structuredDef(agent.DeliverMessage)
@@ -438,5 +438,20 @@ func TestTheReleasesEffortIsRequestedAndReportedInUsage(t *testing.T) {
 	v := eventsNamed(m, agui.CustomUsage)[0]
 	if v["effortRequested"] != "low" || v["effortApplied"] != "low" || v["reasoningTokens"] != 40.0 {
 		t.Errorf("%v", v)
+	}
+}
+
+// D132 as a second line: a definition that reached the harness with tools (the API and the compile refuse it) is run without any
+func TestAStructuredAgentIsRunWithoutToolsEvenIfItsDefinitionHasThem(t *testing.T) {
+	d := structuredDef(agent.DeliverMessage)
+	d.Tools = agent.ToolPolicy{Gateway: "edge", Allow: []string{"sum"}}
+	d.Context = agent.ContextPolicy{CMI: true, Tools: []string{agent.KnowledgeSearchTool}}
+	e := sSetup([]soReply{{text: soGoodPlan}}, nil)
+	m := e.run(d, nil)
+	if m.status != run.StatusCompleted {
+		t.Fatalf("%s %s", m.status, m.failMessage)
+	}
+	if len(e.p1.reqs[0].Tools) != 0 {
+		t.Errorf("tools offered: %v", e.p1.reqs[0].Tools)
 	}
 }

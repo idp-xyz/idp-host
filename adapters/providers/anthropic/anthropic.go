@@ -40,7 +40,7 @@ type Config struct {
 	MaxStreamBytes int
 	// AllowPlainHTTP permits http:// to non-loopback hosts (development only).
 	AllowPlainHTTP bool
-	// Settings is what the operator says about the models' thinking effort (request fragments, D126). A structured answer is asked for in the
+	// Settings is what the operator says about the models' thinking effort (request fragments, D127). A structured answer is asked for in the
 	// prompt only (D129): the native modes are not used yet.
 	Settings model.ProviderSettings
 }

@@ -150,7 +150,7 @@ paths:
       summary: 'Subject erasure (H6, D104; role host-eraser): idempotent per (tenant, subject) and Idempotency-Key; 201 new (awaiting_approval) or 200 the existing one; 409 for self-erasure'
       parameters: [{name: Idempotency-Key, in: header, required: true, schema: {type: string}}]
       requestBody: {required: true, content: {application/json: {schema: {type: object, required: [subject, reason], properties: {subject: {type: string}, reason: {type: string}}}}}}
-      responses: {'201': {description: erasure, content: {application/json: {schema: {type: object, description: 'urn:idp:telos:host:1.15.0#/$defs/Erasure'}}}}, '200': {description: the existing erasure}, '409': {$ref: '#/components/responses/Problem'}}
+      responses: {'201': {description: erasure, content: {application/json: {schema: {type: object, description: 'urn:idp:telos:host:1.16.0#/$defs/Erasure'}}}}, '200': {description: the existing erasure}, '409': {$ref: '#/components/responses/Problem'}}
   /api/v1/erasures/{id}:
     parameters: [{$ref: '#/components/parameters/id'}]
     get: {summary: 'An erasure and its domains (host-eraser; another tenant 404)', responses: {'200': {description: erasure}, '404': {$ref: '#/components/responses/Problem'}}}
@@ -249,7 +249,7 @@ components:
       required: [instructions, model, tools, confirmation, limits]
       properties:
         instructions: {type: string}
-        model: {type: object, required: [provider, model], properties: {provider: {type: string}, model: {type: string}, temperature: {type: number}, maxOutputTokens: {type: integer}, fallbacks: {type: array, items: {type: object, properties: {provider: {type: string}, model: {type: string}}}}}}
+        model: {type: object, required: [provider, model], properties: {provider: {type: string}, model: {type: string}, temperature: {type: number}, maxOutputTokens: {type: integer}, effort: {type: string, enum: [off, low, medium, high], description: 'thinking effort (ADR-0001 D126, contract 1.16.0): the release alone sets it, only a release without tools; usage events say effortRequested and effortApplied'}, fallbacks: {type: array, items: {type: object, properties: {provider: {type: string}, model: {type: string}}}}}}
         tools: {type: object, required: [allow], properties: {gateway: {type: string}, allow: {type: array, items: {type: string}}}}
         confirmation: {type: object, required: [default], properties: {default: {type: string, enum: [auto, confirm]}, tools: {type: object, additionalProperties: {type: string, enum: [auto, confirm]}}}}
         limits: {type: object, properties: {maxSteps: {type: integer}, maxToolCallsPerStep: {type: integer}, runTimeoutSeconds: {type: integer}, confirmationTimeoutSeconds: {type: integer}, maxTokensPerRun: {type: integer, description: 0 = the tenant policy's default}, maxSubagentDepth: {type: integer, description: 'how deep delegation may nest below a run of this release (default 1, at most 5; ADR-0001 D22)'}}}
@@ -258,6 +258,7 @@ components:
         skillMerge: {type: object, description: 'how skills merge into the effective definition (ADR-0001 D24); defaults append / union / strictest', properties: {instructions: {type: string, enum: [append, prepend, placeholder]}, tools: {type: string, enum: [union, ceiling]}, confirmation: {type: string, enum: [strictest, agent]}}}
         guards: {type: object, description: 'content guards (ADR-0001 D27, D28): input wraps or blocks untrusted tool results and context; output blocks patterns, redacts PII and may consult an external classifier', properties: {input: {type: object, properties: {toolResults: {type: string, enum: [off, wrap, block]}, context: {type: string, enum: [off, wrap, block]}}}, output: {type: object, properties: {patterns: {type: array, items: {type: string}}, redact: {type: array, items: {type: string, enum: [email, phone, card]}}, classifier: {type: string}, onError: {type: string, enum: [allow, block]}, strict: {type: boolean}}}}}
         context: {type: object, description: 'context from the CMI at run creation (ADR-0001 D32, contract ContextPolicy): cmi = true resolves a sealed ContextPackage for the caller and appends its items to the run context; onError skip (default) records idp.host/context.skipped, fail refuses the run with 502 CONTEXT_UNAVAILABLE; onStale says what a package found stale at a later step means (continue, refresh, fail = CONTEXT_STALE)', properties: {cmi: {type: boolean}, purpose: {type: string}, maxTokens: {type: integer}, maxItems: {type: integer}, kinds: {type: array, items: {type: string, enum: [memory, knowledge]}}, sources: {type: array, items: {type: string}}, onError: {type: string, enum: [skip, fail]}, onStale: {type: string, enum: [continue, refresh, fail]}}}
+        output: {type: object, description: 'structured output (ADR-0001 D127-D135, contract Output): the answer is one JSON value that conforms to schema, validated by the HOST with the full schema; delivery message (default) or activity (ACTIVITY_SNAPSHOT); no tools by any path, not a sub-agent, no memory; a release is refused (422) when the provider view of the schema passes a limit that a candidate provider declares', required: [format, schema], properties: {format: {type: string, enum: [json]}, schema: {type: object}, delivery: {type: string, enum: [message, activity]}, activityType: {type: string}, maxBytes: {type: integer}, maxDepth: {type: integer}, maxAttempts: {type: integer}}}
         evaluation: {type: object, description: 'the fixed evaluation set (ADR-0001 D26); required releases need a PASSED evaluation before approval', properties: {required: {type: boolean}, cases: {type: array, items: {type: object, required: [name, input, expect], properties: {name: {type: string}, input: {type: string}, expect: {type: object, properties: {contains: {type: array, items: {type: string}}, notContains: {type: array, items: {type: string}}, matches: {type: string}, toolCalled: {type: string}, noToolCall: {type: boolean}, maxSteps: {type: integer}}}}}}}}
         purpose: {type: string, enum: [evaluation], description: 'set on runs the HOST created for an evaluation (ADR-0001 D26)'}
     Policy:
@@ -300,7 +301,7 @@ components:
       description: AG-UI message (developer, system, user, assistant, tool)
       type: object
       required: [id, role]
-      properties: {id: {type: string}, role: {type: string}, content: {type: string}, name: {type: string}, toolCalls: {type: array, items: {type: object}}, toolCallId: {type: string}, error: {type: string}}
+      properties: {id: {type: string}, role: {type: string}, content: {type: string}, name: {type: string}, toolCalls: {type: array, items: {type: object}}, toolCallId: {type: string}, error: {type: string}, kind: {type: string, enum: [activity], description: 'the assistant message that holds an answer delivered as an activity (contract 1.16.0): activityType and the messageId of the ACTIVITY_SNAPSHOT (id) come with it; clients that render history skip it'}, activityType: {type: string}}
     RunAgentInput:
       description: AG-UI RunAgentInput; tools are frontend tools the HOST never executes, state is ignored
       type: object
@@ -309,7 +310,7 @@ components:
     ForwardedProps:
       description: >-
         Caller options (ADR-0001 D19). The idp.host/ keys are the published contract object
-        urn:idp:telos:host:1.15.0#/$defs/RunOptions; keys outside the idp.host/ namespace are kept with
+        urn:idp:telos:host:1.16.0#/$defs/RunOptions; keys outside the idp.host/ namespace are kept with
         the run and ignored; an unknown idp.host/ key is rejected (422).
       type: object
       properties:

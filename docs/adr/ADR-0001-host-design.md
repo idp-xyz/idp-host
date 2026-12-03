@@ -2134,3 +2134,88 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | 非法 UTF-8 | 去掉检查 | 同上 |
 | 按字符计长度 | 按字节 | 同上 |
 | `(none)` 必须恰好相同、前缀不分大小写 | `(none)` 改成不分大小写 | 同上 |
+
+## H1–H3：思考强度、结构化输出与活动事件（D127–D135，契约 1.16.0，迁移 0019）
+
+设计：`docs/adr/host-structured-output-design.md`（平台仓库；第 9 节是设计审查之后的第二版，与前面冲突处以它为准）。以下全部是**决策人委托维护方决定**（2026-12-03）。范围：`ModelProfile.effort`、`Definition.output`、`ACTIVITY_SNAPSHOT`，并修同一批发现的已推送缺陷（网关 `outputSchema` 的编译器会读本地文件）。
+
+**供应商事实（2026-12-03 逐页核对；没有核实到的不写映射）。**
+
+| 页面 | 核实到的 | 用在哪里 |
+|---|---|---|
+| https://api-docs.deepseek.com/guides/json_mode | `response_format` 为 `{"type":"json_object"}`；提示词里必须含 "json" 一词；页面没有 `json_schema`、`strict` | 模式 `json_object`；`SchemaPrompt` 的第一句含 JSON，并附 schema 的说明 |
+| https://api-docs.deepseek.com/guides/thinking_mode | `thinking: {type: enabled\|disabled}`，缺省思考开启；`reasoning_effort` 为 low、high、max（minimal 记为 low，medium、xhigh 记为 high）；请求带 `tools` 时 `reasoning_content` 必须在之后每个请求里原样传回，否则 400；不带 `tools` 时被忽略 | 只用来写示例片段；决定了第 9.1 节"思考强度只用于不带工具的发布件" |
+| https://api-docs.deepseek.com/api/create-chat-completion | `reasoning_effort` 取值 none、low、high、max（`none` 关思考）；`thinking` 给出时优先于 `reasoning_effort`；`usage.completion_tokens_details.reasoning_tokens`；`strict` 只用于工具调用（Beta），`response_format` 只有 `json_object` | `ReasoningTokens` 的来源（OpenAI 兼容）；DeepSeek 只能配 `json_object` |
+| llama.cpp 服务端 README | **没有核实到**：raw.githubusercontent.com 与 jsdelivr 连不上；github.com 的页面只显示被截断的内容，里面只有 `/completion` 的 `json_schema`（"Set a JSON schema for grammar-based sampling"），看不到 `response_format`、`chat_template_kwargs`、嵌套 `$ref` 的限制 | HOST 代码里**没有**任何 llama.cpp 的参数名：`chat_template_kwargs` 一类全部是运维写在配置里的片段（本批的示例只是示例）；`inlineRefs` 是运维按他的服务端声明的开关 |
+| OpenAI 对话补全（platform.openai.com 的 API 参考与结构化输出指南） | **没有核实到**：403 | `response_format: {type: json_schema, json_schema: {name, schema, strict}}` 是 OpenAI SDK 的形状，**未按文档核对**，所以缺省模式是 `none`，运维明确配置了才用；`reasoning_effort` 的取值由运维的片段给出（旧开关 `reasoningEffort: true` 沿用 D63-2 已有的 low、medium、high，`off` 发 `none`，DeepSeek 页面核对了 `none`） |
+| Anthropic `usage.output_tokens_details.thinking_tokens`（platform.claude.com） | **没有核实到**：400、连不上 | 没有实现，Anthropic 的 `ReasoningTokens` 恒为 0（补全 token 照旧包含思考） |
+| Gemini `thoughtsTokenCount`（ai.google.dev） | **没有核实到**：代理拒绝 | 适配器本来就读这个字段（D54 之前），只是把它同时记进 `ReasoningTokens`；补全数的算法没有改 |
+
+**待办（延后）：** (1) Anthropic 与 Gemini 的原生结构化模式（`output_config.format`、`responseJsonSchema`）：等它们真配上、并核对文档之后再做；现在它们和 harness-worker 一样是 `none`（提示词里附 schema，HOST 校验）。(2) **思考状态在工具调用里的回传**（`reasoning_content`、`thoughtSignature`、Anthropic 的思考块）：适配器现在丢掉它们，带工具时第二步会 400；接 DeepSeek（默认思考的模型，上表第二行）之前必须先做。(3) `ACTIVITY_DELTA`；H4 的处理器本身（本批只留了接口）；A2A 的 DataPart。(4) llama.cpp、OpenAI、Anthropic、Gemini 的页面核实：页面能访问之后补上表。
+
+| # | 决定 | 依据 |
+|---|---|---|
+| D127 | **思考强度。** `ModelProfile.effort`（`off`、`low`、`medium`、`high`，不填是供应商缺省）只在发布件里；运行请求、`RunOptions`、成员与 `forwardedProps` 都设不了（`idp.host/effort` 是未知的 `idp.host/` 键，422）。**只有不带工具的发布件可以填**（`tools.allow`、技能的工具、`context.tools`、子 agent 都算工具），否则编译拒绝。每个模型要发什么由部署配置给出：`providers[].models[]` 的 `match`（`path.Match`，第一条匹配的生效）、`effort.<档位>`（请求片段，深合并进请求体；顶层键 `model`、`messages`、`input`、`contents`、`system`、`systemInstruction`、`tools`、`tool_choice`、`toolConfig`、`stream`、`response_format` 不能出现，启动失败）、`effortFallback`（`nearest`，缺省：没配的档位取最近的已配档位，同样近取思考少的；`none`：不发）、`dropParams`（带着片段时不发的顶层参数，例如会和思考冲突的 `temperature`）。三个适配器都按这份配置合并（OpenAI 兼容、Anthropic、Gemini）；HOST 代码里没有任何供应商的参数名。旧的 `reasoningEffort: true` 等于四档的 `reasoning_effort`（`off` 发 `none`）；它和 `effort` 并用启动失败。`model.usage` 事件新增 `reasoningTokens`（有就写）、`effortRequested`、`effortApplied`（实际发出的档位，没发则空）。**问题改写（D66）改为请求 `off`**：用 `chat_template_kwargs` 的服务端上 `low` 等于开思考，128 个 token 的上限会耗在思考上。设计第 3 节的 `style` 枚举、Anthropic 预算截断、`temperature` 的自动省略都取消，由运维的片段和 `dropParams` 表达。 | 设计 §9.1、§9.2 |
+| D128 | **结构化输出的 schema 与加载器。** `Definition.output = {format: json, schema, delivery, activityType, maxBytes, maxDepth, maxAttempts}`。schema 是 JSON Schema 2020-12 的可移植封闭子集（契约 `Output` 列出）：关键字白名单；根是 `object`；每个 `type` 含 `object` 的子 schema `additionalProperties: false` 且 `required` 恰好列出全部 `properties`；每个子 schema 要有 `type`、`$ref`、`anyOf`、`enum`、`const` 之一（`{}` 与 `true` 拒绝，否则绕过封闭规则）；`$ref` 只能是 `#/$defs/<名>` 且已定义，`$defs` 只在根；不许 `$ref` 成环；任一路径上 `anyOf` 分支数的乘积至多 256；序列化至多 64 KiB、嵌套至多 32 层、`$defs` 至多 64 个、`enum` 至多 256 项、`pattern` 至多 512 字节且要同时能被 RE2 与 ECMAScript（`regexp2`）编译；根的 `$schema` 只能是 2020-12，`$id` 编译前去掉；`maxBytes` 缺省 64 KiB、至多 256 KiB，`maxDepth` 缺省 32、至多 64。**schema 的键序要保存**（供应商按它生成字段）：`canonical.CanonicalKeep` 对路径 `definition.output.schema` 只压缩不排序，摘要也含键序；草稿列 `agents.definition` 由 jsonb 改为 json（迁移 0019，jsonb 会重排键）。规则的正反向量在 `internal/structout/testdata/vectors.json`（以后 idp-eii 也用）；idp-eii 的 `ComponentGraphSchema`（11 KiB，复制自 idp-eii `catalog/component-graph.schema.json`，提交 e84603e）与 `binding.SchemaFor` 的输出（11 KiB，评审给的那份）都通过规则。**已推送缺陷的修复：** 编译器用 `UseLoader` 拒绝一切 URL（`file://` 的 `$ref`、`$schema`、`$id` 基址加相对 `$ref` 以前都会读本地文件；实测 `$schema: file://…` 被当作元模式加载），`internal/run/structured.go` 的网关 `outputSchema` 同走 `structout.SafeCompile`，并做同样的静态检查（无 `$ref` 环；`anyOf`、`oneOf` 的乘积至多 256）；不过的视同没有 schema，退回文字内容，事件 `idp.host/citations.numbered` 的 `structure` 为 `schema_unreadable`。评审给的 647 字节递归 `anyOf` schema 在两条路径上都在编译时被拒。没有 `$id` 基址的相对 `$ref`（如 `"secret.json"`）被编译器解析成文档自身，不读任何东西（发布件规则仍拒绝）。 | 设计 §2、§9.4 |
+| D129 | **供应商映射、供应商视图与编译检查。** 只有 OpenAI 兼容适配器约束输出：`providers[].structuredOutput`（可被 `models[].structuredOutput` 覆盖）的 `mode` 为 `none`（缺省：schema 的说明进提示词）、`json_object`（`response_format: {"type":"json_object"}`，提示词含 JSON 与 schema 的说明；DeepSeek 只能用它）、`json_schema`（`response_format: {type: json_schema, json_schema: {name: "answer", schema: <供应商视图>, strict}}`，不再往提示词里附 schema）。Anthropic、Gemini、harness-worker 一律只在提示词里附说明，配 `json_object` 或 `json_schema` 启动失败。**供应商视图**：去掉根 `$id`，去掉配置里 `drop` 的关键字（只去关键字，不去叫这个名字的属性），`inlineRefs` 时展开 `$ref` 并去掉 `$defs`，**保留 `description` 和字段顺序**；HOST 校验始终用完整 schema。**编译与批准时**，对每个候选（首选、后备、路由候选）算出视图，按该供应商声明的 `limits`（深度、属性总数、`enum` 总数、字节数）检查，不过就 422 并写明 `provider/model` 与哪条上限；成功时创建发布件的响应带 `outputViews`（每个候选的模式与被去掉的关键字）。配置在两次之间变了，批准时再查一次。 | 设计 §3、§9.3 |
+| D130 | **解析一次、交付重新编码的字节。** `structout.Parse`：先查字节上限，再 `utf8.Valid`；自己的严格解析器：一个 JSON 值，其后只有空白；无 BOM、无重复键、无 NaN 与 Infinity、无孤立代理项、字符串里无 U+0000、无控制字符、嵌套不超过 `maxDepth`；整数值在 ±2^53 之内的写成整数字面量（`5.0`、`5e0` 都是 `5`），超出一律拒绝；不做宽容提取（代码块、前后有文字都不合格）。同一次解析得到的树做校验与护栏，同时写出重新编码的字节，**交付与存储都只用这些字节**。护栏（`guards.output`）检查原文、每个解码后的字符串（键与值），以及字符串值用 `\n` 连起来的文本；命中 `patterns` 或 `redact` 都**拦下**（`GUARD_BLOCKED`，不改写，因为改写会破坏 JSON）；分类器照常对重新编码的字节运行。护栏命中不是 `output.invalid`：它与非结构化答复一样结束运行，不换候选。 | 设计 §4、§9.5 |
+| D131 | **不合格的处理。** 一次调用的答复不合格（被输出上限截断；带了工具调用；超出 `maxBytes`；解析不过；schema 不过）：不向外发任何内容，发 `CUSTOM idp.host/output.invalid {step, attempt, provider, model, stage, instanceLocation?, keywordLocation?}`——`stage` 为 `truncated`、`tool_call`、`size`、`parse`、`schema`，位置是 v6 的 `instanceLocation` 与 `keywordLocation`，**没有模型的输出，也没有校验器的消息**（那里会引用实例值）。然后至多再换一个候选：`output.maxAttempts`（缺省 2，至多 2）是总共的调用次数；换之前用 `BudgetLeft`（租户当天的额度与运行自己的上限，减去这些尝试已用、还没入账的 token）重新检查预算，不够就不再试。**各次尝试的用量相加**，记进这一步的 `run_steps`、额度、`model.usage` 事件与 `RunFinished` 之前的步骤记录；**不调用 `Router.Observe`**（否则一个成员就能扭曲整个租户的路由）。被输出上限截断的答复在解析之前就判不合格，也不走 D60 的同候选重试。都不合格：`RUN_ERROR`，`code: OUTPUT_INVALID`。结构化 agent 的流式外发整个关掉（行为等同 `guards.output.strict`），D45"已经收到文字就不能换候选"改按"有没有外发过内容"判断，所以不合格的答复可以换候选。 | 设计 §4.5、§9.6 |
+| D132 | **结构化 agent 没有工具。** 带 `output` 的发布件在编译时拒绝：`tools.allow`（含技能的）、`context.tools`、子 agent、带按需资源的技能（`resource__read`）。创建运行时 422：`RunAgentInput.tools`（前端工具）、`idp.host/toolExecution: caller`。运行时第二道防线：这样的定义即使到了 harness，也清空工具、知识工具、子 agent、资源，一步完成。模型返回了工具调用，判为 `output.invalid`（`tool_call`）。思考强度同样只给不带工具的发布件（D127）。 | 设计 §9.1、§9.6 |
+| D133 | **活动事件与线程消息。** `delivery: message`：答复是一条 JSON 文本的助手消息（`TEXT_MESSAGE_START`、一个 `CONTENT`、`END`），线程里存同样的文本。`delivery: activity`：发 `ACTIVITY_SNAPSHOT {type, messageId: "act_<runId>", activityType, content, replace: true}`（不发 `TEXT_MESSAGE_*`；`activityType` 只来自发布件，`messageId` 由 HOST 生成，模型输出里同名的字段没有作用；`idp.*` 与 `a2ui-surface` 保留，正则 `^[a-z][a-z0-9-]*(\.[a-z0-9-]+)*(/[a-z0-9-]+)*$`，至多 128 字符；一次运行至多一个活动，内容不超过 `maxBytes`，所以不超过 256 KiB），线程里存一条助手消息：`kind: "activity"`、`activityType`、`id` 同 `messageId`、`content` 是同一段 JSON 文本；`GET /v1/threads/{id}/messages` 照常返回它，Workspace 的历史视图跳过它。调用方给的消息里的 `kind`、`activityType` 一律清掉。消息与活动事件在同一个事务里写；它们在 `thread_messages` 与 `run_events` 里，H6 的会话删除与主体擦除照常覆盖（集成测试：删除之后两者都查不到）。**H4 的处理器接口** `harness.OutputProcessor.Process(ctx, ProcessInput{ThreadID, RunID, ActivityType, Output})`：只返回事件，附在 `ACTIVITY_SNAPSHOT` 之后同一事务写入，不能写线程消息；线程里的内容（HOST 校验并重新编码的模型输出）在它运行之前就已定下，所以绑定之后的业务数据进不了线程（D63-11）。带 `output` 的发布件不做 D33 记忆：不把 JSON 交给 CMI，不抽取事实。**已知：** `run_events.payload` 是 jsonb，事件里 `content` 这个对象的键序是 jsonb 的（短键在前），值与线程里的字符串一致；线程消息的 `content` 是字符串，保持模型的键序。 | 设计 §5、§9.7 |
+| D134 | **不能作子 agent，不走 A2A 的活动。** 编译一个引用结构化 agent 的子 agent 的发布件时 409（按子 agent 将解析到的发布件的文档判断）。经 A2A 调用：`delivery: activity` 的 422，`delivery: message` 的返回那段 JSON 文本。 | 设计 §9.7 |
+| D135 | **供应商的数据边界与运行手册要点。** schema 是管理员配置，会发给模型供应商（D44）：不要把业务数据写进 `enum`、`const`、`description`（A14）。信息级日志不记 schema 与答复；`output.invalid` 只有阶段与位置（A15）。`structuredOutput` 与 `effort` 的片段是运维的话：他对着自己服务端的文档核对，HOST 不替他写参数名。`limits` 是供应商声明的上限，不是探测出来的。 | 设计 A14、A15 |
+
+**攻击测试（先写，跑红，再实现）。** A1：`TestA1NothingIsFetchedOrRead`、`TestAGatewaySchemaThatReferencesAFileOrAnAddressIsTreatedAsAbsent`（`http`、`file`、`urn`、`$schema: file://`、`$id` 为 `file://` 基址加相对 `$ref`；服务端计数为 0）；A2：`TestA2EveryLimitHasItsRefusal`、`TestSharedVectorsGoodCompileAndBadAreRefused`；A3：`TestA3OutputBombs`、`TestTheReleasesMaxBytesAndMaxDepthBoundTheAnswer`；A4：`TestA4StrictParse`；A5、A6、A15、A22：`TestA5A6A15A22AnAnswerThatDoesNotHoldIsNeverSentAndEndsAsOutputInvalid`、`TestS1AnAnswerThatDoesNotHoldEndsAsOutputInvalidWithNoContentEvent`；A7：`TestA7AnEscapedForbiddenWordIsBlocked`；A8：`TestA8ARedactionPatternBlocksAndDoesNotRewrite`；A9：`TestA9TheModelCannotNameTheActivityOrItsId`、`TestOutputRules`、`TestACallerCannotMarkAMessageAsAnActivity`；A10：由 `maxBytes` 与一次一个活动的结构保证；A11：`TestAStructuredAgentRefusesToolsEffortOptionsAndAnActivityOverA2A`（`idp.host/effort` 422，调用方自己的 `effort` 键不被读，供应商请求里没有）、`TestA16AStructuredReleaseHasNoToolsByAnyPath`；A12：三个适配器的黄金请求体测试（`golden_test.go`：每档片段、`nearest`、`none`、`dropParams`、旧开关、四种结构化模式、供应商视图）；A13：`TestS1StructuredAnswerAsAnActivityReplaysAndItsThreadMessageIsMarked`；A16、A21：`TestA21ToolCallsAndTruncationAreInvalidAndNoToolIsOffered`、`TestAStructuredAgentIsRunWithoutToolsEvenIfItsDefinitionHasThem`、API 的 422；A18：`TestA18TheRecursiveAnyOfSchemaIsRefusedOnBothPaths`、`TestAGatewaySchemaThatCouldRunAwayIsTreatedAsAbsent`；A19：`TestA19ReencodedBytes`、`TestA19ANulInAStringEndsTheRunAfterTheCandidates`；A20：`TestA20TheStepRecordsTheSumOfTheAttemptsAndAFallbackThatHoldsCompletes`、`TestA20MaxAttemptsAndTheRemainingBudgetBoundTheAttempts`；A23：`TestA23AStructuredAgentIsNotRemembered`；A24：向量里的 `{}`、`true`、`items: true`。A14 是文档（D135）；A17 是 Workspace 的测试，不在本仓库。
+
+**移除行（D127–D134）——每一行都跑过：拿掉控制，指定的测试变红，再恢复。**
+
+| 行为 | 移除 | 测试（变红的） |
+|---|---|---|
+| 加载器拒绝一切 URL | 去掉 `UseLoader(denyLoader{})` | `TestA1NothingIsFetchedOrRead`、`TestAGatewaySchemaThatReferencesAFileOrAnAddressIsTreatedAsAbsent` |
+| 发布件 schema 的环与 `anyOf` 乘积 | `Compile` 不调 `analyze` | `TestA18…`、`TestA2EveryLimitHasItsRefusal`、`TestSharedVectors…` |
+| 网关 schema 的环与乘积 | `SafeCompile` 不调 `analyze` | `TestA18…`、`TestAGatewaySchemaThatCouldRunAwayIsTreatedAsAbsent`、`TestSafeCompileRefuses…` |
+| `{}` 与 `true` 被拒 | 去掉"需要 type/$ref/anyOf/enum/const"的检查 | `TestSharedVectorsGoodCompileAndBadAreRefused` |
+| 对象必须封闭 | 不查 `additionalProperties: false` | 同上 |
+| 重复键 | 去掉检查 | `TestA4StrictParse` |
+| U+0000 与孤立代理项 | 去掉 U+0000 检查 | `TestA4StrictParse` |
+| 答复后多余内容 | 去掉检查 | `TestA4StrictParse` |
+| 嵌套深度 | 去掉检查 | `TestA3OutputBombs` |
+| 交付的是重新编码的字节 | 数字按原文写出 | `TestA19ReencodedBytes` |
+| 供应商视图去掉关键字 | 不去 | `TestProviderView`、`TestGoldenStructuredModeJSONSchemaSendsTheProviderViewInTheReleasesOrder` |
+| 供应商视图展开 `$ref` | 不展开 | `TestProviderView` |
+| `a2ui-surface` 保留 | 去掉 | `TestOutputRules` |
+| `idp.*` 保留 | 去掉 | `TestOutputRules`、`TestAStructuredDefinitionIsValidAndGetsItsDefaults` |
+| 带 `output` 的草稿没有工具 | 去掉 | `TestA16AStructuredReleaseHasNoToolsByAnyPath` |
+| 技能的工具与按需资源 | 去掉 `validateToolFree` | 同上 |
+| 思考强度只给不带工具的发布件 | 去掉 | 同上 |
+| schema 的键序保存在发布件与摘要里 | `Canonical` 不保序 | `TestTheSchemaKeepsItsKeyOrderInTheSealedReleaseAndTheDigestCoversIt` |
+| 草稿的键序 | 迁移 0019 改回 jsonb | `TestTheReleaseKeepsTheSchemasKeyOrderAndTheCompileChecksEachCandidate` |
+| 结构化 agent 不流式外发 | 去掉 `strict` 的并入 | `TestA5A6A15A22…`、`TestAStructuredAnswerIsDeliveredAsOneMessage…`、`TestAStructuredAnswerDeliveredAsAnActivity` |
+| 不合格的答复不通知路由器 | 补一次 `Observe` | `TestA5A6A15A22…`、`TestA20TheStep…` |
+| 各次尝试的用量相加 | 去掉累加 | `TestA20TheStep…`、`TestA20MaxAttempts…` |
+| 剩余预算不够不再试 | `budgetAllows` 恒真 | `TestA20MaxAttemptsAndTheRemainingBudgetBoundTheAttempts` |
+| `maxAttempts` | 去掉判断 | 同上 |
+| 运行时清空工具 | 去掉 Run 里的分支 | `TestAStructuredAgentIsRunWithoutToolsEvenIfItsDefinitionHasThem` |
+| 前端工具不提供 | 去掉 `prepareTools` 里的判断 | `TestA21ToolCallsAndTruncationAreInvalidAndNoToolIsOffered` |
+| 工具调用判不合格 | 去掉 | 同上 |
+| 截断先于解析判不合格 | 去掉 | 同上 |
+| 解码后的字符串被护栏检查（A7） | 只查原文 | `TestA7AnEscapedForbiddenWordIsBlocked` |
+| 字符串连起来被护栏检查 | 只查单个字符串 | 同上 |
+| redact 命中时拦下而不改写（A8） | 去掉 | `TestA8ARedactionPatternBlocksAndDoesNotRewrite` |
+| 不做 D33 记忆（A23） | 去掉 | `TestA23AStructuredAgentIsNotRemembered` |
+| `messageId` 由 HOST 生成（A9） | 用裸 run id | `TestAStructuredAnswerDeliveredAsAnActivity`、`TestA9…` |
+| 调用方的 `kind` 被清掉 | 去掉 | `TestACallerCannotMarkAMessageAsAnActivity` |
+| 处理器的事件附在活动之后 | 丢掉 | `TestTheProcessorGetsTheValidatedAnswer…` |
+| 发布件的 `effort` 随请求发出 | 去掉 | `TestTheReleasesEffortIsRequestedAndReportedInUsage` |
+| 问题改写要 `off` | 改回 `low` | `TestTheRewriteIsOneGovernedLowEffortCall…` |
+| 片段不能设保留键 | 去掉检查 | `TestTheEffortAndStructuredSettingsAreValidated` |
+| `dropParams` 随片段 | 去掉 | `TestGoldenEffortOfAThinkingByDefaultModelDropsItsTemperature` |
+| 没配的档位取最近的 | 去掉 | `TestGoldenEffortFragmentsOfAChatTemplateModel`、`TestAModelEntryGivesTheEffort…` |
+| 编译时检查每个候选的上限 | 去掉 | `TestTheReleaseKeepsTheSchemasKeyOrderAndTheCompileChecksEachCandidate` |
+| 批准时再查 | 传 `nil` 配置 | 同上 |
+| 不能作子 agent | 去掉 | 同上 |
+| 前端工具与 `toolExecution: caller` 的 422 | 去掉 | `TestAStructuredAgentRefusesToolsEffortOptionsAndAnActivityOverA2A` |
+| A2A 的活动 422 | 去掉 | 同上 |
+| 会话删除覆盖活动消息 | `DELETE` 排除 `kind` 非空的消息 | `TestS1StructuredAnswerAsAnActivityReplaysAndItsThreadMessageIsMarked` |
+
+**平台与 Workspace 要改的：** Workspace 的归约器要把 `ACTIVITY_SNAPSHOT` 当未知事件忽略（现状就是，A17 要补一条单元测试），历史视图要跳过 `kind: activity` 的消息（带测试）；平台验收的 S1 用 `tests/fixtures/fakemodel` 的 `Bodies()` 看供应商收到的请求。`output.invalid` 与 `OUTPUT_INVALID` 的文案可以给成员看，但不会带答复的任何内容。

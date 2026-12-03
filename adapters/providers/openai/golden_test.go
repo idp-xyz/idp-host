@@ -1,6 +1,6 @@
 package openai
 
-// Golden request bodies of the OpenAI-compatible adapter for the thinking effort and the structured answer (ADR-0001 D126, D129). What the
+// Golden request bodies of the OpenAI-compatible adapter for the thinking effort and the structured answer (ADR-0001 D127, D129). What the
 // fragments contain is the operator's word (a model server's own parameter names); what the adapter owns is where they go, which fields a
 // fragment may not touch, and the response_format of each structured mode.
 

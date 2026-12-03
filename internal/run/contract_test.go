@@ -32,7 +32,7 @@ var update = flag.Bool("update", false, "regenerate api/contracts/examples.json 
 
 const (
 	contractDir = "../../api/contracts"
-	contractID  = "urn:idp:telos:host:1.15.0"
+	contractID  = "urn:idp:telos:host:1.16.0"
 )
 
 type noLoader struct{}
@@ -147,6 +147,15 @@ func exampleDocuments() (full, minimal *agent.Document) {
 	return full, minimal
 }
 
+// exampleStructured is a release whose answer is structured output (1.16.0, D128): no tools, a thinking effort, delivered as an activity.
+func exampleStructured() *agent.Document {
+	return &agent.Document{SchemaVersion: agent.SchemaVersion, ReleaseID: "5c6d7e8f-5b6d-4c8e-9f01-23456789abd1", TenantID: "1a2b3c4d-0000-4000-8000-000000000001",
+		AgentID: "6a7b8c9d-0000-4000-8000-000000000006", AgentName: "surface-planner", Version: 1, CreatedAt: "2026-12-03T09:00:00Z", CreatedBy: "alice", ApprovedBy: "bob",
+		Definition: agent.Definition{Instructions: "Plan the view the user asked for.", Model: agent.ModelProfile{Provider: "local", Model: "qwen3.8-flash", Effort: agent.EffortLow},
+			Output: &agent.Output{Format: "json", Delivery: agent.DeliverActivity, ActivityType: "example/plan", MaxBytes: 32768,
+				Schema: json.RawMessage(`{"additionalProperties":false,"properties":{"id":{"type":"integer"},"title":{"description":"the heading","type":"string"}},"required":["id","title"],"type":"object"}`)}}}
+}
+
 func exampleRuns(releaseID, digest string) []run.Run {
 	at := time.Date(2026, 11, 3, 13, 0, 0, 0, time.UTC)
 	return []run.Run{
@@ -235,6 +244,11 @@ func buildExamples(t *testing.T) []byte {
 	}
 	add("AgentRelease", json.RawMessage(fullEnv.Document))
 	add("AgentRelease", json.RawMessage(minEnv.Document))
+	structEnv, err := agent.Seal(exampleStructured())
+	if err != nil {
+		t.Fatal(err)
+	}
+	add("AgentRelease", json.RawMessage(structEnv.Document))
 	skillEnv, err := agent.SealSkill(exampleSkill())
 	if err != nil {
 		t.Fatal(err)
@@ -252,7 +266,7 @@ func buildExamples(t *testing.T) []byte {
 	add("Erasure", postgres.Erasure{ID: "0f9a6c2e-5a3b-4f0e-9a52-2f6f7f0a1c11", Status: "pending", RequestedBy: "eraser-1", ApprovedBy: "eraser-2", ReasonDigest: strings.Repeat("ab", 32), Attempts: 1, CreatedAt: at, UpdatedAt: at,
 		Domains: map[string]postgres.Domain{"conversations": {Status: "done", Rows: 14, At: at}, "credentials": {Status: "pending"}}})
 	b, err := json.MarshalIndent(examplesFile{
-		Description: "idp.telos.host 1.15.0 的示例：每一个都是 idp-host 实际产出或原样接受的文档（AgentRelease 经 agent.Seal 密封，AgentRun 是 API 返回的运行记录，RunOptions 经 run.ParseOptions 解析后原样往返）。",
+		Description: "idp.telos.host 1.16.0 的示例：每一个都是 idp-host 实际产出或原样接受的文档（AgentRelease 经 agent.Seal 密封，AgentRun 是 API 返回的运行记录，RunOptions 经 run.ParseOptions 解析后原样往返）。",
 		GeneratedBy: "go test ./internal/run -run TestContract -update",
 		Examples:    out,
 	}, "", "  ")
@@ -367,7 +381,7 @@ func TestContractFieldsMatchGo(t *testing.T) {
 		"SkillRef": agent.SkillRef{}, "SkillDefinition": agent.SkillDefinition{}, "EmbeddedSkill": agent.EmbeddedSkill{}, "SkillRelease": agent.SkillDocument{},
 		"RunOptions": run.Options{}, "SubagentRef": agent.SubagentRef{}, "EmbeddedSubagent": agent.EmbeddedSubagent{}, "SkillMerge": agent.SkillMerge{}, "Resource": agent.Resource{},
 		"Guards": agent.Guards{}, "InputGuard": agent.InputGuard{}, "OutputGuard": agent.OutputGuard{}, "Evaluation": agent.Evaluation{}, "EvalCase": agent.EvalCase{}, "Expectation": agent.Expectation{},
-		"Routing": agent.Routing{}, "Candidate": agent.Candidate{}, "A2ARef": agent.A2ARef{}, "ContextPolicy": agent.ContextPolicy{},
+		"Routing": agent.Routing{}, "Output": agent.Output{}, "Candidate": agent.Candidate{}, "A2ARef": agent.A2ARef{}, "ContextPolicy": agent.ContextPolicy{},
 		"FileAttachment": run.Attachment{}, "FileDelivery": run.Delivery{}, "RunSource": run.WebSource{}, "KnowledgeSource": run.KnowledgeSource{}, "SourceLocator": run.Locator{}, "Erasure": postgres.Erasure{}, "ErasureDomain": postgres.Domain{}}
 	for def, zero := range closed {
 		d, ok := defs[def].(map[string]any)

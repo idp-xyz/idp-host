@@ -77,7 +77,7 @@ type API struct {
 	// of them gets a member credential for the CMI kept with its run and the knowledge tools (D68); with none configured nobody does,
 	// so that a service account that can read every personal base never reaches it through these tools.
 	MemberRoles []string
-	// OutputSettings is what the configuration says about each provider's models (D126, D129): the compile and the activation of a release with
+	// OutputSettings is what the configuration says about each provider's models (D127, D129): the compile and the activation of a release with
 	// structured output hold the provider view of its schema against the limits each candidate declares. nil: no provider declares any.
 	OutputSettings map[string]model.ProviderSettings
 	Log            *slog.Logger

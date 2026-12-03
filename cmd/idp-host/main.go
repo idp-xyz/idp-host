@@ -238,7 +238,7 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 	var providers []model.Provider
 	retry := map[string]model.RetryPolicy{} // D45
 	traceProviders := map[string]bool{}     // D57
-	settings := cfg.ProviderSettings()      // D126, D129: the thinking effort fragments and how each provider is asked for a structured answer
+	settings := cfg.ProviderSettings()      // D127, D129: the thinking effort fragments and how each provider is asked for a structured answer
 	for _, p := range cfg.Providers {
 		retry[p.Name] = p.RetryPolicy()
 		traceProviders[p.Name] = p.PropagatesTrace()

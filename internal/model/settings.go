@@ -1,6 +1,6 @@
 package model
 
-// What the operator says about the models of a provider besides their window and output limit (ADR-0001 D126, D129): the request fragments
+// What the operator says about the models of a provider besides their window and output limit (ADR-0001 D127, D129): the request fragments
 // that set a thinking effort, and what the provider can be asked and told when the answer must be a JSON value of a schema.
 
 import (

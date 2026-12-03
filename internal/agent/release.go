@@ -113,7 +113,7 @@ type Definition struct {
 	Guards       Guards             `json:"guards,omitzero"`     // input and output content guards (D27, D28)
 	Evaluation   Evaluation         `json:"evaluation,omitzero"` // the fixed evaluation set and whether approval needs it (D26)
 	Context      ContextPolicy      `json:"context,omitzero"`    // context from the CMI at run creation (D32)
-	Output       *Output            `json:"output,omitempty"`    // structured output: the answer is one JSON value that conforms to a schema (D127)
+	Output       *Output            `json:"output,omitempty"`    // structured output: the answer is one JSON value that conforms to a schema (D128)
 }
 
 // ContextPolicy asks the HOST to resolve a ContextPackage from the CMI for every run of the release
@@ -202,7 +202,7 @@ type ModelProfile struct {
 	MaxOutputTokens int        `json:"maxOutputTokens,omitempty"`
 	Fallbacks       []ModelRef `json:"fallbacks,omitempty"`
 	Routing         *Routing   `json:"routing,omitempty"`
-	// Effort is how hard the model thinks (D63-2, D126): off, low, medium or high; absent leaves the provider's own default. It is the
+	// Effort is how hard the model thinks (D63-2, D127): off, low, medium or high; absent leaves the provider's own default. It is the
 	// release's alone, and only a release without tools may set it.
 	Effort string `json:"effort,omitempty"`
 }

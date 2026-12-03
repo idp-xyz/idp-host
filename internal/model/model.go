@@ -57,7 +57,7 @@ type Request struct {
 	// provider's own default. An adapter that cannot map it ignores it. Only the OpenAI-compatible adapter maps it so far
 	// (reasoning_effort); the question rewrite of D66 is its only user.
 	Effort string
-	// Output, when set, asks for the answer as one JSON value of the schema (D127): the adapter constrains the provider as far as its
+	// Output, when set, asks for the answer as one JSON value of the schema (D128): the adapter constrains the provider as far as its
 	// configuration says, and describes the schema in the prompt where it does not. The HOST validates whatever comes back.
 	Output *StructuredRequest
 	// Watch, when set, is told by the adapter when the request was sent and when the answer first produced output (D54).

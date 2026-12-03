@@ -43,7 +43,7 @@ type Config struct {
 	// ReasoningEffort declares that the models of this provider take the reasoning_effort field (D63-2: OpenAI's reasoning models,
 	// DeepSeek's none/low/high/max). Without it the field is never sent: a model that does not know it may refuse the request.
 	ReasoningEffort bool
-	// Settings is what the operator says about the models' thinking effort and structured answers (D126, D129).
+	// Settings is what the operator says about the models' thinking effort and structured answers (D127, D129).
 	Settings model.ProviderSettings
 	// AllowPlainHTTP permits http:// to non-loopback hosts (development only).
 	AllowPlainHTTP bool
@@ -206,7 +206,7 @@ func (p *Provider) build(req model.Request, stream bool) (map[string]any, string
 	if responseFormat != nil {
 		b["response_format"] = responseFormat
 	}
-	applied := p.cfg.Settings.ApplyEffort(b, req.Model, req.Effort) // D126: the operator's fragment for the model, the effort of the release
+	applied := p.cfg.Settings.ApplyEffort(b, req.Model, req.Effort) // D127: the operator's fragment for the model, the effort of the release
 	if stream && p.cfg.UsageInStream {
 		b["stream_options"] = map[string]any{"include_usage": true}
 	}

@@ -105,7 +105,7 @@ var allowedKeywords = map[string]bool{"type": true, "properties": true, "require
 
 var types = map[string]bool{"object": true, "array": true, "string": true, "number": true, "integer": true, "boolean": true, "null": true}
 
-// Compile checks a release's output schema against the rules of ADR-0001 D127 (as revised by D128) and compiles it. The error says which
+// Compile checks a release's output schema against the rules of ADR-0001 D128 and compiles it. The error says which
 // rule, never more than the schema itself says.
 func Compile(raw json.RawMessage) (*Schema, error) {
 	if len(raw) > MaxSchemaBytes {

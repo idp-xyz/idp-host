@@ -234,7 +234,7 @@ type Model struct {
 	// Match is a pattern (path.Match syntax) over the model names this entry's effort and structuredOutput settings are for; the first entry
 	// that matches a model is its own. Default: Name. An entry may have Match and no Name: then it has no window and no limits of its own.
 	Match string `yaml:"match"`
-	// Effort is the request fragment of each thinking effort (off, low, medium, high), deep-merged into the request body (D126): what it
+	// Effort is the request fragment of each thinking effort (off, low, medium, high), deep-merged into the request body (D127): what it
 	// contains is the model server's own parameter. EffortFallback says what an unlisted level gets: nearest (default) or none.
 	// DropParams are the top-level parameters not sent when a fragment is.
 	Effort           map[string]map[string]any `yaml:"effort"`
