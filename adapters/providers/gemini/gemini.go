@@ -18,6 +18,7 @@ import (
 	"idp-host/internal/agui"
 	"idp-host/internal/model"
 	"idp-host/internal/observability"
+	"idp-host/internal/structout"
 )
 
 // Config of one Gemini-style provider.
@@ -33,6 +34,9 @@ type Config struct {
 	IdleTimeout time.Duration
 	// MaxStreamBytes bounds the bytes of one streamed answer; zero means model.MaxResponse. Tests inject a small one.
 	MaxStreamBytes int
+	// Settings is what the operator says about the models' thinking effort (request fragments, D126). A structured answer is asked for in the
+	// prompt only (D129): the native mode is not used yet.
+	Settings model.ProviderSettings
 }
 
 // Provider implements model.Provider.
@@ -84,6 +88,12 @@ func (p *Provider) body(req model.Request) (map[string]any, error) {
 	// Gemini has no tool call ids: the function name travels with the response, so we remember it
 	callNames := map[string]string{}
 	system := req.Instructions
+	if req.Output != nil { // D129: asked for in the prompt only; the native mode (responseJsonSchema) is not used yet
+		if system != "" {
+			system += "\n\n"
+		}
+		system += structout.SchemaPrompt(req.Output.Schema)
+	}
 	for _, m := range req.Messages {
 		switch m.Role {
 		case agui.RoleDeveloper, agui.RoleSystem:
@@ -190,6 +200,7 @@ func (p *Provider) Complete(ctx context.Context, req model.Request, onDelta func
 	if err != nil {
 		return nil, &model.Error{Code: "schema"}
 	}
+	applied := p.cfg.Settings.ApplyEffort(body, req.Model, req.Effort)
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
@@ -248,7 +259,8 @@ func (p *Provider) Complete(ctx context.Context, req model.Request, onDelta func
 		if c.UsageMetadata != nil {
 			// promptTokenCount is the whole prompt, the cached content included: cachedContentTokenCount is a share of it (the
 			// usageMetadata documentation), so nothing is added back (D54)
-			usage = model.Usage{PromptTokens: c.UsageMetadata.PromptTokenCount, CompletionTokens: c.UsageMetadata.CandidatesTokenCount + c.UsageMetadata.ThoughtsTokenCount, CachedTokens: c.UsageMetadata.CachedContentTokenCount}
+			usage = model.Usage{PromptTokens: c.UsageMetadata.PromptTokenCount, CompletionTokens: c.UsageMetadata.CandidatesTokenCount + c.UsageMetadata.ThoughtsTokenCount, CachedTokens: c.UsageMetadata.CachedContentTokenCount,
+				ReasoningTokens: c.UsageMetadata.ThoughtsTokenCount}
 		}
 		for _, cand := range c.Candidates {
 			if cand.FinishReason != "" {
@@ -319,5 +331,6 @@ func (p *Provider) Complete(ctx context.Context, req model.Request, onDelta func
 	case finish == "STOP":
 		stop = model.StopEnd
 	}
+	usage.EffortRequested, usage.EffortApplied = req.Effort, applied
 	return &model.Response{Message: msg, StopReason: stop, Usage: usage, Reasoning: reasoning.String()}, nil
 }

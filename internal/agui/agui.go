@@ -37,7 +37,15 @@ type Message struct {
 	ToolCalls  []ToolCall `json:"toolCalls,omitempty"`
 	ToolCallID string     `json:"toolCallId,omitempty"`
 	Error      string     `json:"error,omitempty"`
+	// Kind is "activity" for the assistant message that holds the answer of an agent whose answer is delivered as an activity (ADR-0001 D133):
+	// its content is the validated JSON text, ActivityType the type the release named, and ID the messageId of the ACTIVITY_SNAPSHOT. Only
+	// the HOST sets them; a message a caller supplies has them cleared.
+	Kind         string `json:"kind,omitempty"`
+	ActivityType string `json:"activityType,omitempty"`
 }
+
+// KindActivity is the Kind of the thread message of an activity.
+const KindActivity = "activity"
 
 // ToolCall is a function call the assistant requested.
 type ToolCall struct {
@@ -79,13 +87,15 @@ type RunAgentInput struct {
 }
 
 type rawMessage struct {
-	ID         string          `json:"id"`
-	Role       string          `json:"role"`
-	Content    json.RawMessage `json:"content"`
-	Name       string          `json:"name"`
-	ToolCalls  []ToolCall      `json:"toolCalls"`
-	ToolCallID string          `json:"toolCallId"`
-	Error      string          `json:"error"`
+	ID           string          `json:"id"`
+	Role         string          `json:"role"`
+	Content      json.RawMessage `json:"content"`
+	Name         string          `json:"name"`
+	ToolCalls    []ToolCall      `json:"toolCalls"`
+	ToolCallID   string          `json:"toolCallId"`
+	Error        string          `json:"error"`
+	Kind         string          `json:"kind"`
+	ActivityType string          `json:"activityType"`
 }
 
 // UnmarshalJSON accepts string content or an array of text content parts.
@@ -98,7 +108,7 @@ func (m *Message) UnmarshalJSON(b []byte) error {
 	if err != nil {
 		return err
 	}
-	*m = Message{ID: r.ID, Role: r.Role, Content: content, Name: r.Name, ToolCalls: r.ToolCalls, ToolCallID: r.ToolCallID, Error: r.Error}
+	*m = Message{ID: r.ID, Role: r.Role, Content: content, Name: r.Name, ToolCalls: r.ToolCalls, ToolCallID: r.ToolCallID, Error: r.Error, Kind: r.Kind, ActivityType: r.ActivityType}
 	return nil
 }
 
@@ -133,6 +143,7 @@ func contentText(raw json.RawMessage) (string, error) {
 
 // Validate checks a message as received from a caller.
 func (m *Message) Validate() error {
+	m.Kind, m.ActivityType = "", "" // only the HOST marks a message as an activity
 	if !ValidID(m.ID) {
 		return errors.New("message id is required")
 	}
@@ -222,6 +233,7 @@ const (
 	EventToolCallEnd        = "TOOL_CALL_END"
 	EventToolCallResult     = "TOOL_CALL_RESULT"
 	EventMessagesSnapshot   = "MESSAGES_SNAPSHOT"
+	EventActivitySnapshot   = "ACTIVITY_SNAPSHOT"
 	EventCustom             = "CUSTOM"
 )
 
@@ -318,6 +330,12 @@ func MessagesSnapshot(messages []Message) Event {
 	return event(EventMessagesSnapshot, map[string]any{"messages": messages})
 }
 
+// ActivitySnapshot is the delivery of a structured answer as an activity (ADR-0001 D133): messageId is the HOST's ("act_" and the run), activityType
+// the release's, content the JSON the HOST validated and wrote again, replace always true. ACTIVITY_DELTA is not defined.
+func ActivitySnapshot(messageID, activityType string, content json.RawMessage) Event {
+	return event(EventActivitySnapshot, map[string]any{"messageId": messageID, "activityType": activityType, "content": content, "replace": true})
+}
+
 // Custom is an application event (name is namespaced, e.g. idp.host/confirmation.required).
 func Custom(name string, value any) Event {
 	return event(EventCustom, map[string]any{"name": name, "value": value})
@@ -328,7 +346,10 @@ const (
 	CustomConfirmationRequired = "idp.host/confirmation.required"
 	CustomConfirmationDecided  = "idp.host/confirmation.decided"
 	CustomUsage                = "idp.host/model.usage"
-	CustomToolDenied           = "idp.host/tool.denied"
+	// CustomOutputInvalid: a structured answer did not hold (D131): {step, attempt, provider, model, stage (truncated | tool_call | size | parse |
+	// schema), instanceLocation?, keywordLocation?}. Locations only; never the model's text or a value of it.
+	CustomOutputInvalid = "idp.host/output.invalid"
+	CustomToolDenied    = "idp.host/tool.denied"
 	// CustomToolInterrupted: a tool call was cut short and was either sent again or answered as interrupted (D47).
 	// Payload {toolCallId, tool, resent, reason}; reason is worker_stopped, deadline or canceled.
 	CustomToolInterrupted = "idp.host/tool.interrupted"

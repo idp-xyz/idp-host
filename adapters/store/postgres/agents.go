@@ -10,7 +10,6 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"idp-host/internal/agent"
-	"idp-host/internal/canonical"
 )
 
 // Agent is an agent record with its editable definition.
@@ -220,7 +219,7 @@ func (s *Store) CreateRelease(ctx context.Context, tenant, ref, by string) (*Rel
 		if err := doc.Validate(); err != nil {
 			return fail("INVALID", "%s", err)
 		}
-		raw, err := canonical.Canonical(doc)
+		raw, err := agent.Canonical(doc)
 		if err != nil {
 			return err
 		}
@@ -268,6 +267,13 @@ func resolveSubagents(ctx context.Context, tx pgx.Tx, selfID string, refs []agen
 		}
 		if err != nil {
 			return nil, err
+		}
+		var structured bool // D134: an agent whose answer is structured output cannot be a sub-agent
+		if err := tx.QueryRow(ctx, `SELECT coalesce(document::jsonb #> '{definition,output}', 'null'::jsonb) <> 'null'::jsonb FROM agent_releases WHERE agent_id = $1 AND digest = $2`, other.ID, *digest).Scan(&structured); err != nil {
+			return nil, err
+		}
+		if structured {
+			return nil, fail("CONFLICT", "sub-agent %s answers with structured output and cannot be delegated to", ref.Name)
 		}
 		out = append(out, agent.EmbeddedSubagent{Name: other.Name, AgentID: other.ID, Version: version, Digest: *digest})
 	}

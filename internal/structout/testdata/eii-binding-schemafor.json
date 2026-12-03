@@ -1,0 +1,658 @@
+{
+ "$defs": {
+  "ApprovalPreview": {
+   "additionalProperties": false,
+   "properties": {
+    "action": {
+     "$ref": "#/$defs/reviewAction"
+    },
+    "component": {
+     "const": "ApprovalPreview"
+    },
+    "id": {
+     "$ref": "#/$defs/componentId"
+    },
+    "label": {
+     "$ref": "#/$defs/text"
+    },
+    "rows": {
+     "$ref": "#/$defs/rowsBinding"
+    }
+   },
+   "required": [
+    "id",
+    "component",
+    "label",
+    "rows",
+    "action"
+   ],
+   "type": "object"
+  },
+  "Card": {
+   "additionalProperties": false,
+   "properties": {
+    "children": {
+     "$ref": "#/$defs/ids"
+    },
+    "component": {
+     "const": "Card"
+    },
+    "id": {
+     "$ref": "#/$defs/componentId"
+    },
+    "title": {
+     "$ref": "#/$defs/text"
+    }
+   },
+   "required": [
+    "id",
+    "component",
+    "children",
+    "title"
+   ],
+   "type": "object"
+  },
+  "Column": {
+   "additionalProperties": false,
+   "properties": {
+    "children": {
+     "$ref": "#/$defs/ids"
+    },
+    "component": {
+     "const": "Column"
+    },
+    "id": {
+     "$ref": "#/$defs/componentId"
+    }
+   },
+   "required": [
+    "id",
+    "component",
+    "children"
+   ],
+   "type": "object"
+  },
+  "DataGrid": {
+   "additionalProperties": false,
+   "properties": {
+    "component": {
+     "const": "DataGrid"
+    },
+    "filter": {
+     "$ref": "#/$defs/filter"
+    },
+    "id": {
+     "$ref": "#/$defs/componentId"
+    },
+    "label": {
+     "$ref": "#/$defs/text"
+    },
+    "rows": {
+     "$ref": "#/$defs/rowsBinding"
+    }
+   },
+   "required": [
+    "id",
+    "component",
+    "label",
+    "rows",
+    "filter"
+   ],
+   "type": "object"
+  },
+  "DynamicForm": {
+   "additionalProperties": false,
+   "properties": {
+    "component": {
+     "const": "DynamicForm"
+    },
+    "id": {
+     "$ref": "#/$defs/componentId"
+    },
+    "label": {
+     "$ref": "#/$defs/text"
+    },
+    "value": {
+     "$ref": "#/$defs/targetBinding"
+    }
+   },
+   "required": [
+    "id",
+    "component",
+    "label",
+    "value"
+   ],
+   "type": "object"
+  },
+  "MarginMetric": {
+   "additionalProperties": false,
+   "properties": {
+    "component": {
+     "const": "MarginMetric"
+    },
+    "id": {
+     "$ref": "#/$defs/componentId"
+    },
+    "label": {
+     "$ref": "#/$defs/text"
+    },
+    "value": {
+     "$ref": "#/$defs/percentBinding"
+    }
+   },
+   "required": [
+    "id",
+    "component",
+    "label",
+    "value"
+   ],
+   "type": "object"
+  },
+  "MarginSlider": {
+   "additionalProperties": false,
+   "properties": {
+    "component": {
+     "const": "MarginSlider"
+    },
+    "id": {
+     "$ref": "#/$defs/componentId"
+    },
+    "label": {
+     "$ref": "#/$defs/text"
+    },
+    "value": {
+     "$ref": "#/$defs/targetBinding"
+    }
+   },
+   "required": [
+    "id",
+    "component",
+    "label",
+    "value"
+   ],
+   "type": "object"
+  },
+  "MasterDetail": {
+   "additionalProperties": false,
+   "properties": {
+    "component": {
+     "const": "MasterDetail"
+    },
+    "id": {
+     "$ref": "#/$defs/componentId"
+    },
+    "label": {
+     "$ref": "#/$defs/text"
+    },
+    "rows": {
+     "$ref": "#/$defs/rowsBinding"
+    }
+   },
+   "required": [
+    "id",
+    "component",
+    "label",
+    "rows"
+   ],
+   "type": "object"
+  },
+  "MetricChart": {
+   "additionalProperties": false,
+   "properties": {
+    "component": {
+     "const": "MetricChart"
+    },
+    "id": {
+     "$ref": "#/$defs/componentId"
+    },
+    "label": {
+     "$ref": "#/$defs/text"
+    },
+    "metric": {
+     "$ref": "#/$defs/chartMetric"
+    },
+    "rows": {
+     "$ref": "#/$defs/rowsBinding"
+    }
+   },
+   "required": [
+    "id",
+    "component",
+    "label",
+    "rows",
+    "metric"
+   ],
+   "type": "object"
+  },
+  "MoneyMetric": {
+   "additionalProperties": false,
+   "properties": {
+    "component": {
+     "const": "MoneyMetric"
+    },
+    "id": {
+     "$ref": "#/$defs/componentId"
+    },
+    "label": {
+     "$ref": "#/$defs/text"
+    },
+    "value": {
+     "$ref": "#/$defs/moneyBinding"
+    }
+   },
+   "required": [
+    "id",
+    "component",
+    "label",
+    "value"
+   ],
+   "type": "object"
+  },
+  "PreviewButton": {
+   "additionalProperties": false,
+   "properties": {
+    "action": {
+     "$ref": "#/$defs/previewAction"
+    },
+    "component": {
+     "const": "PreviewButton"
+    },
+    "id": {
+     "$ref": "#/$defs/componentId"
+    },
+    "label": {
+     "$ref": "#/$defs/text"
+    }
+   },
+   "required": [
+    "id",
+    "component",
+    "label",
+    "action"
+   ],
+   "type": "object"
+  },
+  "RevenueChart": {
+   "additionalProperties": false,
+   "properties": {
+    "component": {
+     "const": "RevenueChart"
+    },
+    "id": {
+     "$ref": "#/$defs/componentId"
+    },
+    "label": {
+     "$ref": "#/$defs/text"
+    },
+    "rows": {
+     "$ref": "#/$defs/rowsBinding"
+    }
+   },
+   "required": [
+    "id",
+    "component",
+    "label",
+    "rows"
+   ],
+   "type": "object"
+  },
+  "Row": {
+   "additionalProperties": false,
+   "properties": {
+    "children": {
+     "$ref": "#/$defs/ids"
+    },
+    "component": {
+     "const": "Row"
+    },
+    "id": {
+     "$ref": "#/$defs/componentId"
+    }
+   },
+   "required": [
+    "id",
+    "component",
+    "children"
+   ],
+   "type": "object"
+  },
+  "ShipmentTable": {
+   "additionalProperties": false,
+   "properties": {
+    "component": {
+     "const": "ShipmentTable"
+    },
+    "filter": {
+     "$ref": "#/$defs/filter"
+    },
+    "id": {
+     "$ref": "#/$defs/componentId"
+    },
+    "label": {
+     "$ref": "#/$defs/text"
+    },
+    "rows": {
+     "$ref": "#/$defs/rowsBinding"
+    }
+   },
+   "required": [
+    "id",
+    "component",
+    "label",
+    "rows",
+    "filter"
+   ],
+   "type": "object"
+  },
+  "Text": {
+   "additionalProperties": false,
+   "properties": {
+    "component": {
+     "const": "Text"
+    },
+    "id": {
+     "$ref": "#/$defs/componentId"
+    },
+    "text": {
+     "$ref": "#/$defs/text"
+    }
+   },
+   "required": [
+    "id",
+    "component",
+    "text"
+   ],
+   "type": "object"
+  },
+  "chartMetric": {
+   "enum": [
+    "revenue",
+    "cost",
+    "profit"
+   ],
+   "type": "string"
+  },
+  "componentId": {
+   "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$",
+   "type": "string"
+  },
+  "dataRequest": {
+   "anyOf": [
+    {
+     "$ref": "#/$defs/request_shipment_profit"
+    }
+   ]
+  },
+  "filter": {
+   "enum": [
+    "all",
+    "loss"
+   ],
+   "type": "string"
+  },
+  "ids": {
+   "items": {
+    "$ref": "#/$defs/componentId"
+   },
+   "type": "array"
+  },
+  "moneyBinding": {
+   "additionalProperties": false,
+   "properties": {
+    "@path": {
+     "enum": [
+      "/revenueCents",
+      "/costCents",
+      "/profitCents",
+      "/requiredRevenueCents",
+      "/gapCents"
+     ],
+     "type": "string"
+    }
+   },
+   "required": [
+    "@path"
+   ],
+   "type": "object"
+  },
+  "node": {
+   "anyOf": [
+    {
+     "$ref": "#/$defs/Column"
+    },
+    {
+     "$ref": "#/$defs/Row"
+    },
+    {
+     "$ref": "#/$defs/Card"
+    },
+    {
+     "$ref": "#/$defs/Text"
+    },
+    {
+     "$ref": "#/$defs/MoneyMetric"
+    },
+    {
+     "$ref": "#/$defs/MarginMetric"
+    },
+    {
+     "$ref": "#/$defs/MarginSlider"
+    },
+    {
+     "$ref": "#/$defs/ShipmentTable"
+    },
+    {
+     "$ref": "#/$defs/RevenueChart"
+    },
+    {
+     "$ref": "#/$defs/PreviewButton"
+    },
+    {
+     "$ref": "#/$defs/DataGrid"
+    },
+    {
+     "$ref": "#/$defs/DynamicForm"
+    },
+    {
+     "$ref": "#/$defs/MasterDetail"
+    },
+    {
+     "$ref": "#/$defs/MetricChart"
+    },
+    {
+     "$ref": "#/$defs/ApprovalPreview"
+    }
+   ]
+  },
+  "percentBinding": {
+   "additionalProperties": false,
+   "properties": {
+    "@path": {
+     "enum": [
+      "/marginPct"
+     ],
+     "type": "string"
+    }
+   },
+   "required": [
+    "@path"
+   ],
+   "type": "object"
+  },
+  "previewAction": {
+   "const": "previewTarget",
+   "type": "string"
+  },
+  "request_shipment_profit": {
+   "additionalProperties": false,
+   "properties": {
+    "bind": {
+     "items": {
+      "enum": [
+       "/costCents",
+       "/gapCents",
+       "/marginPct",
+       "/profitCents",
+       "/requiredRevenueCents",
+       "/revenueCents",
+       "/shipments",
+       "/targetPct"
+      ],
+      "type": "string"
+     },
+     "type": "array"
+    },
+    "id": {
+     "$ref": "#/$defs/componentId"
+    },
+    "params": {
+     "additionalProperties": false,
+     "properties": {
+      "jobId": {
+       "anyOf": [
+        {
+         "pattern": "^(?:[A-Za-z0-9_-]{1,64})$",
+         "type": "string"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "limit": {
+       "anyOf": [
+        {
+         "maximum": 200,
+         "minimum": 1,
+         "type": "integer"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "lossOnly": {
+       "anyOf": [
+        {
+         "type": "boolean"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "order": {
+       "anyOf": [
+        {
+         "enum": [
+          "job_id",
+          "profit_asc",
+          "profit_desc",
+          "revenue_desc",
+          "cost_desc"
+         ],
+         "type": "string"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "target": {
+       "anyOf": [
+        {
+         "maximum": 50,
+         "minimum": 0,
+         "type": "integer"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      }
+     },
+     "required": [
+      "jobId",
+      "limit",
+      "lossOnly",
+      "order",
+      "target"
+     ],
+     "type": "object"
+    },
+    "source": {
+     "const": "shipment_profit"
+    }
+   },
+   "required": [
+    "id",
+    "source",
+    "params",
+    "bind"
+   ],
+   "type": "object"
+  },
+  "reviewAction": {
+   "const": "previewReview",
+   "type": "string"
+  },
+  "rowsBinding": {
+   "additionalProperties": false,
+   "properties": {
+    "@path": {
+     "enum": [
+      "/shipments"
+     ],
+     "type": "string"
+    }
+   },
+   "required": [
+    "@path"
+   ],
+   "type": "object"
+  },
+  "targetBinding": {
+   "additionalProperties": false,
+   "properties": {
+    "@path": {
+     "enum": [
+      "/targetPct"
+     ],
+     "type": "string"
+    }
+   },
+   "required": [
+    "@path"
+   ],
+   "type": "object"
+  },
+  "text": {
+   "pattern": "^[\\s\\S]{1,480}$",
+   "type": "string"
+  }
+ },
+ "$id": "https://idp.xyz/eii/catalogs/profit-lab/v2/component-graph",
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "additionalProperties": false,
+ "description": "Generated from catalog/catalog.json (sha256 72da1ef0842a24a29ed688062000911d08913f87fb6113099f901530895d8c4e); edit that file, then run node tools/json_schema.mjs. A flat list of catalog components, with the binding declarations as {\"@path\": ...}. Shapes the output only: the number of nodes and children, unique ids, existing children, one parent, no cycle, a root, depth and text bytes are checked by the EII validator, which stays authoritative. Plus dataRequests: at most 8 requests, each naming one source of the Spec, setting its declared parameters and listing the catalog paths it fills; at most one request per source, unique ids, every path shown by the graph (checked by the EII validator and binder, not by this schema). Values never come back to the model.",
+ "properties": {
+  "components": {
+   "items": {
+    "$ref": "#/$defs/node"
+   },
+   "type": "array"
+  },
+  "dataRequests": {
+   "items": {
+    "$ref": "#/$defs/dataRequest"
+   },
+   "type": "array"
+  }
+ },
+ "required": [
+  "components",
+  "dataRequests"
+ ],
+ "title": "EII component graph with data requests",
+ "type": "object"
+}

@@ -1,0 +1,118 @@
+package harness
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"sync"
+
+	"idp-host/internal/agui"
+	"idp-host/internal/model"
+	"idp-host/internal/run"
+	"idp-host/internal/structout"
+)
+
+// OutputProcessor is the place H4 plugs in (ADR-0001 D133): it is given the answer of an agent that delivers an activity, after HOST validated it,
+// guarded it and wrote it again, and it returns events to be appended after the ACTIVITY_SNAPSHOT. It returns events only: it cannot write a thread
+// message, and what the thread keeps of the run is fixed (the validated model output) before it is called, so that what a processor makes of the
+// answer (a binding of business data, a rendered surface) never enters the conversation the model reads.
+type OutputProcessor interface {
+	Process(ctx context.Context, in ProcessInput) ([]agui.Event, error)
+}
+
+// ProcessInput is what a processor is given.
+type ProcessInput struct {
+	ThreadID, RunID string
+	ActivityType    string
+	Output          json.RawMessage // the validated, re-encoded answer
+}
+
+// budgetReader is the part of a store that can say how many tokens a run may still spend (the tenant's day and the run's cap): the step's
+// own check is made before the call, and a structured answer that does not hold is asked again within the step.
+type budgetReader interface {
+	BudgetLeft(ctx context.Context, c *run.Claim, maxTokensPerRun int64) (left int64, limited bool, err error)
+}
+
+// ActivityMessageID is the id of the activity of a run, and of the thread message that holds its answer: the HOST's, from the run's id.
+func ActivityMessageID(runID string) string { return "act_" + runID }
+
+// outputInvalid ends a step whose attempts at a valid structured answer were all used (D131).
+type outputInvalid struct{}
+
+func (*outputInvalid) Error() string {
+	return "the model's answer did not conform to the output schema"
+}
+
+// spentUsage is what the attempts of one step whose answer did not hold used.
+type spentUsage struct{ PromptTokens, CompletionTokens, ReasoningTokens int }
+
+func (s *spentUsage) add(u model.Usage) {
+	s.PromptTokens += u.PromptTokens
+	s.CompletionTokens += u.CompletionTokens
+	s.ReasoningTokens += u.ReasoningTokens
+}
+
+var answerSchemas sync.Map // schema text -> *structout.Schema
+
+func answerSchema(raw json.RawMessage) (*structout.Schema, error) {
+	if v, ok := answerSchemas.Load(string(raw)); ok {
+		return v.(*structout.Schema), nil
+	}
+	sch, err := structout.Compile(raw)
+	if err != nil {
+		return nil, err
+	}
+	answerSchemas.Store(string(raw), sch)
+	return sch, nil
+}
+
+// structuredRequest is what a request of a structured agent carries.
+func (t *turn) structuredRequest() *model.StructuredRequest {
+	if t.def.Output == nil {
+		return nil
+	}
+	return &model.StructuredRequest{Name: "answer", Schema: t.def.Output.Schema}
+}
+
+// checkAnswer judges the answer of one attempt (D130, D131): not cut, no tool call, within the size and depth the release allows, one strict
+// JSON value, valid against the full schema. It returns the parsed answer, or the fields of the output.invalid event: locations, never a value.
+func (t *turn) checkAnswer(resp *model.Response) (*structout.Document, map[string]any) {
+	o := t.def.Output
+	switch {
+	case resp.StopReason == model.StopLength:
+		return nil, map[string]any{"stage": "truncated"}
+	case len(resp.Message.ToolCalls) > 0:
+		return nil, map[string]any{"stage": "tool_call"}
+	}
+	doc, err := structout.Parse([]byte(resp.Message.Content), o.MaxBytes, o.MaxDepth)
+	if err != nil {
+		stage := "parse"
+		var pe *structout.ParseError
+		if errors.As(err, &pe) {
+			stage = pe.Stage
+		}
+		return nil, map[string]any{"stage": stage}
+	}
+	sch, err := answerSchema(o.Schema)
+	if err != nil {
+		return nil, map[string]any{"stage": "schema"}
+	}
+	if v := sch.Validate(doc.Tree); v != nil {
+		return nil, map[string]any{"stage": "schema", "instanceLocation": v.InstanceLocation, "keywordLocation": v.KeywordLocation}
+	}
+	return doc, nil
+}
+
+// budgetAllows says whether the run may spend more after the attempts that did not hold: the store's own account of the tenant's day and the
+// run's cap, less what those attempts used and the store has not yet recorded (D131). A store that cannot say allows it.
+func (t *turn) budgetAllows(spent spentUsage) bool {
+	br, ok := t.h.Store.(budgetReader)
+	if !ok {
+		return true
+	}
+	left, limited, err := br.BudgetLeft(t.ctx, t.claim, t.def.Limits.MaxTokensPerRun)
+	if err != nil || !limited {
+		return err == nil
+	}
+	return left-int64(spent.PromptTokens+spent.CompletionTokens) > 0
+}

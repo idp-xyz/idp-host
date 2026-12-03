@@ -5,6 +5,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,6 +24,7 @@ import (
 	"idp-host/internal/cmiclient"
 	"idp-host/internal/credential"
 	"idp-host/internal/mcpclient"
+	"idp-host/internal/model"
 	"idp-host/internal/observability"
 	"idp-host/internal/run"
 	"idp-host/internal/transport"
@@ -75,9 +77,12 @@ type API struct {
 	// of them gets a member credential for the CMI kept with its run and the knowledge tools (D68); with none configured nobody does,
 	// so that a service account that can read every personal base never reaches it through these tools.
 	MemberRoles []string
-	Log         *slog.Logger
-	Metrics     *observability.Metrics
-	Version     string
+	// OutputSettings is what the configuration says about each provider's models (D126, D129): the compile and the activation of a release with
+	// structured output hold the provider view of its schema against the limits each candidate declares. nil: no provider declares any.
+	OutputSettings map[string]model.ProviderSettings
+	Log            *slog.Logger
+	Metrics        *observability.Metrics
+	Version        string
 
 	// StreamPoll is how often the event stream polls the store (default 150 ms).
 	StreamPoll time.Duration
@@ -252,8 +257,22 @@ func (a *API) Handler() http.Handler {
 		return 200, out, err
 	}))
 	mux.Handle("POST /api/v1/agents/{ref}/releases", a.role(admin, func(r *http.Request, p authorization.Principal) (int, any, error) {
+		ag, err := a.Store.GetAgent(r.Context(), p.Tenant, r.PathValue("ref"))
+		if err != nil {
+			return 0, nil, err
+		}
+		views, err := model.CheckOutput(a.OutputSettings, ag.Definition) // D129: the provider view of the schema, for every candidate, before the release exists
+		if err != nil {
+			return 0, nil, transport.Fail(http.StatusUnprocessableEntity, "INVALID", err.Error())
+		}
 		out, err := a.Store.CreateRelease(r.Context(), p.Tenant, r.PathValue("ref"), p.Subject)
-		return http.StatusCreated, out, err
+		if err != nil || len(views) == 0 {
+			return http.StatusCreated, out, err
+		}
+		return http.StatusCreated, struct {
+			*postgres.Release
+			OutputViews []model.CandidateView `json:"outputViews"`
+		}{out, views}, nil
 	}))
 	mux.Handle("GET /api/v1/agents/{ref}/releases", a.role(admin, func(r *http.Request, p authorization.Principal) (int, any, error) {
 		out, err := a.Store.ListReleases(r.Context(), p.Tenant, r.PathValue("ref"))
@@ -278,6 +297,15 @@ func (a *API) Handler() http.Handler {
 		return 200, out, err
 	}))
 	mux.Handle("POST /api/v1/releases/{id}/approve", a.role(authorization.RoleApprover, func(r *http.Request, p authorization.Principal) (int, any, error) {
+		if rel, err := a.Store.GetRelease(r.Context(), p.Tenant, r.PathValue("id")); err == nil {
+			var doc agent.Document
+			if dec := json.NewDecoder(bytes.NewReader(rel.Document)); dec.Decode(&doc) == nil && doc.Definition.Output != nil {
+				// activation: the configuration may have changed since the release was compiled
+				if _, err := model.CheckOutput(a.OutputSettings, doc.Definition); err != nil {
+					return 0, nil, transport.Fail(http.StatusUnprocessableEntity, "INVALID", err.Error())
+				}
+			}
+		}
 		out, err := a.Store.ApproveRelease(r.Context(), p.Tenant, r.PathValue("id"), p.Subject)
 		return 200, out, err
 	}))
@@ -662,6 +690,17 @@ func (a *API) createRun(r *http.Request, p authorization.Principal, ref, key str
 	doc, err := agent.Open(env)
 	if err != nil {
 		return nil, false, transport.Fail(http.StatusGone, "GONE", "release is corrupt")
+	}
+	if o := doc.Definition.Output; o != nil {
+		// D132, D134: a structured agent gets no tool by any path, and an activity has no A2A form
+		switch {
+		case len(in.Tools) > 0:
+			return nil, false, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "this agent's answer is structured output: it takes no frontend tools")
+		case opts.ToolExecution == run.ToolExecutionCaller:
+			return nil, false, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "this agent's answer is structured output: it has no tools for "+run.OptToolExecution+" caller to execute")
+		case isA2A(r.Context()) && o.Delivery == agent.DeliverActivity:
+			return nil, false, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "this agent delivers its answer as an activity, which A2A cannot carry")
+		}
 	}
 	var cred *credential.Token
 	// With caller-executed tools the run never reaches the gateway, so it needs no credential.

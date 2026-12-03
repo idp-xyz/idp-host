@@ -15,6 +15,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
+
+	"idp-host/internal/structout"
 )
 
 // How a web result's text was made (the render field of idp.host/citations.numbered).
@@ -34,6 +36,9 @@ const (
 
 var schemaCache sync.Map // schema text -> *jsonschema.Schema (or the error that compiling gave)
 
+// compiled compiles the schema a gateway listed. It is data from another system: structout.SafeCompile refuses every address and file (the
+// default loader of the compiler read file:// references, from $ref, $schema and the base an $id gives) and every schema that is cyclic or whose
+// validation could run away; such a schema is treated as absent by ParseStructured (ReasonBadSchema).
 func compiled(schema json.RawMessage) (*jsonschema.Schema, error) {
 	if v, ok := schemaCache.Load(string(schema)); ok {
 		if e, isErr := v.(error); isErr {
@@ -41,15 +46,7 @@ func compiled(schema json.RawMessage) (*jsonschema.Schema, error) {
 		}
 		return v.(*jsonschema.Schema), nil
 	}
-	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(schema))
-	var sch *jsonschema.Schema
-	if err == nil {
-		c := jsonschema.NewCompiler()
-		c.DefaultDraft(jsonschema.Draft2020)
-		if err = c.AddResource("urn:idp:host:outputSchema", doc); err == nil {
-			sch, err = c.Compile("urn:idp:host:outputSchema")
-		}
-	}
+	sch, err := structout.SafeCompile(schema)
 	if err != nil {
 		schemaCache.Store(string(schema), err)
 		return nil, err

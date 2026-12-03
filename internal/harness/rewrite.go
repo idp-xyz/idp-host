@@ -17,7 +17,7 @@ const DefaultRewriteTimeout = 8 * time.Second
 
 // RewriteQuestion is the managed model call of the question rewrite (D66, D63-1(b)): the release's own model profile decides
 // who answers (the router orders the candidates as for a step), the call has an output limit of cmiclient.RewriteMaxOutput
-// tokens, a low thinking effort and Harness.RewriteTimeout for everything, each candidate is tried once (no retry: a slow
+// tokens, thinking effort off (D126) and Harness.RewriteTimeout for everything, each candidate is tried once (no retry: a slow
 // rewrite is worse than none), the tenant's and the release's output patterns are applied to the answer, the span is made the same
 // way a step's request is, and the call is counted by the step metric. The router is not told how it went: its numbers order the
 // candidates for a run's steps. Its use is in the event (provider, model, tokens, how long) and in Usage, which the API records
@@ -66,7 +66,7 @@ func (h *Harness) RewriteQuestion(ctx context.Context, def agent.Definition, in 
 		start := now()
 		resp, err := p.Complete(mctx, model.Request{Model: ref.Model, Instructions: cmiclient.RewriteInstructions,
 			Messages:    []agui.Message{{ID: "rewrite", Role: agui.RoleUser, Content: prompt}},
-			Temperature: &zero, MaxOutputTokens: cmiclient.RewriteMaxOutput, Effort: model.EffortLow, Watch: model.NewStopwatch(now)}, func(model.Delta) {})
+			Temperature: &zero, MaxOutputTokens: cmiclient.RewriteMaxOutput, Effort: model.EffortOff, Watch: model.NewStopwatch(now)}, func(model.Delta) {})
 		took := now().Sub(start)
 		// the router is not told how long a rewrite took or whether it failed: its numbers order the candidates for a run's steps,
 		// and a 128-token call says nothing about them

@@ -9,6 +9,7 @@ import (
 	"os"
 	pathpkg "path"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 
 	"idp-host/internal/ctxwin"
 	"idp-host/internal/model"
+	"idp-host/internal/structout"
 )
 
 // File is the document.
@@ -154,14 +156,93 @@ type Provider struct {
 	// Models says what the host knows about the models this provider serves (D52): their context window and, if the
 	// defaults derived from it do not suit, the thresholds. A model not listed keeps the behaviour of D40.
 	Models []Model `yaml:"models"`
+	// StructuredOutput says how this provider is asked for an answer that must be a JSON value of a schema (D129). Absent: it is not
+	// constrained, the schema is described in the prompt and the HOST validates. Only kind openai has the constrained modes so far.
+	StructuredOutput StructuredOutput `yaml:"structuredOutput"`
+}
+
+// StructuredOutput is how a provider (or one model of it) is asked for a structured answer.
+type StructuredOutput struct {
+	Mode       string   `yaml:"mode"`       // none (default) | json_object | json_schema
+	Strict     bool     `yaml:"strict"`     // json_schema: "strict": true
+	Drop       []string `yaml:"drop"`       // keywords of the schema the provider cannot take (removed from the provider's view)
+	InlineRefs bool     `yaml:"inlineRefs"` // the provider cannot follow a $ref: the view inlines the definitions
+	// Limits are what the provider declares it can take of a schema; a release whose view passes one is refused when it is compiled.
+	Limits struct {
+		MaxDepth      int `yaml:"maxDepth"`
+		MaxProperties int `yaml:"maxProperties"`
+		MaxEnumValues int `yaml:"maxEnumValues"`
+		MaxBytes      int `yaml:"maxBytes"`
+	} `yaml:"limits"`
+}
+
+func (o StructuredOutput) policy() model.StructuredPolicy {
+	return model.StructuredPolicy{Mode: o.Mode, Strict: o.Strict, Drop: o.Drop, InlineRefs: o.InlineRefs,
+		Limits: structout.ViewLimits{MaxDepth: o.Limits.MaxDepth, MaxProperties: o.Limits.MaxProperties, MaxEnumValues: o.Limits.MaxEnumValues, MaxBytes: o.Limits.MaxBytes}}
+}
+
+func (o StructuredOutput) validate(kind string) error {
+	switch o.Mode {
+	case "", model.StructuredNone:
+	case model.StructuredJSONObject, model.StructuredJSONSchema:
+		if kind != "openai" {
+			return errors.New("structuredOutput.mode json_object and json_schema are for kind openai only: the other kinds are asked in the prompt")
+		}
+	default:
+		return errors.New("structuredOutput.mode must be none, json_object or json_schema")
+	}
+	if o.Strict && o.Mode != model.StructuredJSONSchema {
+		return errors.New("structuredOutput.strict is for mode json_schema")
+	}
+	if l := o.Limits; l.MaxDepth < 0 || l.MaxProperties < 0 || l.MaxEnumValues < 0 || l.MaxBytes < 0 {
+		return errors.New("structuredOutput.limits must not be negative")
+	}
+	for _, k := range o.Drop {
+		if k == "" || k == "type" || k == "properties" || k == "required" || k == "additionalProperties" {
+			return fmt.Errorf("structuredOutput.drop may not name %q", k)
+		}
+	}
+	return nil
+}
+
+// ProviderSettings is what each provider's configuration says about the thinking effort and the structured answers of its models, by provider name.
+func (f *File) ProviderSettings() map[string]model.ProviderSettings {
+	out := map[string]model.ProviderSettings{}
+	for _, p := range f.Providers {
+		ps := model.ProviderSettings{Structured: p.StructuredOutput.policy()}
+		for _, m := range p.Models {
+			if len(m.Effort) == 0 && m.StructuredOutput == nil {
+				continue
+			}
+			ms := model.ModelSettings{Match: m.pattern(), Effort: m.Effort, EffortFallback: m.EffortFallback, DropParams: m.DropParams}
+			if m.StructuredOutput != nil {
+				pol := m.StructuredOutput.policy()
+				ms.Structured = &pol
+			}
+			ps.Models = append(ps.Models, ms)
+		}
+		out[p.Name] = ps
+	}
+	return out
 }
 
 // Model is what the operator says about one model of a provider (D52). Without contextWindow the host does not know the
 // window: nothing of D52 applies to the model (D40's numbers stay, arguments are not shortened, there is no hint and no
 // refusal before the call); the other fields then only override D40's numbers.
 type Model struct {
-	Name          string `yaml:"name"`
-	ContextWindow int    `yaml:"contextWindow"` // tokens, the most one request and its answer may hold
+	Name string `yaml:"name"`
+	// Match is a pattern (path.Match syntax) over the model names this entry's effort and structuredOutput settings are for; the first entry
+	// that matches a model is its own. Default: Name. An entry may have Match and no Name: then it has no window and no limits of its own.
+	Match string `yaml:"match"`
+	// Effort is the request fragment of each thinking effort (off, low, medium, high), deep-merged into the request body (D126): what it
+	// contains is the model server's own parameter. EffortFallback says what an unlisted level gets: nearest (default) or none.
+	// DropParams are the top-level parameters not sent when a fragment is.
+	Effort           map[string]map[string]any `yaml:"effort"`
+	EffortFallback   string                    `yaml:"effortFallback"`
+	DropParams       []string                  `yaml:"dropParams"`
+	StructuredOutput *StructuredOutput         `yaml:"structuredOutput"` // overrides the provider's
+	// (the settings of D52 and D60 follow)
+	ContextWindow int `yaml:"contextWindow"` // tokens, the most one request and its answer may hold
 	// MaxOutputTokens is the most the model may write in one answer (D60): sent as the output limit of every request to it,
 	// lowered to what is left of the window when the window is known. Zero means model.DefaultMaxOutputTokens (32,768), applied only where contextWindow is known.
 	// A release's own value can be lower, never higher.
@@ -190,13 +271,52 @@ func (m Model) Settings() ctxwin.Settings {
 		KeepResults: c.KeepToolResults, OldBytes: c.OldResultBytes, ArgumentBytes: c.ArgumentBytes, KeepNotes: c.KeepBudgetNotes}
 }
 
-func (m Model) validate() error {
+func (m Model) pattern() string {
+	if m.Match != "" {
+		return m.Match
+	}
+	return m.Name
+}
+
+func (m Model) validate(kind string) error {
+	if m.Name == "" && m.Match != "" {
+		m.Name = "(match)" // an entry that only says how to ask the models it matches
+	}
+	if m.Match != "" {
+		if _, err := pathpkg.Match(m.Match, ""); err != nil {
+			return errors.New("match is not a pattern")
+		}
+	}
+	for level, frag := range m.Effort {
+		if level != model.EffortOff && level != model.EffortLow && level != model.EffortMedium && level != model.EffortHigh {
+			return fmt.Errorf("effort level %q must be off, low, medium or high", level)
+		}
+		if err := model.CheckFragment(frag); err != nil {
+			return fmt.Errorf("effort.%s: %w", level, err)
+		}
+	}
+	if m.EffortFallback != "" && m.EffortFallback != "nearest" && m.EffortFallback != "none" {
+		return errors.New("effortFallback must be nearest or none")
+	}
+	for _, k := range m.DropParams {
+		if k == "" || slices.Contains(model.ReservedKeys, k) {
+			return fmt.Errorf("dropParams may not name %q", k)
+		}
+	}
+	if (len(m.DropParams) > 0 || m.EffortFallback != "") && len(m.Effort) == 0 {
+		return errors.New("dropParams and effortFallback need effort")
+	}
+	if m.StructuredOutput != nil {
+		if err := m.StructuredOutput.validate(kind); err != nil {
+			return err
+		}
+	}
 	c := m.Context
 	inRange := func(v, lo, hi int) bool { return v == 0 || (v >= lo && v <= hi) }
 	shareOK := func(v, lo, hi float64) bool { return v == 0 || (v > lo && v <= hi) }
 	switch {
 	case m.Name == "":
-		return errors.New("a model needs a name")
+		return errors.New("a model needs a name (or a match)")
 	case m.ContextWindow < 0 || (m.ContextWindow > 0 && (m.ContextWindow < 4096 || m.ContextWindow > 16<<20)):
 		return errors.New("contextWindow must be within [4096, 16777216] tokens")
 	case m.MaxOutputTokens != 0 && (m.MaxOutputTokens < 16 || m.MaxOutputTokens > 1<<20):
@@ -234,6 +354,9 @@ func (f *File) ModelContext() map[string]ctxwin.Settings {
 	out := map[string]ctxwin.Settings{}
 	for _, p := range f.Providers {
 		for _, m := range p.Models {
+			if m.Name == "" {
+				continue
+			}
 			out[p.Name+"/"+m.Name] = m.Settings()
 		}
 	}
@@ -245,6 +368,9 @@ func (f *File) ModelOutput() map[string]model.OutputPolicy {
 	out := map[string]model.OutputPolicy{}
 	for _, p := range f.Providers {
 		for _, m := range p.Models {
+			if m.Name == "" {
+				continue
+			}
 			r := m.RunawayRetry
 			out[p.Name+"/"+m.Name] = model.OutputPolicy{MaxOutputTokens: m.MaxOutputTokens,
 				Retry: model.RunawayRetry{Keep: r.KeepSampling, Temperature: r.Temperature, PresencePenalty: r.PresencePenalty}}
@@ -279,9 +405,18 @@ func (p Provider) validate() error {
 		return errors.New("idleTimeoutSeconds must be within (0, 3600] (0 = default 60)")
 	}
 	names := map[string]bool{}
+	if err := p.StructuredOutput.validate(p.Kind); err != nil {
+		return err
+	}
 	for _, m := range p.Models {
-		if err := m.validate(); err != nil {
-			return fmt.Errorf("models[%q]: %w", m.Name, err)
+		if err := m.validate(p.Kind); err != nil {
+			return fmt.Errorf("models[%q]: %w", m.Name+m.Match, err)
+		}
+		if p.ReasoningEffort && len(m.Effort) > 0 {
+			return fmt.Errorf("models[%q]: reasoningEffort: true and an effort of the model both say how to ask for it; use one", m.Name+m.Match)
+		}
+		if m.Name == "" {
+			continue
 		}
 		if names[m.Name] {
 			return fmt.Errorf("models[%q]: listed twice", m.Name)

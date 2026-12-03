@@ -17,6 +17,7 @@ import (
 	"idp-host/internal/agui"
 	"idp-host/internal/model"
 	"idp-host/internal/observability"
+	"idp-host/internal/structout"
 )
 
 // Version is the anthropic-version header sent.
@@ -39,6 +40,9 @@ type Config struct {
 	MaxStreamBytes int
 	// AllowPlainHTTP permits http:// to non-loopback hosts (development only).
 	AllowPlainHTTP bool
+	// Settings is what the operator says about the models' thinking effort (request fragments, D126). A structured answer is asked for in the
+	// prompt only (D129): the native modes are not used yet.
+	Settings model.ProviderSettings
 }
 
 // Provider implements model.Provider.
@@ -80,6 +84,12 @@ type wireMessage struct {
 
 func (p *Provider) body(req model.Request) (map[string]any, error) {
 	system := req.Instructions
+	if req.Output != nil {
+		if system != "" {
+			system += "\n\n"
+		}
+		system += structout.SchemaPrompt(req.Output.Schema)
+	}
 	var msgs []wireMessage
 	push := func(role string, b block) {
 		if n := len(msgs); n > 0 && msgs[n-1].Role == role {
@@ -232,6 +242,7 @@ func (p *Provider) Complete(ctx context.Context, req model.Request, onDelta func
 	if err != nil {
 		return nil, &model.Error{Code: "schema"}
 	}
+	applied := p.cfg.Settings.ApplyEffort(body, req.Model, req.Effort)
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
@@ -407,5 +418,7 @@ func (p *Provider) Complete(ctx context.Context, req model.Request, onDelta func
 	case stop == "end_turn" || stop == "stop_sequence":
 		reason = model.StopEnd
 	}
-	return &model.Response{Message: msg, StopReason: reason, Usage: ua.usage(), Reasoning: reasoning.String()}, nil
+	usage := ua.usage()
+	usage.EffortRequested, usage.EffortApplied = req.Effort, applied
+	return &model.Response{Message: msg, StopReason: reason, Usage: usage, Reasoning: reasoning.String()}, nil
 }

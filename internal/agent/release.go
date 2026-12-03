@@ -113,6 +113,7 @@ type Definition struct {
 	Guards       Guards             `json:"guards,omitzero"`     // input and output content guards (D27, D28)
 	Evaluation   Evaluation         `json:"evaluation,omitzero"` // the fixed evaluation set and whether approval needs it (D26)
 	Context      ContextPolicy      `json:"context,omitzero"`    // context from the CMI at run creation (D32)
+	Output       *Output            `json:"output,omitempty"`    // structured output: the answer is one JSON value that conforms to a schema (D127)
 }
 
 // ContextPolicy asks the HOST to resolve a ContextPackage from the CMI for every run of the release
@@ -201,6 +202,9 @@ type ModelProfile struct {
 	MaxOutputTokens int        `json:"maxOutputTokens,omitempty"`
 	Fallbacks       []ModelRef `json:"fallbacks,omitempty"`
 	Routing         *Routing   `json:"routing,omitempty"`
+	// Effort is how hard the model thinks (D63-2, D126): off, low, medium or high; absent leaves the provider's own default. It is the
+	// release's alone, and only a release without tools may set it.
+	Effort string `json:"effort,omitempty"`
 }
 
 // Routing strategies (D29).
@@ -285,6 +289,9 @@ const MaxSubagentDepth = 5
 
 // Normalize fills defaults and sorts the allow list so equal definitions compile to equal releases.
 func (d *Definition) Normalize() {
+	if d.Output != nil {
+		d.Output.normalize()
+	}
 	if d.Limits.MaxSteps == 0 {
 		d.Limits.MaxSteps = DefaultLimits.MaxSteps
 	}
@@ -479,6 +486,18 @@ func (d *Definition) Validate() error {
 			bad("context.rewrite must be off or model")
 		}
 	}
+	if !validEffort(d.Model.Effort) {
+		bad("model.effort must be off, low, medium or high")
+	}
+	if what := d.noTools(); what != "" && d.Model.Effort != "" {
+		bad("model.effort is only for a release without %s", what)
+	}
+	if o := d.Output; o != nil {
+		if what := d.noTools(); what != "" {
+			bad("a release with structured output has no %s (output)", what)
+		}
+		o.validate(bad)
+	}
 	l := d.Limits
 	if l.MaxSteps < 1 || l.MaxSteps > 200 || l.MaxToolCallsPerStep < 1 || l.MaxToolCallsPerStep > 64 ||
 		l.RunTimeoutSeconds < 1 || l.RunTimeoutSeconds > 86400 || l.ConfirmationTimeoutSeconds < 1 || l.ConfirmationTimeoutSeconds > 86400 ||
@@ -612,11 +631,21 @@ func (d *Document) Validate() error {
 			}
 		}
 	}
+	if err := d.validateToolFree(); err != nil {
+		return err
+	}
 	if eff := d.Effective(); len(eff.Tools.Allow) > 0 && !gatewayRE.MatchString(eff.Tools.Gateway) {
 		return errors.New("tools.gateway is required when the agent or its skills use tools")
 	}
 	return nil
 }
+
+// KeepOrder are the paths of a release document whose key order is kept by the canonical form (D128): the output schema, whose field order a
+// provider follows when it generates.
+var KeepOrder = []string{"definition.output.schema"}
+
+// Canonical is the canonical form of a release document.
+func Canonical(d *Document) ([]byte, error) { return canonical.CanonicalKeep(d, KeepOrder...) }
 
 // Envelope is what is stored and distributed: the document plus its digest.
 type Envelope struct {
@@ -630,11 +659,11 @@ func Seal(d *Document) (*Envelope, error) {
 	if err := d.Validate(); err != nil {
 		return nil, err
 	}
-	raw, err := canonical.Canonical(d)
+	raw, err := Canonical(d)
 	if err != nil {
 		return nil, err
 	}
-	digest, err := canonical.Digest(json.RawMessage(raw))
+	digest, err := canonical.DigestKeep(json.RawMessage(raw), KeepOrder...)
 	if err != nil {
 		return nil, err
 	}
@@ -643,7 +672,7 @@ func Seal(d *Document) (*Envelope, error) {
 
 // Open verifies an envelope's digest and validates its document.
 func Open(e *Envelope) (*Document, error) {
-	digest, err := canonical.Digest(e.Document)
+	digest, err := canonical.DigestKeep(e.Document, KeepOrder...)
 	if err != nil {
 		return nil, fmt.Errorf("release document is not JSON: %w", err)
 	}

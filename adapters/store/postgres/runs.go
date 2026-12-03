@@ -1587,3 +1587,40 @@ func (s *Store) CMICredential(ctx context.Context, c *run.Claim) (*credential.To
 	})
 	return out, err
 }
+
+// BudgetLeft is how many tokens the run may still spend before a budget of D15 stops it: the lesser of what is left of the tenant's day and of
+// the run's own cap, counted from what the store has recorded; limited is false when neither is set. A structured answer that did not hold is
+// asked again within its step (D131), where the check StartStep makes before a step does not apply.
+func (s *Store) BudgetLeft(ctx context.Context, c *run.Claim, maxTokensPerRun int64) (left int64, limited bool, err error) {
+	err = s.InTenant(ctx, c.TenantID, func(tx pgx.Tx) error {
+		policy, err := policyOf(ctx, tx, c.TenantID)
+		if err != nil {
+			return err
+		}
+		note := func(v int64) {
+			if !limited || v < left {
+				left, limited = v, true
+			}
+		}
+		if policy.TokensPerDay > 0 {
+			used, err := s.tokensLastDay(ctx, tx)
+			if err != nil {
+				return err
+			}
+			note(policy.TokensPerDay - used)
+		}
+		cap := policy.MaxTokensPerRun
+		if maxTokensPerRun > 0 {
+			cap = maxTokensPerRun
+		}
+		if cap > 0 {
+			var used int64
+			if err := tx.QueryRow(ctx, `SELECT tokens_used FROM runs WHERE id = $1`, c.RunID).Scan(&used); err != nil {
+				return err
+			}
+			note(cap - used)
+		}
+		return nil
+	})
+	return left, limited, err
+}

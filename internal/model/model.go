@@ -57,6 +57,9 @@ type Request struct {
 	// provider's own default. An adapter that cannot map it ignores it. Only the OpenAI-compatible adapter maps it so far
 	// (reasoning_effort); the question rewrite of D66 is its only user.
 	Effort string
+	// Output, when set, asks for the answer as one JSON value of the schema (D127): the adapter constrains the provider as far as its
+	// configuration says, and describes the schema in the prompt where it does not. The HOST validates whatever comes back.
+	Output *StructuredRequest
 	// Watch, when set, is told by the adapter when the request was sent and when the answer first produced output (D54).
 	// An adapter that streams calls it; one that does not leaves the timing absent. Never nil-checked by the caller.
 	Watch *Stopwatch
@@ -92,6 +95,13 @@ type Usage struct {
 	// CacheCreationTokens is what the provider wrote to its cache for this request (Anthropic
 	// cache_creation_input_tokens).
 	CacheCreationTokens *int `json:"cacheCreationTokens,omitempty"`
+	// ReasoningTokens is the part of CompletionTokens the model spent thinking, when the provider says (OpenAI-compatible
+	// completion_tokens_details.reasoning_tokens, Gemini thoughtsTokenCount); CompletionTokens includes it.
+	ReasoningTokens int `json:"reasoningTokens,omitempty"`
+	// EffortRequested is the effort the release asked for; EffortApplied the level whose request fragment the adapter sent ("" when none was:
+	// the provider's own default applied).
+	EffortRequested string `json:"effortRequested,omitempty"`
+	EffortApplied   string `json:"effortApplied,omitempty"`
 	// Server is the model server's own account of the call (llama.cpp's timings object).
 	Server *ServerTimings `json:"server,omitempty"`
 }

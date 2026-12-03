@@ -1,0 +1,212 @@
+package structout
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+)
+
+// Transform is what a provider cannot take of a schema (ADR-0001 D129): the keywords it does not support, and whether it follows a $ref.
+type Transform struct {
+	Drop       []string
+	InlineRefs bool
+}
+
+// ViewStats measure the schema a provider is sent.
+type ViewStats struct {
+	Depth      int // levels of subschemas, the root being 1
+	Properties int // properties of every object, all levels
+	EnumValues int // values of every enum
+	Bytes      int
+	Dropped    []string // the keywords that were removed, sorted
+}
+
+// ViewLimits are what a provider declares it can take; zero is no declared limit.
+type ViewLimits struct{ MaxDepth, MaxProperties, MaxEnumValues, MaxBytes int }
+
+// Check says which declared limit the view passes.
+func (l ViewLimits) Check(st ViewStats) error {
+	switch {
+	case l.MaxDepth > 0 && st.Depth > l.MaxDepth:
+		return fmt.Errorf("depth %d is above the provider's limit of %d", st.Depth, l.MaxDepth)
+	case l.MaxProperties > 0 && st.Properties > l.MaxProperties:
+		return fmt.Errorf("properties %d are above the provider's limit of %d", st.Properties, l.MaxProperties)
+	case l.MaxEnumValues > 0 && st.EnumValues > l.MaxEnumValues:
+		return fmt.Errorf("enum values %d are above the provider's limit of %d", st.EnumValues, l.MaxEnumValues)
+	case l.MaxBytes > 0 && st.Bytes > l.MaxBytes:
+		return fmt.Errorf("bytes %d are above the provider's limit of %d", st.Bytes, l.MaxBytes)
+	}
+	return nil
+}
+
+// View is the schema as a provider is sent it: the root $id removed (it is the HOST's base, not the provider's), the keywords of t.Drop
+// removed wherever they are keywords (a property of that name stays), refs inlined when the provider cannot follow them, everything else,
+// the descriptions and the order of the fields included, as the release wrote it. The HOST validates against the full schema, always.
+func View(raw json.RawMessage, t Transform) (json.RawMessage, ViewStats, error) {
+	tree, err := parseOrdered(raw)
+	if err != nil {
+		return nil, ViewStats{}, errors.New("the schema is not JSON")
+	}
+	root, ok := tree.(*Obj)
+	if !ok {
+		return nil, ViewStats{}, errors.New("the schema must be an object")
+	}
+	root = root.clone()
+	root.del("$id")
+	var defs *Obj
+	if d, ok := root.Vals["$defs"].(*Obj); ok {
+		defs = d
+	}
+	var cur any = root
+	if t.InlineRefs {
+		var err error
+		if cur, err = inline(root, defs, 0); err != nil {
+			return nil, ViewStats{}, err
+		}
+		cur.(*Obj).del("$defs")
+	}
+	drop := map[string]bool{}
+	for _, k := range t.Drop {
+		drop[k] = true
+	}
+	dropped := map[string]bool{}
+	cur = dropKeys(cur, drop, dropped)
+	out := encode(cur)
+	st := ViewStats{Bytes: len(out)}
+	st.Depth, st.Properties, st.EnumValues = measure(cur, 1)
+	for k := range dropped {
+		st.Dropped = append(st.Dropped, k)
+	}
+	sort.Strings(st.Dropped)
+	return out, st, nil
+}
+
+func inline(v any, defs *Obj, depth int) (any, error) {
+	if depth > 64 {
+		return nil, errors.New("references nest too deep to inline")
+	}
+	switch t := v.(type) {
+	case *Obj:
+		if ref, ok := t.Vals["$ref"].(string); ok && defs != nil && strings.HasPrefix(ref, "#/$defs/") {
+			def, ok := defs.Vals[strings.TrimPrefix(ref, "#/$defs/")]
+			if !ok {
+				return nil, errors.New("a $ref names a definition that is not there")
+			}
+			target, err := inline(def, defs, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			merged := target.(*Obj).clone()
+			for _, k := range t.Keys {
+				if k == "$ref" {
+					continue
+				}
+				x, err := inline(t.Vals[k], defs, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				merged.set(k, x)
+			}
+			return merged, nil
+		}
+		c := newObj()
+		for _, k := range t.Keys {
+			if isLiteral(k) {
+				c.set(k, t.Vals[k])
+				continue
+			}
+			x, err := inline(t.Vals[k], defs, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			c.set(k, x)
+		}
+		return c, nil
+	case []any:
+		out := make([]any, len(t))
+		for i, x := range t {
+			y, err := inline(x, defs, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = y
+		}
+		return out, nil
+	}
+	return v, nil
+}
+
+// dropKeys removes keywords from schemas; the names of properties and definitions are not keywords.
+func dropKeys(v any, drop, dropped map[string]bool) any {
+	o, ok := v.(*Obj)
+	if !ok {
+		return v
+	}
+	c := newObj()
+	for _, k := range o.Keys {
+		if drop[k] {
+			dropped[k] = true
+			continue
+		}
+		val := o.Vals[k]
+		switch k {
+		case "properties", "$defs":
+			if m, ok := val.(*Obj); ok {
+				mc := newObj()
+				for _, name := range m.Keys {
+					mc.set(name, dropKeys(m.Vals[name], drop, dropped))
+				}
+				val = mc
+			}
+		case "items":
+			val = dropKeys(val, drop, dropped)
+		case "anyOf":
+			if list, ok := val.([]any); ok {
+				out := make([]any, len(list))
+				for i, x := range list {
+					out[i] = dropKeys(x, drop, dropped)
+				}
+				val = out
+			}
+		}
+		c.set(k, val)
+	}
+	return c
+}
+
+func measure(v any, depth int) (maxDepth, props, enums int) {
+	o, ok := v.(*Obj)
+	if !ok {
+		return depth - 1, 0, 0
+	}
+	maxDepth = depth
+	sub := func(x any) {
+		d, p, e := measure(x, depth+1)
+		maxDepth, props, enums = max(maxDepth, d), props+p, enums+e
+	}
+	if list, ok := o.Vals["enum"].([]any); ok {
+		enums += len(list)
+	}
+	if m, ok := o.Vals["properties"].(*Obj); ok {
+		props += len(m.Keys)
+		for _, n := range m.Keys {
+			sub(m.Vals[n])
+		}
+	}
+	if m, ok := o.Vals["$defs"].(*Obj); ok {
+		for _, n := range m.Keys {
+			sub(m.Vals[n])
+		}
+	}
+	if x, ok := o.Vals["items"]; ok {
+		sub(x)
+	}
+	if list, ok := o.Vals["anyOf"].([]any); ok {
+		for _, x := range list {
+			sub(x)
+		}
+	}
+	return maxDepth, props, enums
+}

@@ -238,6 +238,7 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 	var providers []model.Provider
 	retry := map[string]model.RetryPolicy{} // D45
 	traceProviders := map[string]bool{}     // D57
+	settings := cfg.ProviderSettings()      // D126, D129: the thinking effort fragments and how each provider is asked for a structured answer
 	for _, p := range cfg.Providers {
 		retry[p.Name] = p.RetryPolicy()
 		traceProviders[p.Name] = p.PropagatesTrace()
@@ -254,19 +255,19 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 			if p.UsageInStream != nil {
 				usage = *p.UsageInStream
 			}
-			prov, err := openai.New(openai.Config{Name: p.Name, BaseURL: p.BaseURL, APIKey: p.APIKey, HTTP: hc, UsageInStream: usage, MaxTokensField: p.MaxTokensField, ReasoningEffort: p.ReasoningEffort, AllowPlainHTTP: p.Insecure, IdleTimeout: p.IdleTimeout()})
+			prov, err := openai.New(openai.Config{Name: p.Name, BaseURL: p.BaseURL, APIKey: p.APIKey, HTTP: hc, UsageInStream: usage, MaxTokensField: p.MaxTokensField, ReasoningEffort: p.ReasoningEffort, Settings: settings[p.Name], AllowPlainHTTP: p.Insecure, IdleTimeout: p.IdleTimeout()})
 			if err != nil {
 				return err
 			}
 			providers = append(providers, prov)
 		case "anthropic":
-			prov, err := anthropic.New(anthropic.Config{Name: p.Name, BaseURL: p.BaseURL, APIKey: p.APIKey, HTTP: hc, AllowPlainHTTP: p.Insecure, IdleTimeout: p.IdleTimeout()})
+			prov, err := anthropic.New(anthropic.Config{Name: p.Name, BaseURL: p.BaseURL, APIKey: p.APIKey, HTTP: hc, Settings: settings[p.Name], AllowPlainHTTP: p.Insecure, IdleTimeout: p.IdleTimeout()})
 			if err != nil {
 				return err
 			}
 			providers = append(providers, prov)
 		case "gemini":
-			prov, err := gemini.New(gemini.Config{Name: p.Name, BaseURL: p.BaseURL, APIKey: p.APIKey, HTTP: hc, AllowPlainHTTP: p.Insecure, IdleTimeout: p.IdleTimeout()})
+			prov, err := gemini.New(gemini.Config{Name: p.Name, BaseURL: p.BaseURL, APIKey: p.APIKey, HTTP: hc, Settings: settings[p.Name], AllowPlainHTTP: p.Insecure, IdleTimeout: p.IdleTimeout()})
 			if err != nil {
 				return err
 			}
@@ -482,7 +483,7 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 			localProviders[p.Name] = true
 		}
 	}
-	srvAPI := &api.API{Files: api.FilePolicy{Local: localProviders, Ceiling: cfg.Files.Ceiling, ExternalTools: externalTools}, Store: store, Auth: verifier, Gateways: gatewayAuth, Providers: registry.Names(), Log: log, Metrics: metrics, Version: version, CMI: cmiClient, CMIKey: cmiKey, CMIToken: cmiToken, CMIAuth: cmiAuth}
+	srvAPI := &api.API{OutputSettings: settings, Files: api.FilePolicy{Local: localProviders, Ceiling: cfg.Files.Ceiling, ExternalTools: externalTools}, Store: store, Auth: verifier, Gateways: gatewayAuth, Providers: registry.Names(), Log: log, Metrics: metrics, Version: version, CMI: cmiClient, CMIKey: cmiKey, CMIToken: cmiToken, CMIAuth: cmiAuth}
 	for _, role := range strings.Split(env("IDP_HOST_MEMBER_ROLES", ""), ",") { // D68: who may have the knowledge tools; none configured: nobody
 		if role = strings.TrimSpace(role); role != "" {
 			srvAPI.MemberRoles = append(srvAPI.MemberRoles, role)

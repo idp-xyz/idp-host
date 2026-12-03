@@ -46,7 +46,7 @@ func TestTheRewriteIsOneGovernedLowEffortCallWhoseAnswerBecomesTheQuery(t *testi
 	if _, ok := v["completionTokens"]; !ok {
 		t.Errorf("the use is accounted for: %v", v)
 	}
-	if got := e.model.Efforts(); len(got) != 1 || got[0] != "low" {
+	if got := e.model.Efforts(); len(got) != 1 || got[0] != "none" { // D126: the rewrite asks for off, which a reasoning_effort provider is sent as none
 		t.Errorf("thinking effort: %v", got)
 	}
 	if e.model.LastMaxTokens() != cmiclient.RewriteMaxOutput {

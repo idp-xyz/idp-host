@@ -1,0 +1,931 @@
+{
+ "about": "Rules of ADR-0001 D127-D135 section 9.4 as vectors: every good schema must compile, every bad one must be refused. Shared with idp-eii.",
+ "good": [
+  {
+   "name": "minimal",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "empty object",
+   "schema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "optional by type array",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": [
+       "string",
+       "null"
+      ]
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "optional by anyOf null",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "defs and local ref",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "$ref": "#/$defs/s"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false,
+    "$defs": {
+     "s": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "name": "root id is allowed and stripped",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false,
+    "$id": "https://example.invalid/x"
+   }
+  },
+  {
+   "name": "schema 2020-12",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false,
+    "$schema": "https://json-schema.org/draft/2020-12/schema"
+   }
+  },
+  {
+   "name": "constraints",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 9,
+      "pattern": "^[a-z]+$"
+     },
+     "b": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9
+     },
+     "c": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "minItems": 0,
+      "maxItems": 4
+     },
+     "d": {
+      "enum": [
+       "x",
+       "y"
+      ]
+     },
+     "e": {
+      "const": 1
+     }
+    },
+    "required": [
+     "a",
+     "b",
+     "c",
+     "d",
+     "e"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "description and title kept",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "string",
+      "description": "d",
+      "title": "t"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false,
+    "description": "root"
+   }
+  },
+  {
+   "name": "array of closed objects",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "xs": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "k": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "k"
+       ],
+       "additionalProperties": false
+      }
+     }
+    },
+    "required": [
+     "xs"
+    ],
+    "additionalProperties": false
+   }
+  }
+ ],
+ "bad": [
+  {
+   "name": "oneOf",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "oneOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "allOf",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "allOf": [
+       {
+        "type": "string"
+       }
+      ]
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "not",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "not": {
+       "type": "string"
+      }
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "if",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "if": {
+       "type": "string"
+      },
+      "then": {
+       "type": "string"
+      }
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "patternProperties",
+   "schema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false,
+    "patternProperties": {
+     "^a": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "name": "unevaluatedProperties",
+   "schema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false,
+    "unevaluatedProperties": false
+   }
+  },
+  {
+   "name": "dynamicRef",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "$dynamicRef": "#x"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "anchor",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "string",
+      "$anchor": "x"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "format",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "string",
+      "format": "email"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "default",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "string",
+      "default": "x"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "examples",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "string",
+      "examples": [
+       "x"
+      ]
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "open object",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "a"
+    ]
+   }
+  },
+  {
+   "name": "additionalProperties true",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": true
+   }
+  },
+  {
+   "name": "required misses a property",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "string"
+     },
+     "b": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "required names an unknown property",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "a",
+     "z"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "root is not an object",
+   "schema": {
+    "type": "string"
+   }
+  },
+  {
+   "name": "root is a boolean",
+   "schema": true
+  },
+  {
+   "name": "draft 07",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false,
+    "$schema": "http://json-schema.org/draft-07/schema#"
+   }
+  },
+  {
+   "name": "http ref",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "$ref": "http://127.0.0.1:1/x.json"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "file ref",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "$ref": "file:///etc/hostname"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "urn ref",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "$ref": "urn:example:x"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "relative ref",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "$ref": "other.json"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "ref outside defs",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "$ref": "#/properties/b"
+     },
+     "b": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "a",
+     "b"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "ref to a missing def",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "$ref": "#/$defs/nope"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false,
+    "$defs": {
+     "s": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "name": "self ref cycle",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "$ref": "#/$defs/n"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false,
+    "$defs": {
+     "n": {
+      "type": "object",
+      "properties": {
+       "next": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/n"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       }
+      },
+      "required": [
+       "next"
+      ],
+      "additionalProperties": false
+     }
+    }
+   }
+  },
+  {
+   "name": "two def cycle",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "$ref": "#/$defs/x"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false,
+    "$defs": {
+     "x": {
+      "type": "object",
+      "properties": {
+       "y": {
+        "$ref": "#/$defs/y"
+       }
+      },
+      "required": [
+       "y"
+      ],
+      "additionalProperties": false
+     },
+     "y": {
+      "type": "object",
+      "properties": {
+       "x": {
+        "$ref": "#/$defs/x"
+       }
+      },
+      "required": [
+       "x"
+      ],
+      "additionalProperties": false
+     }
+    }
+   }
+  },
+  {
+   "name": "pure ref cycle",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "$ref": "#/$defs/a"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false,
+    "$defs": {
+     "a": {
+      "$ref": "#/$defs/a"
+     }
+    }
+   }
+  },
+  {
+   "name": "empty subschema",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {}
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "true subschema",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": true
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "items true",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "array",
+      "items": true
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "subschema without a constraining keyword",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "description": "x"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "type array with object is open",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": [
+       "object",
+       "null"
+      ],
+      "properties": {
+       "k": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "k"
+      ]
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "pattern lookahead (not RE2)",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "string",
+      "pattern": "(?=a)a"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "pattern backreference (not RE2)",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "string",
+      "pattern": "(a)\\1"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "pattern too long",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "string",
+      "pattern": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "pattern not a string",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "string",
+      "pattern": 1
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "unknown type",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "date"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "negative minItems",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "minItems": -1
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "anyOf empty",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "anyOf": []
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "nested defs",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false,
+      "$defs": {
+       "z": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "schema with file loader",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false,
+    "$schema": "file:///etc/hostname"
+   }
+  },
+  {
+   "name": "id file base with relative ref",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "$ref": "secret.json"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false,
+    "$id": "file:///etc/"
+   }
+  }
+ ]
+}

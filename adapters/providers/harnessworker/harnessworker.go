@@ -34,6 +34,7 @@ import (
 	"idp-host/internal/agui"
 	"idp-host/internal/model"
 	"idp-host/internal/observability"
+	"idp-host/internal/structout"
 )
 
 // Config of one harness worker.
@@ -120,7 +121,14 @@ func (p *Provider) Complete(ctx context.Context, req model.Request, onDelta func
 	if msgs == nil {
 		msgs = []agui.Message{}
 	}
-	body, err := json.Marshal(wireRequest{Model: req.Model, Instructions: req.Instructions, Messages: msgs, Tools: tools, Temperature: req.Temperature, MaxOutputTokens: req.MaxOutputTokens})
+	instructions := req.Instructions
+	if req.Output != nil { // D129: the worker is asked in the prompt only
+		if instructions != "" {
+			instructions += "\n\n"
+		}
+		instructions += structout.SchemaPrompt(req.Output.Schema)
+	}
+	body, err := json.Marshal(wireRequest{Model: req.Model, Instructions: instructions, Messages: msgs, Tools: tools, Temperature: req.Temperature, MaxOutputTokens: req.MaxOutputTokens})
 	if err != nil {
 		return nil, &model.Error{Code: "schema"}
 	}

@@ -34,6 +34,7 @@ import (
 	"idp-host/internal/model"
 	"idp-host/internal/observability"
 	"idp-host/internal/run"
+	"idp-host/internal/structout"
 )
 
 // Store is what the harness needs from the run store. Every method is fenced by the claim.
@@ -170,6 +171,9 @@ type Harness struct {
 	// CancelPoll is how often a run in progress asks the store whether its owner asked to cancel it (default 1 s, D46).
 	CancelPoll time.Duration
 
+	// Processor is called with the validated answer of an agent that delivers an activity (D133); nil: none.
+	Processor OutputProcessor
+
 	DeltaFlush  time.Duration // how often streamed text is persisted (default 50 ms)
 	ToolTimeout time.Duration // per tool call (default 60 s)
 	// D40, D52: ToolResultLimit is the bytes of one tool result handed to the model (default 16 KiB), the model reads the
@@ -271,6 +275,8 @@ type turn struct {
 	cmiLoaded  bool                                 // cmiCred was asked of the store
 	cmiFailed  bool                                 // the member's CMI credential could not be renewed: no more calls this turn (D68)
 	kTools     []string                             // the knowledge tools this turn offers (setupKnowledge)
+	structDoc  *structout.Document                  // the structured answer of the attempt being judged (D130)
+	lastPrompt int                                  // the prompt tokens of the last attempt, for the estimate's correction
 	outSchema  map[string]json.RawMessage           // the outputSchema each outward tool listed, pinned for the turn (D71)
 }
 
@@ -337,7 +343,14 @@ func (h *Harness) Run(ctx context.Context, c *run.Claim) (err error) {
 	}
 	t := &turn{h: h, ctx: ctx, claim: c, rc: rc, def: rc.Release.Effective(), messages: rc.Messages, stop: run.StopChan(ctx), frontend: map[string]bool{}, visible: map[string]bool{}, external: map[string]bool{}, marked: map[string]bool{}, gatewayExt: map[string]bool{}, repeatable: map[string]bool{}, readOnly: map[string]bool{},
 		subagents: map[string]agent.EmbeddedSubagent{}, resources: rc.Release.OnDemandResources()}
-	if rc.Run.Input.ToolExecution == run.ToolExecutionCaller {
+	if t.def.Output != nil {
+		// D132: an agent whose answer is structured output gets no tool by any path: no gateway tool, no frontend tool, no knowledge tool, no
+		// sub-agent, no skill resource, and one model step (the attempts at a valid answer are within the step)
+		t.def.Tools = agent.ToolPolicy{Allow: []string{}}
+		t.def.Context.Tools = nil
+		t.def.Limits.MaxSteps = 1
+		t.resources = nil
+	} else if rc.Run.Input.ToolExecution == run.ToolExecutionCaller {
 		// ADR-0001 D19: the caller executes every tool. No gateway tools are offered (the release's
 		// and its skills' alike), no sub-agents and no resources, and the run is one model call: a
 		// final answer, or proposals the caller executes and answers in its next run.
@@ -361,7 +374,9 @@ func (h *Harness) Run(ctx context.Context, c *run.Claim) (err error) {
 	}
 	t.output = out
 	for _, ft := range rc.Run.Input.Tools {
-		t.frontend[ft.Name] = true
+		if t.def.Output == nil {
+			t.frontend[ft.Name] = true
+		}
 	}
 	// a previous turn's confirmations
 	for _, tc := range rc.ToolCalls {
@@ -696,6 +711,9 @@ func (t *turn) prepareTools() error {
 		}
 	}
 	for _, ft := range t.rc.Run.Input.Tools {
+		if t.def.Output != nil {
+			break // D132
+		}
 		if t.visible[ft.Name] || agent.Reserved(ft.Name) {
 			h.Log.Warn("frontend tool shadows a gateway or HOST tool and is ignored", "tool", ft.Name)
 			delete(t.frontend, ft.Name)
@@ -705,6 +723,9 @@ func (t *turn) prepareTools() error {
 	}
 	// HOST tools (D22, D23): sub-agents and on-demand skill resources, in release order
 	for _, ref := range t.rc.Release.Definition.Subagents {
+		if t.def.Output != nil {
+			break // D132
+		}
 		name := agent.SubagentToolName(ref.Name)
 		if _, ok := t.subagents[name]; !ok {
 			continue
@@ -1467,18 +1488,19 @@ func (t *turn) invoke(ctx context.Context, tc run.ToolCall, args json.RawMessage
 }
 
 type streamer struct {
-	mu      sync.Mutex
-	t       *turn
-	msgID   string
-	started bool
-	buf     strings.Builder
-	full    strings.Builder // everything streamed so far (output guard, D28)
-	out     *guard.Output
-	strict  bool   // release nothing before the final checks
-	blocked string // the blocked pattern that ended the stream
-	last    time.Time
-	err     error
-	cancel  context.CancelFunc
+	mu         sync.Mutex
+	t          *turn
+	msgID      string
+	started    bool
+	buf        strings.Builder
+	full       strings.Builder // everything streamed so far (output guard, D28)
+	out        *guard.Output
+	strict     bool   // release nothing before the final checks
+	structured bool   // the answer is structured output (D130): nothing is streamed, and what was received does not count as sent
+	blocked    string // the blocked pattern that ended the stream
+	last       time.Time
+	err        error
+	cancel     context.CancelFunc
 }
 
 // recordSpentStep is what a worker whose claim was lost mid-call still does (H6): the store refuses the write but, for a run that was erased,
@@ -1553,6 +1575,9 @@ func (s *streamer) flushLocked() {
 func (s *streamer) streamed() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.structured {
+		return s.started // D131: nothing of a structured answer is sent before it is validated, so a failed attempt may be replaced by another
+	}
 	return s.full.Len() > 0
 }
 
@@ -1632,6 +1657,14 @@ func (t *turn) loop() error {
 				}
 				return run.ErrFenced
 			}
+			var oi *outputInvalid
+			if errors.As(err, &oi) {
+				_ = h.Store.FinishStep(t.ctx, t.claim, st, nil)
+				if h.Metrics != nil {
+					h.Metrics.StepFinished(st.Provider, st.Model, "output_invalid", st.Latency, model.Usage{PromptTokens: st.PromptTokens, CompletionTokens: st.CompletionTokens})
+				}
+				return h.fail(t.ctx, t.claim, run.FailOutputInvalid, "the model's answer did not conform to the output schema of the agent")
+			}
 			var gb *guardBlock
 			if errors.As(err, &gb) {
 				_ = h.Store.FinishStep(t.ctx, t.claim, st, []agui.Event{agui.Custom(agui.CustomGuardBlocked, map[string]any{"step": step, "rule": gb.rule, "detail": gb.detail})})
@@ -1692,7 +1725,17 @@ func (t *turn) loop() error {
 			h.Metrics.StepFinished(st.Provider, st.Model, st.StopReason, st.Latency, resp.Usage)
 		}
 		events := []agui.Event{}
-		if resp.Message.Content != "" {
+		if o := t.def.Output; o != nil && o.Delivery == agent.DeliverActivity && resp.Message.Content != "" {
+			events = append(events, agui.ActivitySnapshot(resp.Message.ID, o.ActivityType, json.RawMessage(resp.Message.Content)))
+			if h.Processor != nil { // D133: it sees the validated answer and returns events; the thread already holds the answer
+				more, perr := h.Processor.Process(t.ctx, ProcessInput{ThreadID: t.rc.Run.ThreadID, RunID: t.claim.RunID, ActivityType: o.ActivityType, Output: json.RawMessage(resp.Message.Content)})
+				if perr != nil {
+					_ = h.Store.FinishStep(t.ctx, t.claim, st, nil)
+					return h.fail(t.ctx, t.claim, run.FailInternal, "the output processor failed")
+				}
+				events = append(events, more...)
+			}
+		} else if resp.Message.Content != "" {
 			events = append(events, agui.TextMessageEnd(resp.Message.ID))
 		}
 		cutCalls := 0
@@ -1796,6 +1839,9 @@ func (t *turn) finalAnswer() string {
 // of an agent with context.cmi, owned by a subject, ending in a final answer (no tool calls) to a
 // non-empty last user message. Sub-agent and evaluation runs are not remembered.
 func (t *turn) exchange() (cmiclient.Exchange, bool) {
+	if t.def.Output != nil {
+		return cmiclient.Exchange{}, false // D133: no JSON is handed to the CMI and no fact is extracted from it
+	}
 	r := t.h.Remember
 	run := t.rc.Run
 	if r == nil || !t.def.Context.CMI || run.Owner == "" || run.ParentRunID != "" || run.Purpose != "" || len(t.messages) == 0 {
@@ -1923,7 +1969,9 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 	t.attempts, t.askedWait, t.askedCap, t.attemptLog = 0, 0, 0, nil
 	var lastErr error
 	var failed []run.CandidateFailure // D56: who did not answer, in the order asked
-	refused := -1                     // D56: the largest window (0: not known) of a candidate that refused the request as too big; -1: none did
+	var spent spentUsage              // D131: what the attempts whose answer did not hold used; the step records the sum
+	invalidN := 0
+	refused := -1 // D56: the largest window (0: not known) of a candidate that refused the request as too big; -1: none did
 	for i, ref := range refs {
 		if refused >= 0 && !t.windowAbove(ref, refused) {
 			// D56: a candidate refused the request's size; one that is not known to hold more would refuse it too
@@ -1944,14 +1992,43 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 			msgID := h.NewMessageID()
 			mctx, cancel := context.WithCancel(t.callCtx)
 			mctx, endSpan := t.startModelSpan(mctx, step, attempt, ref) // D57
-			s := &streamer{t: t, msgID: msgID, last: h.Now(), cancel: cancel, out: t.output, strict: t.def.Guards.Output.Strict}
+			s := &streamer{t: t, msgID: msgID, last: h.Now(), cancel: cancel, out: t.output, strict: t.def.Guards.Output.Strict || t.def.Output != nil, structured: t.def.Output != nil}
 			start := h.Now()
 			watch := model.NewStopwatch(h.Now) // D54: the adapter says when the request was sent and when the first output came
 			resp, err := p.Complete(mctx, model.Request{Model: ref.Model, Instructions: t.def.Instructions, Messages: msgs, Tools: tools,
-				Temperature: temperature, PresencePenalty: presence, MaxOutputTokens: lim.tokens, Watch: watch}, s.delta)
+				Temperature: temperature, PresencePenalty: presence, MaxOutputTokens: lim.tokens, Effort: t.def.Model.Effort, Output: t.structuredRequest(), Watch: watch}, s.delta)
 			cancel()
 			st.Latency = h.Now().Sub(start)
 			timing := watch.Timing()
+			if err == nil && t.def.Output != nil && s.blocked == "" && t.callCtx.Err() == nil {
+				// D131: the answer is parsed once and validated against the full schema; one that does not hold is not sent, not told to the router,
+				// and replaced by the next candidate within the release's attempts and the budget that is left
+				if doc, bad := t.checkAnswer(resp); bad != nil {
+					spent.add(resp.Usage)
+					invalidN++
+					st.PromptTokens, st.CompletionTokens, st.StopReason = spent.PromptTokens, spent.CompletionTokens, resp.StopReason
+					bad["step"], bad["attempt"], bad["provider"], bad["model"] = step, t.attempts, ref.Provider, ref.Model
+					endSpan(t.logAttempt(ref, st.Latency, timing, &model.Error{Code: "output_invalid"}, false, resp), resp, timing)
+					failed = append(failed, run.CandidateFailure{Provider: ref.Provider, Model: ref.Model, Code: "output_invalid"})
+					st.Failed = failed
+					if aerr := h.Store.AppendEvents(t.ctx, t.claim, []agui.Event{agui.Custom(agui.CustomOutputInvalid, bad)}); aerr != nil {
+						return nil, st, aerr
+					}
+					if invalidN >= t.def.Output.MaxAttempts || i == len(refs)-1 || !t.budgetAllows(spent) {
+						st.ErrorCode = "output_invalid"
+						return nil, st, &outputInvalid{}
+					}
+					break
+				} else {
+					t.structDoc = doc
+					resp.Message.Content = string(doc.Bytes) // D130: what is delivered and stored is what was validated
+					lastPrompt := resp.Usage.PromptTokens
+					resp.Usage.PromptTokens += spent.PromptTokens
+					resp.Usage.CompletionTokens += spent.CompletionTokens
+					resp.Usage.ReasoningTokens += spent.ReasoningTokens
+					t.lastPrompt = lastPrompt
+				}
+			}
 			var runaway *model.Response // D60: an answer the output limit stopped while the window had room
 			if err == nil && resp.StopReason == model.StopLength && t.cutIsRunaway(lim, resp.Usage) {
 				runaway = resp
@@ -1963,7 +2040,7 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 			if cut && err != nil {
 				s.estimate(&st, needs.EstimatedInput) // H6: a call cut short reports no usage, and it is still spent
 			}
-			h.Router.Observe(ref, st.Latency, err != nil && s.blocked == "" && !cut)
+			h.Router.Observe(ref, st.Latency, err != nil && s.blocked == "" && !cut) // (an answer that did not hold never gets here, D131)
 			if ferr := s.finish(); ferr != nil {
 				s.estimate(&st, needs.EstimatedInput) // fenced while streaming (the conversation was deleted): the call is spent all the same
 				return nil, st, ferr
@@ -1979,7 +2056,11 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 				st.PromptTokens, st.CompletionTokens, st.StopReason = resp.Usage.PromptTokens, resp.Usage.CompletionTokens, resp.StopReason
 				st.FirstOutput, st.FirstText, st.AfterFirst = timing.FirstOutput, timing.FirstText, timing.AfterFirst // D54: the successful attempt's
 				st.CachedTokens, st.CacheCreationTokens, st.Server = resp.Usage.CachedTokens, resp.Usage.CacheCreationTokens, resp.Usage.Server
-				t.corr.Observe(t.viewRaw, resp.Usage.PromptTokens) // D52: PromptTokens is the whole prompt, the cached part included (D54)
+				prompt := resp.Usage.PromptTokens
+				if t.def.Output != nil {
+					prompt = t.lastPrompt // the last attempt's own, not the sum of the attempts
+				}
+				t.corr.Observe(t.viewRaw, prompt) // D52: PromptTokens is the whole prompt, the cached part included (D54)
 				if gerr := t.guardOutput(resp); gerr != nil {
 					st.ErrorCode = "guard_blocked"
 					if errors.Is(gerr, errInterrupted) {
@@ -1992,7 +2073,10 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 					}
 					return nil, st, gerr
 				}
-				if resp.Message.Content != "" && !s.started { // non-streaming provider or strict mode: emit the text now
+				if o := t.def.Output; o != nil && o.Delivery == agent.DeliverActivity {
+					resp.Message.ID, resp.Message.Kind, resp.Message.ActivityType = ActivityMessageID(t.claim.RunID), agui.KindActivity, o.ActivityType // D133: the HOST's id, the release's type
+				}
+				if resp.Message.Content != "" && !s.started && (t.def.Output == nil || t.def.Output.Delivery == agent.DeliverMessage) { // non-streaming provider or strict mode: emit the text now
 					if err := h.Store.AppendEvents(t.ctx, t.claim, []agui.Event{agui.TextMessageStart(msgID, agui.RoleAssistant), agui.TextMessageContent(msgID, resp.Message.Content)}); err != nil {
 						return nil, st, err
 					}
@@ -2197,6 +2281,13 @@ func (t *turn) usageEvent(step int, st run.Step, u model.Usage) map[string]any {
 	m := map[string]any{"step": step, "provider": st.Provider, "model": st.Model,
 		"promptTokens": u.PromptTokens, "completionTokens": u.CompletionTokens, "latencyMs": st.Latency.Milliseconds(), "attempts": t.attempts}
 	addTiming(m, st.FirstOutput, st.FirstText, st.AfterFirst)
+	if u.ReasoningTokens > 0 {
+		m["reasoningTokens"] = u.ReasoningTokens
+	}
+	if u.EffortRequested != "" {
+		m["effortRequested"] = u.EffortRequested
+		m["effortApplied"] = u.EffortApplied
+	}
 	if u.CachedTokens != nil {
 		m["cachedTokens"] = *u.CachedTokens
 	}
@@ -2676,6 +2767,20 @@ func (t *turn) guardOutput(resp *model.Response) error {
 	content := resp.Message.Content
 	if content == "" {
 		return nil
+	}
+	if t.def.Output != nil {
+		// D130: the patterns see the raw text, every decoded string and the strings joined by a line break, so that an escape cannot hide a
+		// word; and a redaction would break the JSON, so a hit blocks and nothing is rewritten
+		texts := append([]string{content, strings.Join(t.structDoc.Values, "\n")}, t.structDoc.Strings...)
+		for _, x := range texts {
+			if rule := t.output.Check(x); rule != "" {
+				return &guardBlock{rule: rule, detail: "the answer matched a blocked pattern"}
+			}
+			if _, n := t.output.Redact(x); n > 0 {
+				t.guardMetric("output", "blocked")
+				return &guardBlock{rule: "redaction", detail: "the answer holds text the release redacts, which a structured answer cannot be"}
+			}
+		}
 	}
 	if rule := t.output.Check(content); rule != "" {
 		return &guardBlock{rule: rule, detail: "the answer matched a blocked pattern"}

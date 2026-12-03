@@ -59,16 +59,17 @@ const (
 
 // Failure codes.
 const (
-	FailStepLimit   = "STEP_LIMIT"
-	FailTimeout     = "RUN_TIMEOUT"
-	FailModel       = "MODEL_ERROR"
-	FailGateway     = "GATEWAY_ERROR"
-	FailCredential  = "CREDENTIAL_EXPIRED"
-	FailBudget      = "BUDGET_EXCEEDED"
-	FailInternal    = "INTERNAL"
-	FailReleaseGone = "RELEASE_UNAVAILABLE"
-	FailGuard       = "GUARD_BLOCKED" // the output guard refused the model's answer (D28)
-	FailContext     = "CONTEXT_STALE" // the CMI package the run drew on went stale and the release said fail (CMI D24)
+	FailStepLimit     = "STEP_LIMIT"
+	FailTimeout       = "RUN_TIMEOUT"
+	FailModel         = "MODEL_ERROR"
+	FailGateway       = "GATEWAY_ERROR"
+	FailCredential    = "CREDENTIAL_EXPIRED"
+	FailBudget        = "BUDGET_EXCEEDED"
+	FailInternal      = "INTERNAL"
+	FailReleaseGone   = "RELEASE_UNAVAILABLE"
+	FailGuard         = "GUARD_BLOCKED"  // the output guard refused the model's answer (D28)
+	FailOutputInvalid = "OUTPUT_INVALID" // a structured answer did not conform to the release's schema on any attempt (D131)
+	FailContext       = "CONTEXT_STALE"  // the CMI package the run drew on went stale and the release said fail (CMI D24)
 )
 
 // Refusal is a store decision against a worker's request (quota, missing release) as opposed to an

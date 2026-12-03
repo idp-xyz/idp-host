@@ -19,6 +19,7 @@ import (
 	"idp-host/internal/agui"
 	"idp-host/internal/model"
 	"idp-host/internal/observability"
+	"idp-host/internal/structout"
 )
 
 // Config of one OpenAI-compatible provider.
@@ -42,6 +43,8 @@ type Config struct {
 	// ReasoningEffort declares that the models of this provider take the reasoning_effort field (D63-2: OpenAI's reasoning models,
 	// DeepSeek's none/low/high/max). Without it the field is never sent: a model that does not know it may refuse the request.
 	ReasoningEffort bool
+	// Settings is what the operator says about the models' thinking effort and structured answers (D126, D129).
+	Settings model.ProviderSettings
 	// AllowPlainHTTP permits http:// to non-loopback hosts (development only).
 	AllowPlainHTTP bool
 }
@@ -56,6 +59,14 @@ func New(cfg Config) (*Provider, error) {
 		return nil, fmt.Errorf("provider %s: %w", cfg.Name, err)
 	}
 	cfg.BaseURL = base
+	if cfg.ReasoningEffort { // the old switch: every model of the provider takes reasoning_effort, and off is none
+		legacy := model.ModelSettings{Match: "*", Effort: map[string]map[string]any{}}
+		for _, level := range []string{model.EffortLow, model.EffortMedium, model.EffortHigh} {
+			legacy.Effort[level] = map[string]any{"reasoning_effort": level}
+		}
+		legacy.Effort[model.EffortOff] = map[string]any{"reasoning_effort": "none"}
+		cfg.Settings.Models = append(append([]model.ModelSettings(nil), cfg.Settings.Models...), legacy)
+	}
 	if cfg.HTTP == nil {
 		return nil, errors.New("http client required")
 	}
@@ -102,9 +113,44 @@ type wireToolCall struct {
 func str(s string) *string { return &s }
 
 func (p *Provider) body(req model.Request, stream bool) map[string]any {
+	b, _ := p.build(req, stream)
+	return b
+}
+
+// build is the request body and the effort level whose fragment it carries ("" when none).
+func (p *Provider) build(req model.Request, stream bool) (map[string]any, string) {
 	msgs := make([]any, 0, len(req.Messages)+1)
-	if req.Instructions != "" {
-		msgs = append(msgs, wireMessage{Role: "system", Content: str(req.Instructions)})
+	instructions := req.Instructions
+	var responseFormat any
+	if req.Output != nil {
+		// D129: the provider is asked to constrain its answer as far as the operator says it can; where it is not (or only to write JSON), the
+		// schema is described in the prompt. The HOST validates the answer against the full schema whatever happens here.
+		pol := p.cfg.Settings.StructuredFor(req.Model)
+		switch pol.Mode {
+		case model.StructuredJSONSchema:
+			if view, _, err := structout.View(req.Output.Schema, pol.Transform()); err == nil {
+				name := req.Output.Name
+				if name == "" {
+					name = "answer"
+				}
+				responseFormat = map[string]any{"type": "json_schema", "json_schema": map[string]any{"name": name, "schema": view, "strict": pol.Strict}}
+				break
+			}
+			fallthrough
+		case model.StructuredJSONObject:
+			if pol.Mode == model.StructuredJSONObject {
+				responseFormat = map[string]any{"type": "json_object"}
+			}
+			fallthrough
+		default:
+			if instructions != "" {
+				instructions += "\n\n"
+			}
+			instructions += structout.SchemaPrompt(req.Output.Schema)
+		}
+	}
+	if instructions != "" {
+		msgs = append(msgs, wireMessage{Role: "system", Content: str(instructions)})
 	}
 	for _, m := range req.Messages {
 		switch m.Role {
@@ -157,17 +203,14 @@ func (p *Provider) body(req model.Request, stream bool) map[string]any {
 	if req.MaxOutputTokens > 0 {
 		b[p.cfg.MaxTokensField] = req.MaxOutputTokens
 	}
-	switch effort := req.Effort; { // D63-2, as far as the question rewrite needs it; only for a provider that declared it takes the field
-	case !p.cfg.ReasoningEffort:
-	case effort == model.EffortLow || effort == model.EffortMedium || effort == model.EffortHigh:
-		b["reasoning_effort"] = effort
-	case effort == model.EffortOff:
-		b["reasoning_effort"] = "none"
+	if responseFormat != nil {
+		b["response_format"] = responseFormat
 	}
+	applied := p.cfg.Settings.ApplyEffort(b, req.Model, req.Effort) // D126: the operator's fragment for the model, the effort of the release
 	if stream && p.cfg.UsageInStream {
 		b["stream_options"] = map[string]any{"include_usage": true}
 	}
-	return b
+	return b, applied
 }
 
 type chunk struct {
@@ -194,6 +237,9 @@ type chunk struct {
 		PromptTokensDetails *struct {
 			CachedTokens *int `json:"cached_tokens"`
 		} `json:"prompt_tokens_details"`
+		CompletionTokensDetails *struct {
+			ReasoningTokens *int `json:"reasoning_tokens"`
+		} `json:"completion_tokens_details"`
 	} `json:"usage"`
 	// Timings is llama.cpp's own account of the call (D54): sent in the last chunk of a stream (and of a plain answer)
 	// without any request option, in every chunk with timings_per_token. Other servers do not send it.
@@ -224,6 +270,9 @@ func (a *accumulator) apply(c *chunk, onDelta func(model.Delta)) {
 		// llama.cpp's usage_json_oaicompat), so nothing is added back (D54)
 		cached, creation, srv := a.usage.CachedTokens, a.usage.CacheCreationTokens, a.usage.Server
 		a.usage = model.Usage{PromptTokens: c.Usage.PromptTokens, CompletionTokens: c.Usage.CompletionTokens, CachedTokens: cached, CacheCreationTokens: creation, Server: srv}
+		if d := c.Usage.CompletionTokensDetails; d != nil && d.ReasoningTokens != nil {
+			a.usage.ReasoningTokens = *d.ReasoningTokens
+		}
 		if d := c.Usage.PromptTokensDetails; d != nil && d.CachedTokens != nil {
 			n := *d.CachedTokens
 			a.usage.CachedTokens = &n
@@ -338,7 +387,8 @@ func (a *accumulator) response(msgID string) (*model.Response, error) {
 
 // Complete implements model.Provider with a streaming request.
 func (p *Provider) Complete(ctx context.Context, req model.Request, onDelta func(model.Delta)) (*model.Response, error) {
-	raw, err := json.Marshal(p.body(req, true))
+	reqBody, applied := p.build(req, true)
+	raw, err := json.Marshal(reqBody)
 	if err != nil {
 		return nil, err
 	}
@@ -389,7 +439,7 @@ func (p *Provider) Complete(ctx context.Context, req model.Request, onDelta func
 			return nil, model.ClassifyStreamError(*c.Error)
 		}
 		acc.apply(&c, onDelta) // acc has no watch here: nothing was streamed, so the first output stays absent (D54)
-		return acc.response(p.cfg.NewMessageID())
+		return stamped(acc.response(p.cfg.NewMessageID()))(req.Effort, applied)
 	}
 	acc.watch = req.Watch
 	sc := bufio.NewScanner(stream)
@@ -437,5 +487,15 @@ func (p *Provider) Complete(ctx context.Context, req model.Request, onDelta func
 		return nil, watch.StreamError(ctx)
 	}
 	req.Watch.Done()
-	return acc.response(p.cfg.NewMessageID())
+	return stamped(acc.response(p.cfg.NewMessageID()))(req.Effort, applied)
+}
+
+// stamped records on a finished call which effort was asked and which level's fragment was sent.
+func stamped(resp *model.Response, err error) func(requested, applied string) (*model.Response, error) {
+	return func(requested, applied string) (*model.Response, error) {
+		if resp != nil {
+			resp.Usage.EffortRequested, resp.Usage.EffortApplied = requested, applied
+		}
+		return resp, err
+	}
 }
