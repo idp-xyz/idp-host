@@ -286,6 +286,9 @@ type turn struct {
 	attemptUsage *model.Usage                         // the usage of the attempt that held, apart from the attempts before it (metrics are per attempt)
 	lastPrompt   int                                  // the prompt tokens of the last attempt, for the estimate's correction
 	outSchema    map[string]json.RawMessage           // the outputSchema each outward tool listed, pinned for the turn (D71)
+	lg           *loopGuard                           // the failures of the run's tools, rebuilt from the stored thread (D152)
+	openWorld    map[string]bool                      // gateway tool -> the gateway lists it with openWorldHint true
+	memberText   map[string][]string                  // gateway tool -> the properties that take text for the member (D150)
 }
 
 // ctxLock is a mutex whose wait ends with a context: a call that is cancelled or past its deadline does not stay queued behind a renewal that
@@ -358,7 +361,7 @@ func (h *Harness) Run(ctx context.Context, c *run.Claim) (err error) {
 		// D35: a run claimed after its deadline does nothing more, not even a call its owner confirmed
 		return h.fail(ctx, c, run.FailTimeout, timeoutMessage)
 	}
-	t = &turn{h: h, ctx: ctx, claim: c, rc: rc, def: rc.Release.Effective(), messages: rc.Messages, stop: run.StopChan(ctx), frontend: map[string]bool{}, visible: map[string]bool{}, external: map[string]bool{}, marked: map[string]bool{}, gatewayExt: map[string]bool{}, repeatable: map[string]bool{}, readOnly: map[string]bool{},
+	t = &turn{h: h, ctx: ctx, claim: c, rc: rc, def: rc.Release.Effective(), messages: rc.Messages, stop: run.StopChan(ctx), frontend: map[string]bool{}, visible: map[string]bool{}, external: map[string]bool{}, marked: map[string]bool{}, gatewayExt: map[string]bool{}, repeatable: map[string]bool{}, readOnly: map[string]bool{}, openWorld: map[string]bool{}, memberText: map[string][]string{},
 		subagents: map[string]agent.EmbeddedSubagent{}, resources: rc.Release.OnDemandResources()}
 	if t.def.NoTools() {
 		// D132: an agent whose answer is structured output, or that thinks (an effort other than off), gets no tool by any path: no gateway tool, no frontend tool, no knowledge tool, no
@@ -437,6 +440,7 @@ func (t *turn) proceed() error {
 	if err := t.prepareTools(); err != nil {
 		return err
 	}
+	t.loopRebuild() // D152
 	if rest, err := t.repairLastTurn(); err != nil || rest != "" {
 		return err
 	}
@@ -742,6 +746,12 @@ func (t *turn) prepareTools() error {
 			if tool.SafeToRepeat() {
 				t.repeatable[tool.Name] = true
 			}
+			if tool.Annotations.OpenWorldHint {
+				t.openWorld[tool.Name] = true
+			}
+			if names := memberTextProperties(tool.InputSchema); len(names) > 0 {
+				t.memberText[tool.Name] = names
+			}
 			if tool.Annotations.ReadOnlyHint {
 				t.readOnly[tool.Name] = true // D53: only the gateway's read-only statement, not idempotent
 			}
@@ -754,6 +764,9 @@ func (t *turn) prepareTools() error {
 			desc := tool.Description
 			if desc == "" {
 				desc = tool.Title
+			}
+			if !t.mayOffer(tool.Name) {
+				continue // D148: a run that cannot deliver a file is not offered a tool that delivers one; a call of it is refused with what to do instead
 			}
 			t.tools = append(t.tools, model.ToolSpec{Name: tool.Name, Description: desc, Parameters: tool.InputSchema})
 		}
@@ -826,6 +839,12 @@ func fileProperties(schema json.RawMessage) map[string]string {
 // returns the arguments to send, whether the call delivers a file, and a message for the model when the call cannot be
 // made. The recorded call, the confirmation and the event log keep what the model wrote.
 func (t *turn) fileArguments(tc run.ToolCall) (json.RawMessage, bool, string, error) {
+	if r := t.memberTextRefusal(tc); r != "" {
+		return nil, false, r, nil // D150: nothing is rewritten; the call is not made
+	}
+	if !t.mayOffer(tc.Tool) {
+		return nil, false, refusalCannotDeliver, nil // D148: also when the call left the target out
+	}
 	props := t.fileProps[tc.Tool]
 	if len(props) == 0 {
 		return json.RawMessage(tc.Arguments), false, "", nil
@@ -1129,7 +1148,7 @@ func (t *turn) resolveDecided() error {
 			if reason == "" {
 				reason = "tool not available to this agent"
 			}
-			if err := t.answer(tc, run.CallDenied, "", reason); err != nil {
+			if err := t.answerDenied(tc, reason); err != nil {
 				return err
 			}
 		case run.CallRejected, run.CallExpired:
@@ -1394,7 +1413,7 @@ func (t *turn) execute(tc run.ToolCall) (bool, error) {
 		return false, err
 	}
 	if refusal != "" {
-		return false, t.answer(tc, run.CallFailed, "", refusal)
+		return t.settleOutcome(tc, callOutcome{state: run.CallFailed, errText: refusal}) // counted by the loop guard like any failure
 	}
 	if err := h.Store.UpdateToolCall(t.ctx, t.claim, tc.ID, run.CallExecuting, "", false, nil); err != nil {
 		return false, err
@@ -1426,6 +1445,7 @@ func (t *turn) settleOutcome(tc run.ToolCall, o callOutcome) (bool, error) {
 	if o.authConn != "" {
 		events = append(events, agui.Custom(agui.CustomAuthorizationRequired, map[string]any{"toolCallId": tc.ID, "tool": tc.Tool, "connection": o.authConn}))
 	}
+	events = append(events, t.loopObserve(tc, &o)...) // D152: the call has run; what it came to is counted and the advice follows its result
 	var err error
 	if o.web != nil && o.ok {
 		err = t.answerWeb(tc, o, events)
@@ -2481,6 +2501,9 @@ func (t *turn) classify(step int, msg agui.Message) ([]run.ToolCall, []agui.Even
 			events = append(events, agui.Custom(agui.CustomToolDenied, map[string]any{"toolCallId": tc.ID, "tool": tc.Tool, "reason": tc.Result}))
 		case t.frontend[tc.Tool]:
 			tc.State = run.CallFrontend
+		case t.lg != nil && t.lg.withdrawn[tc.Tool]:
+			tc.State, tc.Result = run.CallDenied, refusalWithdrawn // D153
+			events = append(events, agui.Custom(agui.CustomToolDenied, map[string]any{"toolCallId": tc.ID, "tool": tc.Tool, "reason": "withdrawn"}))
 		case !t.visible[tc.Tool] && !t.hostTool(tc.Tool):
 			tc.State, tc.Result = run.CallDenied, "tool not available to this agent"
 			events = append(events, agui.Custom(agui.CustomToolDenied, map[string]any{"toolCallId": tc.ID, "tool": tc.Tool, "reason": tc.Result}))
@@ -2534,7 +2557,7 @@ func (t *turn) dispatch(records []run.ToolCall, interrupts []map[string]any) (st
 		case run.CallDenied:
 			// the reason was decided by classify and stored with the record (D47), so a worker that finds the record
 			// unanswered answers it the same way
-			if err := t.answer(tc, run.CallDenied, "", tc.Result); err != nil {
+			if err := t.answerDenied(tc, tc.Result); err != nil {
 				return "", err
 			}
 		case run.CallConfirmed:

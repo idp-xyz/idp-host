@@ -351,6 +351,9 @@ const (
 	// schema), instanceLocation?, keywordLocation?}. Locations only; never the model's text or a value of it.
 	CustomOutputInvalid = "idp.host/output.invalid"
 	CustomToolDenied    = "idp.host/tool.denied"
+	// CustomToolLoop: a tool failed the same way again and again (D152-D154): {tool, class, code, count, action (advise | withdraw)}. It never
+	// carries the text of the error.
+	CustomToolLoop = "idp.host/tool.loop"
 	// CustomToolInterrupted: a tool call was cut short and was either sent again or answered as interrupted (D47).
 	// Payload {toolCallId, tool, resent, reason}; reason is worker_stopped, deadline or canceled.
 	CustomToolInterrupted = "idp.host/tool.interrupted"

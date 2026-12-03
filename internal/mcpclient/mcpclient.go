@@ -254,6 +254,8 @@ func externalMarker(meta json.RawMessage) bool {
 type ToolAnnotations struct {
 	ReadOnlyHint   bool `json:"readOnlyHint,omitempty"`
 	IdempotentHint bool `json:"idempotentHint,omitempty"`
+	// OpenWorldHint says the tool reaches things outside the gateway (the web): a failure of it is told apart by its arguments (D153).
+	OpenWorldHint bool `json:"openWorldHint,omitempty"`
 }
 
 // SafeToRepeat reports whether the tool says that calling it again with the same arguments does no harm: it only reads,

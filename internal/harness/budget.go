@@ -77,14 +77,17 @@ func (t *turn) wrappingUp() bool {
 	if t.step == 0 || max < wrapUpSteps+1 || t.step <= max-wrapUpSteps {
 		return false
 	}
-	for _, props := range t.fileProps {
-		for _, format := range props {
-			if format == fileDelivery {
-				return true
-			}
+	if !t.rc.Run.Input.Delivery {
+		return false // D148: a run that cannot deliver has nothing to wrap up with
+	}
+	offered := false
+	for name := range t.fileProps {
+		if t.delivers(name) && !t.lg.isWithdrawn(name) {
+			offered = true
 		}
 	}
-	return false
+	// D149: only when a workspace of the run holds a file that was not delivered. A delivering tool among the tools is not a reason.
+	return offered && t.undelivered()
 }
 
 // delivers reports whether the tool's schema takes a file the run delivers (idp-delivery).
@@ -99,14 +102,16 @@ func (t *turn) delivers(name string) bool {
 
 // modelTools is the tool list for this step: during wrap-up, only the tools that deliver a file.
 func (t *turn) modelTools() []model.ToolSpec {
-	if !t.wrappingUp() {
+	wrap := t.wrappingUp()
+	if !wrap && len(t.lg.withdrawnTools()) == 0 {
 		return t.tools
 	}
-	var out []model.ToolSpec
+	out := make([]model.ToolSpec, 0, len(t.tools))
 	for _, tool := range t.tools {
-		if t.delivers(tool.Name) {
-			out = append(out, tool)
+		if t.lg.isWithdrawn(tool.Name) || (wrap && !t.delivers(tool.Name)) { // D153: a withdrawn tool is not offered for the rest of the run
+			continue
 		}
+		out = append(out, tool)
 	}
 	return out
 }

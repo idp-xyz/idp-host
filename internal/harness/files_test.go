@@ -137,8 +137,8 @@ func TestFileReferencesTheRunDoesNotHaveAreRefused(t *testing.T) {
 		{"sandbox_import_file", `{"workspaceId":"w","source":"` + readTicket + `","path":"a"}`, "must be attachment:N"},
 		{"sandbox_import_file", `{"workspaceId":"w","source":"attachment:0","path":"a"}`, "must be attachment:N"},
 		{"sandbox_import_file", `{"workspaceId":"w","source":7,"path":"a"}`, "must be a string"},
-		{"sandbox_export_file", `{"workspaceId":"w","path":"a","target":"output"}`, "cannot be delivered"},
-		{"sandbox_export_file", `{"workspaceId":"w","path":"a","target":"elsewhere"}`, "must be output"},
+		{"sandbox_export_file", `{"workspaceId":"w","path":"a","target":"output"}`, refusalZH},    // D148: the refusal says what to do instead
+		{"sandbox_export_file", `{"workspaceId":"w","path":"a","target":"elsewhere"}`, refusalZH}, // a run that cannot deliver is refused before the target is read
 	} {
 		_, _, refusal, err := turn.fileArguments(run.ToolCall{ID: "c", Tool: c.tool, Arguments: c.args})
 		if err != nil || !strings.Contains(refusal, c.want) {

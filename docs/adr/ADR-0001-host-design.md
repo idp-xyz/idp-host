@@ -2365,3 +2365,43 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | 实例的键超过 4 096 字节是 `output.invalid`（严格解析） | 去掉上限 | TestTheCapsOnNamesBoundsAndInstanceKeys |
 
 **一个诚实的发现：** 加了结构性上限之后，按字节的扣费在时间上已是二阶的：上限把最坏情形限得很紧，而且几项扣费互相重叠（按总字节扣的排序已经盖住了查找）。拿掉其中一项，**成本模型的时间测试不再变红**（第一次移除行就是这样：前五行没有变红）。所以另写了 `TestTheChargesArePinnedToTheSizeOfWhatTheyRead`：对已知的输入，按模型算出该扣多少单位（`required` 的 1 024 字节名字 18 单位；4 096 字节的键 582 单位，其中排序 515、查找 65；64 位有效数字、指数 400 的 `minimum`、`maximum` 各 28 单位），逐项钉住；上面前五行的移除由它变红，上限的几行由 `TestTheCapsOnNamesBoundsAndInstanceKeys` 变红。成本模型的时间测试仍然是守卫（它抓的是没人想到的新循环）。
+
+## 交付与循环止损（D148–D155；设计见 docs/adr/delegated-delivery-and-export-design.md §6.2–§6.4）
+
+起因是一次所有者试用：子智能体调用了 `sandbox_export_file` 28 次，模型循环了 11 分钟。子运行拿不到票据（D37 不变，§6.1 不做继承与镜像），所以每次调用都被拒，模型却不知道该怎么办。以下是**决策人委托维护方决定**（2026-12-03），先写测试、跑红，再实现，最后做移除行。契约 `idp.host` 仍是 1.16.0：没有新字段，事件名写在文档里，不在 `schema.json`；`idp-member-text` 是网关工具 Schema 里的 `format`，与 `idp-delivery` 同类。
+
+| # | 决定 | 依据 |
+|---|---|---|
+| D148 | **不能交付的运行不提供交付工具。** `prepareTools` 不把带 `idp-delivery` 属性的工具交给 `Input.Delivery` 为假的运行（子运行与没有交付的根运行）。工具仍在 `visible` 里，被强行调用时在发往网关之前、不论有没有写 `target`，都得到可以照着做的拒绝："这个运行不能交付文件。在回答里写明工作区号和文件路径，交给调用你的一方；不要再调用这个工具。"（后接英文对照）。该拒绝计入 D152 | 没有票据的调用只会被拒；与其让模型去试，不如不给，给了也要说清楚改做什么 |
+| D149 | **D41 ② 的收尾只在"能交付、且有没交付的文件"时开始。** `wrappingUp()` 要求 `Input.Delivery` 为真、有未撤下的交付工具，并且对话里读得出沙箱工作区有未交付的文件：成功的 `sandbox_write_file` 之后没有对该路径的成功导出，或成功的 `sandbox_run` 之后没有成功的导出（不询问沙箱，只读已存的调用；导出一个文件即视为这之前命令产生的文件已处置）。"有一个交付工具"不再算数 | 否则较长的联网运行到最后两步只剩 `document_export`，模型被逼着去生成一个 PDF |
+| D150 | **交给成员的文字也过 D28 护栏。** 工具参数里 `format: idp-member-text` 的属性，在调用之前过租户与发布件的禁用模式；命中就拒绝调用（`blocked pattern`，不含原文），不改写、不脱敏。别的属性里的同样文字不受影响 | 这些文字会原样出现在成员拿到的文件里，绕过了回答的输出护栏 |
+| D151 | **失败的认定（键）。** 键为（工具，类别，代码）：HOST 的拒绝用固定代码（`cannot_deliver`、`member_text_blocked`、`wrap_up`、`not_available` 等，其余按规范化文本的哈希）；网关错误用 RPC 代码，-32602 再加规范化后的原因；HTTP 错误用状态码；工具自己的错误用结构化的 `errorCode`（HOST 在结果里追加一行 `errorCode: X`，使它随消息存下来；`structuredContent.errorCode` 与文本里的 `errorCode` 同样被读），没有就用文本的哈希。哈希之前：去掉调用参数里的字符串值（错误常回显它们）、转小写、再去掉引号里的字符串、UUID、路径、十六进制串、数字。`openWorldHint` 为真的工具（或对外工具）另加参数摘要。**不计入：** -32029、429、5xx、工具超时、沙箱容量不足或忙、被打断、成员拒绝与确认过期、"调用前运行已结束"。策略拒绝（DENIED）**计入**；它在 `classify` 里决定，经 `answerDenied` 计数 | 同一种失败换参数也是同一种；开放世界的工具一组网址同样失败不该把运行停住；服务端的暂时状况不是模型的错 |
+| D152 | **怎么执行。** 调用照常执行，之后在结果后面附提示（以 `\n\n[HOST] ` 开头，判定类别前先切掉）；不预判。同一步（同一条助手消息）里同一个键只计一次，并行的一组（D53）计一次。同一工具成功一次，它的所有键与总数清零。计数每个 turn 从已存的工具消息重建（上一条用户消息之后的消息，即本次运行的），所以续跑与被重新认领不会丢；只有网关工具才计 | 提示附在结果后面，模型改正参数后的重试不会被拦（D39） |
+| D153 | **阈值。** 同一个键第 3 次失败附提示（第 3、4 次），第 5 次**撤下这个工具**：之后不在工具表里，被调用就记为 DENIED（`withdrawn`，不再计数），运行不失败，模型的文字回答保留。同一个工具不论哪个键，累计第 8 次失败也撤下。成功清零，但已撤下的不恢复 | 防止在两种错误之间来回切换 |
+| D154 | **提示措辞与事件。** 根运行："告诉成员原因，或者改用别的办法"；子运行："在回答里说明原因和没能完成的部分，交给调用你的一方"（各带英文对照）。事件 `idp.host/tool.loop {tool, class, code, count, action: advise\|withdraw}`，`class` 为 `rpc`、`http`、`transport`、`tool`、`host`；`code` 为代码或哈希前缀；达到总数上限时 `count` 是总数。**不带错误原文**。事件名写在文档里 | 事件给运营看，原文可能含成员的内容（H6） |
+| D155 | **子运行不拿票据（D37 不变）。** 子智能体把文件留在成员的沙箱工作区，在回答里写明工作区号与路径，能交付的父运行用 `sandbox_export_file` 交付；沙箱的 `files.For` 检查文件属于成员。HOST 没有为子运行增加任何票据逻辑 | §6.1 |
+
+**这次先跑红的测试**（实现之前）：`TestARunThatCannotDeliverIsNotOfferedADeliveryToolAndAForcedCallGetsAnActionableRefusal`、`TestAForcedCallWithoutTheTargetIsRefusedToo`、`TestTheTrialsSubagentThatKeptExportingEndsWithinTheGuard`（28 次调用都被拒并在第 5 次撤下）、`TestTheWrapUpIsNotTriggeredByADeliveringToolAloneButByFilesToDeliver`、`TestTextForTheMemberPassesTheBlockedPatternsAndNothingIsRewritten`、`TestTheSameFailureIsAdvisedAgainstThirdAndWithdrawnFifth`、`TestChangingTheArgumentsDoesNotResetTheCountButASuccessDoes`、`TestParallelDuplicateCallsCountOnce`、`TestTheCountsSurviveAReclaim`、`TestFiveDifferentAddressesFailingTheSameWayDoNotWithdrawAnOpenWorldTool`、`TestAPolicyDenialCounts`、`TestEightAlternatingFailuresWithdrawTheTool`、`TestASubagentRunIsToldToSayItInTheAnswer`、`TestOutcomesThatSayNothingAboutTheCallAreNeverCounted`（读已存失败的部分）。后写的 `TestTheKeyOfAFailure`、`TestARunThatCannotDeliverHasNoWrapUp` 在移除行里变红。`TestFileReferencesTheRunDoesNotHaveAreRefused` 改为期待新的拒绝（对没有交付的运行，`target` 之前先拒）。
+
+**移除行（D148–D155）——每一行都跑过：拿掉控制，指定的测试变红，再恢复。**
+
+| 行为 | 移除 | 测试（变红的） |
+|---|---|---|
+| 不提供交付工具 | `prepareTools` 不再跳过 | TestARunThatCannotDeliverIsNotOffered…、TestTheTrialsSubagentThatKeptExportingEndsWithinTheGuard |
+| 可照做的拒绝（不论有无 target） | 去掉 `fileArguments` 开头的检查 | TestARunThatCannotDeliverIsNotOffered…、TestAForcedCallWithoutTheTargetIsRefusedToo |
+| 收尾要求有未交付的文件 | `wrappingUp` 只看有没有交付工具 | TestTheWrapUpIsNotTriggeredByADeliveringToolAloneButByFilesToDeliver |
+| 收尾要求能交付 | 去掉 `Input.Delivery` 检查 | TestARunThatCannotDeliverHasNoWrapUp |
+| 成员文字过护栏 | 去掉检查 | TestTextForTheMemberPassesTheBlockedPatternsAndNothingIsRewritten |
+| 每步每键只计一次 | 去掉 `seen` | TestParallelDuplicateCallsCountOnce |
+| 成功清零 | 不清键的计数 | TestChangingTheArgumentsDoesNotResetTheCountButASuccessDoes |
+| 从已存消息重建 | 不重建 | TestTheCountsSurviveAReclaim、TestOutcomesThatSay… |
+| 开放世界加参数摘要 | 去掉摘要 | TestFiveDifferentAddressesFailingTheSameWayDoNotWithdrawAnOpenWorldTool |
+| 429 与 5xx 不计 | 去掉 | TestTheKeyOfAFailure |
+| -32029 不计 | 去掉 | TestTheKeyOfAFailure |
+| 超时不计 | 去掉 | TestTheKeyOfAFailure |
+| 工具总数上限 8 | 去掉 | TestEightAlternatingFailuresWithdrawTheTool |
+| 第 5 次撤下 | 去掉 | TestTheSameFailureIsAdvisedAgainstThirdAndWithdrawnFifth、TestChangingThe…、TestTheTrials… |
+| 第 3 次提示 | 去掉 | TestTheSameFailureIsAdvisedAgainstThirdAndWithdrawnFifth、TestParallelDuplicateCallsCountOnce、TestAPolicyDenialCounts |
+| 策略拒绝计入 | `answerDenied` 不计数 | TestAPolicyDenialCounts |
+
+（跑移除行时有两行最初"没有变红"，原因都是测试没有真正守住：成员文字那一行拿掉检查后出现编译错误，不算变红，改为 `&& false` 后变红；收尾要求能交付那一行原来没有测试，补了 `TestARunThatCannotDeliverHasNoWrapUp`；"成功清零"先误移了总数的清零，改为移除键的清零后变红。）
