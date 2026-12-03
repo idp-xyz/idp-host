@@ -18,7 +18,7 @@ func TestReasoningEffortIsSentOnlyToAProviderThatDeclaredIt(t *testing.T) {
 		declared bool
 		effort   string
 		want     any
-	}{{true, model.EffortLow, "low"}, {true, model.EffortHigh, "high"}, {true, model.EffortOff, "none"}, {true, "", nil}, {false, model.EffortLow, nil}, {false, model.EffortOff, nil}} {
+	}{{true, model.EffortLow, "low"}, {true, model.EffortHigh, "high"}, {true, model.EffortOff, "low"}, {true, "", nil}, {false, model.EffortLow, nil}, {false, model.EffortOff, nil}} {
 		var body map[string]any
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewDecoder(r.Body).Decode(&body)

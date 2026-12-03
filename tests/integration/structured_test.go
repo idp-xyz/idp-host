@@ -272,3 +272,36 @@ func TestTheReleaseKeepsTheSchemasKeyOrderAndTheCompileChecksEachCandidate(t *te
 		t.Errorf("a structured sub-agent: %d %v", st, out)
 	}
 }
+
+// Review 1: an effort other than off keeps tools out of the run as a structured answer does; the HOST's own message ids and a NUL are refused
+func TestAnEffortReleaseAndTheHostsOwnIdsAreRefusedByTheAPI(t *testing.T) {
+	x := structuredEnv(t)
+	think := agent.Definition{Instructions: "Think.", Model: agent.ModelProfile{Provider: "fake", Model: "fake-1", Effort: model.EffortHigh}}
+	x.publish("thinker", think)
+	body := func(extra map[string]any) map[string]any {
+		b := runBody("rv-thread", "think about it")
+		for k, v := range extra {
+			b[k] = v
+		}
+		return b
+	}
+	tool := []map[string]any{{"name": "t", "description": "d", "parameters": map[string]any{"type": "object"}}}
+	x.must(422, "POST", "/v1/agents/thinker/runs", "carol", body(map[string]any{"tools": tool}), "Idempotency-Key", "r1")
+	x.must(422, "POST", "/v1/agents/thinker/runs", "carol", body(map[string]any{"forwardedProps": map[string]any{"idp.host/toolExecution": "caller"}}), "Idempotency-Key", "r2")
+	// effort off is an ordinary release: tools stay allowed
+	off := definition("edge", []string{"sum"}, nil)
+	off.Model.Effort = model.EffortOff
+	x.publish("offthinker", off)
+	x.must(202, "POST", "/v1/agents/offthinker/runs", "carol", body(map[string]any{"tools": tool, "threadId": "rv-off"}), "Idempotency-Key", "r3")
+	// a caller's message cannot take the id the HOST gives an activity
+	b := runBody("rv-id", "hi")
+	b["messages"] = []map[string]any{{"id": "act_run_x", "role": "user", "content": "hi"}}
+	x.must(422, "POST", "/v1/agents/thinker/runs", "carol", b, "Idempotency-Key", "r4")
+	// U+0000 in a definition is a 422 naming the field, not a database error
+	bad := definition("edge", nil, nil)
+	bad.Instructions = "help\x00me"
+	st, out := x.call("POST", "/api/v1/agents", "alice", map[string]any{"name": "nul", "displayName": "n", "definition": bad})
+	if st != 422 || !strings.Contains(fmt.Sprint(out), "U+0000") || !strings.Contains(fmt.Sprint(out), "instructions") {
+		t.Errorf("%d %v", st, out)
+	}
+}

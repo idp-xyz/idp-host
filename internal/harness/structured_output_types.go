@@ -75,14 +75,15 @@ func (t *turn) structuredRequest() *model.StructuredRequest {
 }
 
 // checkAnswer judges the answer of one attempt (D130, D131): not cut, no tool call, within the size and depth the release allows, one strict
-// JSON value, valid against the full schema. It returns the parsed answer, or the fields of the output.invalid event: locations, never a value.
-func (t *turn) checkAnswer(resp *model.Response) (*structout.Document, map[string]any) {
+// JSON value, valid against the full schema within the work budget. It returns the parsed answer, or the fields of the output.invalid event
+// (locations, never a value); an error only when the call context ended while it was validating.
+func (t *turn) checkAnswer(resp *model.Response) (*structout.Document, map[string]any, error) {
 	o := t.def.Output
 	switch {
 	case resp.StopReason == model.StopLength:
-		return nil, map[string]any{"stage": "truncated"}
+		return nil, map[string]any{"stage": "truncated"}, nil
 	case len(resp.Message.ToolCalls) > 0:
-		return nil, map[string]any{"stage": "tool_call"}
+		return nil, map[string]any{"stage": "tool_call"}, nil
 	}
 	doc, err := structout.Parse([]byte(resp.Message.Content), o.MaxBytes, o.MaxDepth)
 	if err != nil {
@@ -91,16 +92,22 @@ func (t *turn) checkAnswer(resp *model.Response) (*structout.Document, map[strin
 		if errors.As(err, &pe) {
 			stage = pe.Stage
 		}
-		return nil, map[string]any{"stage": stage}
+		return nil, map[string]any{"stage": stage}, nil
 	}
 	sch, err := answerSchema(o.Schema)
 	if err != nil {
-		return nil, map[string]any{"stage": "schema"}
+		return nil, map[string]any{"stage": "schema"}, nil
 	}
-	if v := sch.Validate(doc.Tree); v != nil {
-		return nil, map[string]any{"stage": "schema", "instanceLocation": v.InstanceLocation, "keywordLocation": v.KeywordLocation}
+	v, err := sch.Validate(t.callCtx, doc.Tree, structout.Budget)
+	switch {
+	case errors.Is(err, structout.ErrBudget):
+		return nil, map[string]any{"stage": "budget"}, nil // D136: the validation passed its work budget
+	case err != nil:
+		return nil, nil, err // the call context ended while validating: the step is cut
+	case v != nil:
+		return nil, map[string]any{"stage": "schema", "instanceLocation": v.InstanceLocation, "keywordLocation": v.KeywordLocation}, nil
 	}
-	return doc, nil
+	return doc, nil, nil
 }
 
 // budgetAllows says whether the run may spend more after the attempts that did not hold: the store's own account of the tenant's day and the
@@ -115,4 +122,31 @@ func (t *turn) budgetAllows(spent spentUsage) bool {
 		return err == nil
 	}
 	return left-int64(spent.PromptTokens+spent.CompletionTokens) > 0
+}
+
+// estimateAttempt is streamer.estimate for the attempt that was cut, added to what the attempts before it used (their usage is real, the cut one's is
+// an estimate, and the step says so).
+func (t *turn) estimateAttempt(s *streamer, st *run.Step, spent spentUsage, prompt int) {
+	if spent.PromptTokens+spent.CompletionTokens == 0 {
+		s.estimate(st, prompt)
+		return
+	}
+	var e run.Step
+	s.estimate(&e, prompt)
+	st.PromptTokens, st.CompletionTokens, st.UsageEstimated = spent.PromptTokens+e.PromptTokens, spent.CompletionTokens+e.CompletionTokens, true
+}
+
+// metricUsage is the usage the step metric is given for the attempt that held: its own, not the sum of the attempts that did not (those were counted
+// with their own providers and models).
+func (t *turn) metricUsage(u model.Usage) model.Usage {
+	if t.attemptUsage != nil {
+		return *t.attemptUsage
+	}
+	return u
+}
+
+// Abort fails a run whose turn panicked (the worker's recover calls it): an internal error, nothing of the panic in the message.
+func (h *Harness) Abort(ctx context.Context, c *run.Claim, message string) error {
+	h.defaults()
+	return h.fail(ctx, c, run.FailInternal, message)
 }

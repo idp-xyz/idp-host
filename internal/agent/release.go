@@ -489,7 +489,7 @@ func (d *Definition) Validate() error {
 	if !validEffort(d.Model.Effort) {
 		bad("model.effort must be off, low, medium or high")
 	}
-	if what := d.noTools(); what != "" && d.Model.Effort != "" {
+	if what := d.noTools(); what != "" && d.Model.Effort != "" && d.Model.Effort != EffortOff {
 		bad("model.effort is only for a release without %s", what)
 	}
 	if o := d.Output; o != nil {
@@ -497,6 +497,10 @@ func (d *Definition) Validate() error {
 			bad("a release with structured output has no %s (output)", what)
 		}
 		o.validate(bad)
+	}
+	if path := nulField(d); path != "" {
+		// a json column accepts U+0000 where jsonb refused it, and a NUL then breaks every query that reads the definition as jsonb (D138)
+		bad("%s contains U+0000", path)
 	}
 	l := d.Limits
 	if l.MaxSteps < 1 || l.MaxSteps > 200 || l.MaxToolCallsPerStep < 1 || l.MaxToolCallsPerStep > 64 ||

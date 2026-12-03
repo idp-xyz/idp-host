@@ -12,7 +12,12 @@ import (
 type Transform struct {
 	Drop       []string
 	InlineRefs bool
+	// MaxBytes bounds the view while it is built (inlining can make it grow exponentially): the provider's declared byte limit, else DefaultViewBytes.
+	MaxBytes int
 }
+
+// DefaultViewBytes is the bound of a view whose provider declares none.
+const DefaultViewBytes = 256 << 10
 
 // ViewStats measure the schema a provider is sent.
 type ViewStats struct {
@@ -62,7 +67,11 @@ func View(raw json.RawMessage, t Transform) (json.RawMessage, ViewStats, error) 
 	var cur any = root
 	if t.InlineRefs {
 		var err error
-		if cur, err = inline(root, defs, 0); err != nil {
+		limit := t.MaxBytes
+		if limit <= 0 {
+			limit = DefaultViewBytes
+		}
+		if cur, err = inline(root, defs, 0, &viewBudget{left: limit}); err != nil {
 			return nil, ViewStats{}, err
 		}
 		cur.(*Obj).del("$defs")
@@ -83,7 +92,19 @@ func View(raw json.RawMessage, t Transform) (json.RawMessage, ViewStats, error) 
 	return out, st, nil
 }
 
-func inline(v any, defs *Obj, depth int) (any, error) {
+// viewBudget counts the bytes of the view as it is built: inlining a definition that is used three times per level makes the view grow as 3^levels, so the
+// building stops as soon as it passes the bound (a 2.2 KB schema made a 36 MB view).
+type viewBudget struct{ left int }
+
+func (b *viewBudget) spend(n int) error {
+	b.left -= n
+	if b.left < 0 {
+		return errors.New("the provider view is too large")
+	}
+	return nil
+}
+
+func inline(v any, defs *Obj, depth int, b *viewBudget) (any, error) {
 	if depth > 64 {
 		return nil, errors.New("references nest too deep to inline")
 	}
@@ -94,7 +115,7 @@ func inline(v any, defs *Obj, depth int) (any, error) {
 			if !ok {
 				return nil, errors.New("a $ref names a definition that is not there")
 			}
-			target, err := inline(def, defs, depth+1)
+			target, err := inline(def, defs, depth+1, b)
 			if err != nil {
 				return nil, err
 			}
@@ -103,7 +124,7 @@ func inline(v any, defs *Obj, depth int) (any, error) {
 				if k == "$ref" {
 					continue
 				}
-				x, err := inline(t.Vals[k], defs, depth+1)
+				x, err := inline(t.Vals[k], defs, depth+1, b)
 				if err != nil {
 					return nil, err
 				}
@@ -113,21 +134,26 @@ func inline(v any, defs *Obj, depth int) (any, error) {
 		}
 		c := newObj()
 		for _, k := range t.Keys {
+			if err := b.spend(len(k) + 4); err != nil {
+				return nil, err
+			}
 			if isLiteral(k) {
 				c.set(k, t.Vals[k])
 				continue
 			}
-			x, err := inline(t.Vals[k], defs, depth+1)
+			x, err := inline(t.Vals[k], defs, depth+1, b)
 			if err != nil {
 				return nil, err
 			}
 			c.set(k, x)
 		}
 		return c, nil
+	case string:
+		return v, b.spend(len(t) + 2)
 	case []any:
 		out := make([]any, len(t))
 		for i, x := range t {
-			y, err := inline(x, defs, depth+1)
+			y, err := inline(x, defs, depth+1, b)
 			if err != nil {
 				return nil, err
 			}

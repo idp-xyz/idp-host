@@ -205,6 +205,28 @@
     ],
     "additionalProperties": false
    }
+  },
+  {
+   "name": "ref with annotation siblings",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "$ref": "#/$defs/s",
+      "description": "d",
+      "title": "t"
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false,
+    "$defs": {
+     "s": {
+      "type": "string"
+     }
+    }
+   }
   }
  ],
  "bad": [
@@ -925,6 +947,141 @@
     ],
     "additionalProperties": false,
     "$id": "file:///etc/"
+   }
+  },
+  {
+   "name": "ref with a sibling assertion",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "$ref": "#/$defs/s",
+      "minLength": 1
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false,
+    "$defs": {
+     "s": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "name": "additionalProperties as a schema on a node without type object",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "anyOf": [
+       {
+        "type": "string"
+       }
+      ],
+      "additionalProperties": {
+       "type": "string"
+      }
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "additionalProperties true on a node without type object",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "anyOf": [
+       {
+        "type": "string"
+       }
+      ],
+      "additionalProperties": true
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "anchor hidden in additionalProperties",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "anyOf": [
+       {
+        "type": "string"
+       }
+      ],
+      "additionalProperties": {
+       "$anchor": "n",
+       "oneOf": [
+        {
+         "$ref": "#n"
+        }
+       ]
+      }
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "title on a boolean schema position",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "string",
+      "allOf": [
+       {
+        "type": "string"
+       }
+      ]
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "ref and anyOf on one node",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "$ref": "#/$defs/s",
+      "anyOf": [
+       {
+        "type": "string"
+       }
+      ]
+     }
+    },
+    "required": [
+     "a"
+    ],
+    "additionalProperties": false,
+    "$defs": {
+     "s": {
+      "type": "string"
+     }
+    }
    }
   }
  ]

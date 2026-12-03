@@ -1,9 +1,11 @@
 package agent
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 
 	"idp-host/internal/structout"
@@ -129,7 +131,7 @@ func (d *Document) validateToolFree() error {
 		return nil
 	case d.Definition.Output != nil:
 		return fmt.Errorf("a release with structured output has no %s (output)", what)
-	case d.Definition.Model.Effort != "":
+	case d.Definition.Model.Effort != "" && d.Definition.Model.Effort != EffortOff:
 		return fmt.Errorf("model.effort is only for a release without %s", what)
 	}
 	return nil
@@ -146,4 +148,58 @@ func (d *Definition) noTools() string {
 		return "sub-agents"
 	}
 	return ""
+}
+
+// NoTools reports whether the definition must offer no tool by any path: a structured answer, or a thinking effort other than off (D127, D132).
+func (d *Definition) NoTools() bool {
+	return d.Output != nil || (d.Model.Effort != "" && d.Model.Effort != EffortOff)
+}
+
+// nulField names the first place in a definition (or skill definition) that holds U+0000, "" when none does.
+func nulField(v any) string {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	var generic any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if dec.Decode(&generic) != nil {
+		return ""
+	}
+	var walk func(x any, path string) string
+	walk = func(x any, path string) string {
+		switch t := x.(type) {
+		case string:
+			if strings.ContainsRune(t, 0) {
+				return path
+			}
+		case []any:
+			for i, e := range t {
+				if p := walk(e, fmt.Sprintf("%s[%d]", path, i)); p != "" {
+					return p
+				}
+			}
+		case map[string]any:
+			keys := make([]string, 0, len(t))
+			for k := range t {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				p := k
+				if path != "" {
+					p = path + "." + k
+				}
+				if strings.ContainsRune(k, 0) {
+					return path + ".(a key)"
+				}
+				if q := walk(t[k], p); q != "" {
+					return q
+				}
+			}
+		}
+		return ""
+	}
+	return walk(generic, "")
 }

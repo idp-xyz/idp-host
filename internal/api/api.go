@@ -691,16 +691,17 @@ func (a *API) createRun(r *http.Request, p authorization.Principal, ref, key str
 	if err != nil {
 		return nil, false, transport.Fail(http.StatusGone, "GONE", "release is corrupt")
 	}
-	if o := doc.Definition.Output; o != nil {
-		// D132, D134: a structured agent gets no tool by any path, and an activity has no A2A form
+	if doc.Definition.NoTools() {
+		// D132, D137: an agent whose answer is structured output, or that thinks (an effort other than off), gets no tool by any path
 		switch {
 		case len(in.Tools) > 0:
-			return nil, false, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "this agent's answer is structured output: it takes no frontend tools")
+			return nil, false, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "this agent takes no frontend tools (its answer is structured output, or it has a thinking effort)")
 		case opts.ToolExecution == run.ToolExecutionCaller:
-			return nil, false, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "this agent's answer is structured output: it has no tools for "+run.OptToolExecution+" caller to execute")
-		case isA2A(r.Context()) && o.Delivery == agent.DeliverActivity:
-			return nil, false, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "this agent delivers its answer as an activity, which A2A cannot carry")
+			return nil, false, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "this agent has no tools for "+run.OptToolExecution+" caller to execute (its answer is structured output, or it has a thinking effort)")
 		}
+	}
+	if o := doc.Definition.Output; o != nil && isA2A(r.Context()) && o.Delivery == agent.DeliverActivity { // D134
+		return nil, false, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "this agent delivers its answer as an activity, which A2A cannot carry")
 	}
 	var cred *credential.Token
 	// With caller-executed tools the run never reaches the gateway, so it needs no credential.

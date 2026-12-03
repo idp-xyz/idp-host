@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path"
 	"slices"
+	"strings"
 
 	"idp-host/internal/agent"
 	"idp-host/internal/structout"
@@ -34,7 +35,7 @@ type StructuredPolicy struct {
 
 // Transform is the provider view's transformation.
 func (p StructuredPolicy) Transform() structout.Transform {
-	return structout.Transform{Drop: p.Drop, InlineRefs: p.InlineRefs}
+	return structout.Transform{Drop: p.Drop, InlineRefs: p.InlineRefs, MaxBytes: p.Limits.MaxBytes}
 }
 
 // Constrains says whether the provider is asked to constrain its output (the schema is sent apart from the prompt).
@@ -111,14 +112,36 @@ func (p ProviderSettings) Fragment(name, effort string) (frag map[string]any, ap
 	return m.Effort[best], best, m.DropParams
 }
 
-// ReservedKeys are the top-level keys of a request that no fragment may set: the conversation, the tools, the stream and the answer's format.
-var ReservedKeys = []string{"model", "messages", "input", "contents", "system", "systemInstruction", "tools", "tool_choice", "toolConfig", "stream", "response_format"}
+// ReservedKeys are the top-level keys of a request that no fragment may set and no dropParams may name: the conversation, the tools, the stream, the
+// answer's format, and the parameters the HOST itself decides (the output limit, the stream options, the number of choices) or that would make the
+// provider constrain the answer apart from the HOST's own settings (a grammar, a guided schema). They are matched without regard to case.
+var ReservedKeys = []string{"model", "messages", "input", "contents", "system", "systemInstruction", "tools", "tool_choice", "toolConfig", "stream", "response_format",
+	"max_tokens", "max_completion_tokens", "stream_options", "n", "grammar", "json_schema", "guided_json", "guided_regex", "guided_grammar"}
 
-// CheckFragment refuses a fragment that sets a reserved top-level key.
+// ReservedKey reports whether a top-level request key is reserved.
+func ReservedKey(k string) bool {
+	for _, r := range ReservedKeys {
+		if strings.EqualFold(r, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckFragment refuses a fragment that sets a reserved top-level key, or generationConfig.maxOutputTokens (Gemini's output limit).
 func CheckFragment(frag map[string]any) error {
-	for _, k := range ReservedKeys {
-		if _, ok := frag[k]; ok {
+	for k, v := range frag {
+		if ReservedKey(k) {
 			return fmt.Errorf("a request fragment may not set %q", k)
+		}
+		if strings.EqualFold(k, "generationConfig") {
+			if m, ok := v.(map[string]any); ok {
+				for kk := range m {
+					if strings.EqualFold(kk, "maxOutputTokens") {
+						return fmt.Errorf("a request fragment may not set %q", k+"."+kk)
+					}
+				}
+			}
 		}
 	}
 	return nil

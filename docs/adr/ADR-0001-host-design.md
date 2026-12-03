@@ -2219,3 +2219,52 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | 会话删除覆盖活动消息 | `DELETE` 排除 `kind` 非空的消息 | `TestS1StructuredAnswerAsAnActivityReplaysAndItsThreadMessageIsMarked` |
 
 **平台与 Workspace 要改的：** Workspace 的归约器要把 `ACTIVITY_SNAPSHOT` 当未知事件忽略（现状就是，A17 要补一条单元测试），历史视图要跳过 `kind: activity` 的消息（带测试）；平台验收的 S1 用 `tests/fixtures/fakemodel` 的 `Bodies()` 看供应商收到的请求。`output.invalid` 与 `OUTPUT_INVALID` 的文案可以给成员看，但不会带答复的任何内容。
+
+## H1–H3，独立评审之后（D136–D140；修订 D127、D128、D131）
+
+独立代码评审（2e2ef1a）发现 3 条必须修的、6 条应修的和若干小问题；它也确认了：旧发布件的摘要不变、校验之前没有文字外发、工具关闭有效、解析是一遍、加载器拒绝 URL。以下全部是**决策人委托维护方决定**（2026-12-03）。每条先写测试、跑红，再实现，最后做移除行。
+
+| # | 决定 | 依据 |
+|---|---|---|
+| D136 | **校验器换成 HOST 自己的受限解释器，带工作预算；`jsonschema/v6` 只留在测试里。** 静态检查拦不住 CPU 炸弹，评审给的绕过没有穷尽：`$ref` 与 `anyOf` 写在同一个节点上（评分 1，每层翻倍，24 层 1.6 KB 要 7.4 秒）；`additionalProperties` 在 `type` 不含 `object` 时不被检查，`$anchor`、`$id`、`oneOf`、`not` 与环都能藏进去（439 字节超过 8 秒）；网关一侧的 `$anchor` 引用（`#n`）、内嵌 `$id` 资源（`urn:n`）、穿过数组的指针（`#/$defs/w/anyOf/0`）；`allOf` 不计数（每层 2 个，24 层超过 8 秒）。**支持的关键字**：`type`（含类型数组）、`properties`、`required`、`additionalProperties`、`items`、`enum`、`const`、`anyOf`、`$ref`、`$defs`、`minItems`、`maxItems`、`minLength`、`maxLength`（按码点计）、`pattern`（RE2）、`minimum`、`maximum`；`$ref` 只能是 `#/$defs/<名>`，**编译时一次解析**，校验时不再解析。**发布件（严格）**：别的关键字一律拒绝（`format`、`$anchor`、`oneOf`、`allOf`、`not`……）；`additionalProperties` 无论写在哪里都只能是 `false`；`$ref` 旁边只许有 `title`、`description`；根上的 `$id`（编译前去掉）、`$schema`（只能是 2020-12）、`title`、`description` 可以有。**网关 `outputSchema`（宽松）**：注解 `title`、`description`、`$comment`、`examples`、`default`、`format`、`deprecated`、`readOnly`、`writeOnly` 忽略；任何别的断言或应用关键字（`oneOf`、`allOf`、`not`、`if`、`patternProperties`、`prefixItems`、`contains`、`dependent*`、`unevaluated*`、`$anchor`、`$dynamicRef`、不是 `#/$defs/<名>` 的 `$ref`、`$id`、`#/definitions/…`）都让这个 schema 视同没有（退回文字内容，事件 `idp.host/citations.numbered` 的 `structure` 为 `schema_unreadable`；超出预算为 `schema_budget`）；`$schema` 只能是 json-schema.org 的某个草案。**idp-web 真实的 schema 都还支持**（它们列出的关键字：`type`、`properties`、`required`、`additionalProperties: false`、`items`、`minimum`、`minLength`、`maxLength`、`pattern`、`enum`、`description`；见 idp-web `internal/tools/tools.go` 的 `searchOutputSchema`、`readOutputSchema`，测试 `TestIdpWebSchemasStaySupportedOnTheGatewayPath`），P4 不受影响。**预算**：每访问一个（schema 节点，实例节点）记 1，`anyOf` 的每个分支也算；缺省 200 000 次（配置 `structured.validationBudget`，1 000 到 50 000 000）；每 1 024 次看一次 `ctx`；超出：发布件路径 `output.invalid` 的 `stage` 为 `budget`，网关路径视同没有 schema。**静态检查保留为早期拒绝**（在编译出来的节点图上做，不再在文本上做）：schema 递归（节点到达自己）和任一路径上 `anyOf` 分支数的乘积超过 256；保证的是预算。**对照测试**：解释器与库在共用向量和 300 个生成的小 schema（每个 25 个实例，7 775 对）上逐一判断一致（`TestTheInterpreterAgreesWithTheOracle`）。**最坏情形（测量）**：一个 `$ref` 旁带 `anyOf` 的 25 层链，有效实例，预算耗尽用 0.8 毫秒；216 条 `anyOf` 路径的失败实例 50 微秒；64 KiB 级的 8 000 个对象对 3 个分支 7 毫秒；都远低于 1 秒。 | 评审必须修 1、2 |
+| D137 | **被截断、被围栏、被取消的调用，以及用量的记账。** (1) 结构化的结果**不依赖调用上下文还活着**：截止时间、所有者取消或围栏在提供者成功返回之后结束了 `callCtx`，这一步按被截断处理，什么都不发、不写线程消息，用量记下（以前护栏对着空的 `structDoc` 解引用，整个进程崩溃；不崩的话原文会在 `:2080` 外发）。(2) 工作进程对每个运行有 `recover()`：一个运行的 panic 让这个运行以内部错误结束（`Harness.Abort`），日志里有栈，进程与别的运行不受影响。(3) 围栏时一律记下 `st` 的用量，真的或估计的（以前只记估计的，已失败的尝试的真实用量丢了）；取消轮询发现围栏、被围栏的消息发出，也一样。(4) 被截断的第二个候选**逐次估计**再与第一次的真实用量相加，并标 `usage_estimated`。(5) 至少有一次尝试是 `output.invalid` 而没有成功时，运行的代码是 `OUTPUT_INVALID`，即使后一次尝试因别的原因失败（那个错误留在事件流里），欠的用量照记。(6) 用量指标按每次尝试记在那次尝试的提供者与模型名下；成功的那次只记它自己的用量。(7) H4 处理器用运行的上下文（截止与取消），不是 `t.ctx`。(8) 活动答复之后的取消不再发没有 `START` 的 `TEXT_MESSAGE_END`。(9) **思考强度不是 `off` 时，与结构化一样没有工具**：编译拒绝工具（任何路径），API 对前端工具和 `toolExecution: caller` 返回 422，harness 不提供工具；`effort: off` 等于没有要求，不受限。**已知（继承自 D19）：** 结构化运行的工作进程在调用中死掉，运行以 `STEP_LIMIT` 结束，而不是恢复。 | 评审必须修 3，应修 5、6、7，小问题 |
+| D138 | **定义里不许有 U+0000。** `agents.definition` 改成 `json` 之后（迁移 0019），列接受 jsonb 拒绝的 U+0000；定义里的 NUL 会让 H6 擦除屏障里对 `document::jsonb` 的查询报 "unsupported Unicode escape sequence"，重试 5 次后终态，也会把委派的编译错误变成原始数据库错误。`Definition.Validate`（与 `SkillDefinition.Validate`）在任何位置发现 U+0000 就 422，写明字段（如 `instructions contains U+0000`）；转义的反斜杠加 `u0000` 不是 NUL。其它把定义转成 jsonb 的查询都读已验证的发布件文档，不受影响。迁移 0019 未推送，就地修订；**回滚过 0019 等于恢复数据库**（列类型改回 jsonb 会重排键序，丢掉 schema 的字段顺序）。 | 评审应修 4 |
+| D139 | **供应商视图有字节预算；位置不泄露模型选的名字。** 展开 `$ref` 的视图一边建一边计字节（声明的 `MaxBytes`，否则 256 KiB），超出立刻中止，编译拒绝并写明提供者（"provider view too large"）：评审的 2.2 KB schema 每层复用定义 3 次，12 层得到 36 MB 的视图，现在在不到 1 毫秒里被拒。`output.invalid` 的 `instanceLocation` 里，既不是数组下标、也不是 schema 里声明的属性名的段，一律换成 `?`（`additionalProperties` 为 `false` 时那个键不在位置里，这是第二道防线）。 | 评审应修 8、9 |
+| D140 | **杂项。** (1) 调用方消息的 `id` 以 `act_` 开头一律 422（调用方选的 `runId` 加一个叫 `act_<runId>` 的消息会撞上活动消息，运行挂到 `STEP_LIMIT`）。 (2) 旧开关 `reasoningEffort: true`：给每个没有自己 `effort` 的模型条目补上四档，并作为没有条目匹配时的缺省；**`off` 映射到 `low`，不是 `none`**（老的 OpenAI 推理模型不收 `none`，D66 的改写以前一直发 `low`）；想要真正关掉思考的运维按模型写片段。（修订 D127。）(3) 保留键不分大小写，另外保留 `max_tokens`、`max_completion_tokens`、`stream_options`、`n`、`grammar`、`json_schema`、`guided_json`、`guided_regex`、`guided_grammar` 与 `generationConfig.maxOutputTokens`，片段与 `dropParams` 都不能碰。(4) **`ACTIVITY_SNAPSHOT` 的 `content` 是从 jsonb 重新渲染的**：键序与数字写法可能与重新编码的字节不同，值相同；只有线程消息与 `TEXT_MESSAGE_CONTENT` 带精确的字节。(5) 契约文字里的 D126 笔误改为 D127。 | 评审小问题 |
+
+**运行手册要点（平台的 RUNBOOK 要加，本仓库不改别的仓库）：** 回滚过迁移 0019 要恢复数据库；`structured.validationBudget` 是运维可调的，调小会让更多答复成为 `stage: budget`；`reasoningEffort: true` 的 `off` 发 `low`；结构化运行的工作进程死掉以 `STEP_LIMIT` 结束；`ACTIVITY_SNAPSHOT` 的 `content` 键序可能与线程里的字符串不同。
+
+**修订 D128：** 规则不变，但执行它的不再是 `jsonschema/v6`：发布件与网关两条路径都用 D136 的解释器（加载器的问题随库一起消失：没有任何东西被加载）。`internal/run/structured.go` 的网关 schema 同走 `structout.SafeCompile`。**修订 D131：** `stage` 增加 `budget`；被截断的第二个候选等情形的记账见 D137。
+
+**攻击测试（本轮新增，先红后绿）。** 评审的绕过：`TestBypassesOfTheStaticAnalysisAreRefusedOrBounded`（`$ref` 旁带 `anyOf`、`allOf` 链、`oneOf` 链、`additionalProperties` 里的 `$anchor` 与环、`$anchor` 引用环、内嵌 `$id` 资源环、穿过数组的指针；两条路径，要么编译被拒、要么在预算内 1 秒以内结束）、`TestTheReviewers647ByteSchemaIsRefusedOrBoundedOnBothPaths`、`TestTheBudgetBoundsTheWorkAndTheContextIsHeeded`、`TestTheInterpreterAgreesWithTheOracle`、`TestGatewaySchemasIgnoreAnnotationsAndRefuseEveryOtherKeywordTheInterpreterLacks`、`TestIdpWebSchemasStaySupportedOnTheGatewayPath`、共用向量新增的 6 条反例；`TestAnAnswerThatArrivesAfterTheDeadlineIsNeverSentAndNeverCrashes`（有效与无效、两种交付）、`TestAPanicInARunFailsThatRunAndNotTheProcess`、`TestAFenceAfterAnInvalidAnswerStillRecordsTheRealUsage`、`TestACutSecondCandidateIsEstimatedAndAddedToTheFirstAttempt`、`TestAnInvalidAnswerThenAnotherFailureEndsAsOutputInvalid`、`TestACancelAfterAnActivityAnswerEmitsNoTextMessageEnd`、`TestTheProcessorIsCalledWithTheRunsContext`、`TestAnEffortReleaseIsOfferedNoFrontendTool`、`TestAnEffortOtherThanOffMeansNoToolsAndOffMeansNothing`、`TestAU0000AnywhereInADefinitionIsRefusedNamingTheField`、`TestInlineRefsViewIsBuiltUnderAByteBudget`、`TestTheLocationOfAViolationNamesOnlyWhatTheSchemaDeclares`、`TestACallerMessageCannotTakeAnActivityId`、`TestReservedKeysAreCaseInsensitiveAndComplete`、`TestGoldenTheOldSwitchFillsEntriesWithoutEffortAndMapsOffToLow`、`TestAnEffortReleaseAndTheHostsOwnIdsAreRefusedByTheAPI`、`TestAValidationThatPassesTheBudgetIsAnInvalidAnswerAtStageBudget`、`TestTheValidationBudgetIsConfigurable`。
+
+**移除行（D136–D140）——每一行都跑过：拿掉控制，指定的测试变红，再恢复。**
+
+| 行为 | 移除 | 测试（变红的） |
+|---|---|---|
+| 工作预算 | 去掉预算判断 | TestTheBudgetBoundsTheWorkAndTheContextIsHeeded |
+| 每 1 024 次看 ctx | 去掉 | TestTheBudgetBoundsTheWorkAndTheContextIsHeeded |
+| 发布件的 `$ref` 旁没有断言 | 去掉检查 | TestSharedVectorsGoodCompileAndBadAreRefused |
+| `additionalProperties` 到处只能是 `false` | 去掉检查 | TestSharedVectorsGoodCompileAndBadAreRefused |
+| 网关 schema 里不支持的关键字使它视同没有 | 改成忽略 | TestGatewaySchemasIgnoreAnnotationsAndRefuseEveryOtherKeywordTheInterpreterLacks |
+| 递归的 schema 被拒 | 去掉环检查 | TestA18TheRecursiveAnyOfSchemaIsRefusedOnBothPaths, TestSafeCompileRefusesRefCyclesAndProductsButNotFlatSchemas, TestSharedVectorsGoodCompileAndBadAreRefused |
+| 位置里模型选的名字换成 `?` | 去掉 | TestTheLocationOfAViolationNamesOnlyWhatTheSchemaDeclares |
+| 展开的视图有字节预算 | 去掉 | TestInlineRefsViewIsBuiltUnderAByteBudget |
+| 定义里不许 U+0000 | 去掉检查 | TestAU0000AnywhereInADefinitionIsRefusedNamingTheField |
+| 不是 off 的思考强度没有工具 | 只对 `output` 生效 | TestAnEffortOtherThanOffMeansNoToolsAndOffMeansNothing, TestAnEffortReleaseIsOfferedNoFrontendTool |
+| 结构化的结果不依赖调用上下文 | 又只在 `cerr` 时才算被截断 | TestAnAnswerThatArrivesAfterTheDeadlineIsNeverSentAndNeverCrashes |
+| 围栏时记下真实用量（循环里） | 只记估计的 | TestAFenceAfterAnInvalidAnswerStillRecordsTheRealUsage |
+| 取消轮询发现围栏也记下调用 | 去掉 | TestAFenceAfterAnInvalidAnswerStillRecordsTheRealUsage |
+| 被截断的尝试逐次估计再相加 | 只估计一次 | TestACutSecondCandidateIsEstimatedAndAddedToTheFirstAttempt |
+| 之后别的失败仍是 `OUTPUT_INVALID` | 去掉 | TestAnInvalidAnswerThenAnotherFailureEndsAsOutputInvalid |
+| 处理器用运行的上下文 | 改回 `t.ctx` | TestTheProcessorIsCalledWithTheRunsContext |
+| 活动不发 `TEXT_MESSAGE_END` | 去掉条件 | TestACancelAfterAnActivityAnswerEmitsNoTextMessageEnd |
+| 超出预算是 `stage: budget` | 去掉分支 | TestAValidationThatPassesTheBudgetIsAnInvalidAnswerAtStageBudget |
+| panic 只让这个运行失败 | 去掉 `recover`（测试进程 panic，变红） | （测试进程 panic，变红） |
+| 调用方消息不能用 `act_` 的 id | 去掉 | TestACallerMessageCannotTakeAnActivityId |
+| 旧开关给没有 effort 的条目补上 | 去掉 | TestGoldenTheOldSwitchFillsEntriesWithoutEffortAndMapsOffToLow |
+| 旧开关的 `off` 发 `low` | 改回 `none` | TestGoldenTheOldReasoningEffortSwitchIsTheFourLevelFragment, TestGoldenTheOldSwitchFillsEntriesWithoutEffortAndMapsOffToLow, TestReasoningEffortIsSentOnlyToAProviderThatDeclaredIt, TestTheRewriteIsOneGovernedLowEffortCallWhoseAnswerBecomesTheQuery |
+| 保留键不分大小写 | 分大小写 | TestReservedKeysAreCaseInsensitiveAndComplete |
+| `generationConfig.maxOutputTokens` 保留 | 去掉 | TestReservedKeysAreCaseInsensitiveAndComplete |
+| 有思考强度的发布件的运行 422（API） | 只对 `output` 生效 | TestAnEffortReleaseAndTheHostsOwnIdsAreRefusedByTheAPI |
+| NUL 在 API 是 422 | 去掉检查 | TestAnEffortReleaseAndTheHostsOwnIdsAreRefusedByTheAPI |

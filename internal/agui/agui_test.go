@@ -89,3 +89,15 @@ func TestACallerCannotMarkAMessageAsAnActivity(t *testing.T) {
 		t.Errorf("%+v", m)
 	}
 }
+
+// Review 1 nit: the id of an activity message is the HOST's; a caller's message cannot take it (the run would collide with its own message)
+func TestACallerMessageCannotTakeAnActivityId(t *testing.T) {
+	var in RunAgentInput
+	raw := `{"threadId":"t","runId":"r","messages":[{"id":"act_r","role":"user","content":"hi"}],"tools":[],"context":[]}`
+	if err := json.Unmarshal([]byte(raw), &in); err != nil {
+		t.Fatal(err)
+	}
+	if err := in.Validate(); err == nil || !strings.Contains(err.Error(), "act_") {
+		t.Errorf("%v", err)
+	}
+}

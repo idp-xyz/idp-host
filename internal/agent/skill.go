@@ -59,6 +59,9 @@ func (d *SkillDefinition) Normalize() {
 
 // Validate checks a skill definition.
 func (d *SkillDefinition) Validate() error {
+	if path := nulField(d); path != "" {
+		return fmt.Errorf("%s contains U+0000", path)
+	}
 	var errs []string
 	if strings.TrimSpace(d.Instructions) == "" || len(d.Instructions) > 64<<10 {
 		errs = append(errs, "instructions are required (at most 64 KiB)")

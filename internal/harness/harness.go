@@ -224,60 +224,61 @@ type turn struct {
 	// does and also at the run's deadline and when the owner cancels (D46): every call to the model, a gateway, a remote
 	// agent or the CMI uses it, so that none of them outlives the run, and what must still be written when it ends (the
 	// step, the tool call, the end of the run) can be.
-	ctx        context.Context
-	callCtx    context.Context
-	stopCalls  context.CancelCauseFunc
-	attempts   int              // model requests made in the step in progress, retries and fallbacks included (D45)
-	attemptLog []map[string]any // what each of those requests took and how it ended (D54)
-	runaway    runawayNote      // the last attempt of the step that did not end (D60), for the failure message
-	askedWait  time.Duration    // the longest Retry-After that was refused in the step in progress (D45)
-	askedCap   time.Duration    // what the provider that asked it is waited for, at most
-	claim      *run.Claim
-	rc         *run.Context
-	def        agent.Definition
-	messages   []agui.Message
-	gateway    *Gateway
-	tools      []model.ToolSpec
-	frontend   map[string]bool
-	visible    map[string]bool
-	stop       <-chan struct{}                      // closed when the worker was told to stop (D47); nil when there is no worker
-	external   map[string]bool                      // gateway tool -> it sends content outside the enterprise, by the operator's patterns or the gateway's marker, as listed now (D44, D51)
-	gatewayExt map[string]bool                      // the tools the gateway itself marks external, whatever the operator's patterns say (D61)
-	marked     map[string]bool                      // the part of external that is only the gateway's marker (D51): no pattern of the operator names it
-	repeatable map[string]bool                      // gateway tool -> its annotations as listed now say that calling it again does no harm (D47)
-	readOnly   map[string]bool                      // gateway tool -> the gateway lists it with readOnlyHint true: it may run beside other calls (D53)
-	credMu     ctxLock                              // guards cred and credErr: the calls of a group ask for the bearer at once (D53); a wait for it ends with the call
-	shownMu    sync.Mutex                           // guards shown
-	shown      map[string]string                    // the headings and sheets shown neutralised, by what the model reads, to what the document wrote (D82)
-	cmiMu      ctxLock                              // guards cmiCred and cmiFailed, apart from the gateway credential: neither waits for the other
-	credErr    error                                // a renewal that failed for good: asked again, the answer is the same (D53)
-	subagents  map[string]agent.EmbeddedSubagent    // by tool name (D22)
-	resources  map[string]map[string]agent.Resource // on-demand skill resources by skill and name (D23)
-	waiting    bool                                 // a delegated call's child run has not ended yet
-	output     *guard.Output                        // the tenant's and the release's output filter (D28)
-	flagged    map[string]bool                      // untrusted content already reported in this turn (D27)
-	fileProps  map[string]map[string]string         // gateway tool -> property -> fileAttachment | fileDelivery (D37)
-	cred       *credential.Token                    // the run's delegated gateway credential, as last loaded or renewed (D38)
-	tickets    *run.FileTickets                     // loaded at the first file-taking call
-	step       int                                  // the model step in progress (D41)
-	salvageN   int                                  // host-initiated calls made while salvaging a file at the step limit
-	lastResult *mcpclient.CallResult                // the gateway result of the call execute just finished
-	limits     ctxwin.Limits                        // the thresholds of the model this run asks, from its window (D52)
-	corr       ctxwin.Correction                    // the estimate's correction by the provider's usage reports (D52)
-	lastView   string                               // the items shortened at the previous step, to record only a change
-	sticky     map[string]int                       // the limit each item was cut to at an earlier step of this run (D52)
-	batch      batchState                           // where the run is in D58's batches of shortening
-	notes      []keptNote                           // D59: the budget notes of earlier steps that stay in the view
-	viewRaw    float64                              // the raw estimate of the request now being sent
-	viewFixed  float64                              // ... and corrected
-	hint       string                               // what the budget note adds about the context this step
-	cmiCred    *credential.Token                    // the member's credential for the CMI, as last loaded or renewed (D68)
-	cmiLoaded  bool                                 // cmiCred was asked of the store
-	cmiFailed  bool                                 // the member's CMI credential could not be renewed: no more calls this turn (D68)
-	kTools     []string                             // the knowledge tools this turn offers (setupKnowledge)
-	structDoc  *structout.Document                  // the structured answer of the attempt being judged (D130)
-	lastPrompt int                                  // the prompt tokens of the last attempt, for the estimate's correction
-	outSchema  map[string]json.RawMessage           // the outputSchema each outward tool listed, pinned for the turn (D71)
+	ctx          context.Context
+	callCtx      context.Context
+	stopCalls    context.CancelCauseFunc
+	attempts     int              // model requests made in the step in progress, retries and fallbacks included (D45)
+	attemptLog   []map[string]any // what each of those requests took and how it ended (D54)
+	runaway      runawayNote      // the last attempt of the step that did not end (D60), for the failure message
+	askedWait    time.Duration    // the longest Retry-After that was refused in the step in progress (D45)
+	askedCap     time.Duration    // what the provider that asked it is waited for, at most
+	claim        *run.Claim
+	rc           *run.Context
+	def          agent.Definition
+	messages     []agui.Message
+	gateway      *Gateway
+	tools        []model.ToolSpec
+	frontend     map[string]bool
+	visible      map[string]bool
+	stop         <-chan struct{}                      // closed when the worker was told to stop (D47); nil when there is no worker
+	external     map[string]bool                      // gateway tool -> it sends content outside the enterprise, by the operator's patterns or the gateway's marker, as listed now (D44, D51)
+	gatewayExt   map[string]bool                      // the tools the gateway itself marks external, whatever the operator's patterns say (D61)
+	marked       map[string]bool                      // the part of external that is only the gateway's marker (D51): no pattern of the operator names it
+	repeatable   map[string]bool                      // gateway tool -> its annotations as listed now say that calling it again does no harm (D47)
+	readOnly     map[string]bool                      // gateway tool -> the gateway lists it with readOnlyHint true: it may run beside other calls (D53)
+	credMu       ctxLock                              // guards cred and credErr: the calls of a group ask for the bearer at once (D53); a wait for it ends with the call
+	shownMu      sync.Mutex                           // guards shown
+	shown        map[string]string                    // the headings and sheets shown neutralised, by what the model reads, to what the document wrote (D82)
+	cmiMu        ctxLock                              // guards cmiCred and cmiFailed, apart from the gateway credential: neither waits for the other
+	credErr      error                                // a renewal that failed for good: asked again, the answer is the same (D53)
+	subagents    map[string]agent.EmbeddedSubagent    // by tool name (D22)
+	resources    map[string]map[string]agent.Resource // on-demand skill resources by skill and name (D23)
+	waiting      bool                                 // a delegated call's child run has not ended yet
+	output       *guard.Output                        // the tenant's and the release's output filter (D28)
+	flagged      map[string]bool                      // untrusted content already reported in this turn (D27)
+	fileProps    map[string]map[string]string         // gateway tool -> property -> fileAttachment | fileDelivery (D37)
+	cred         *credential.Token                    // the run's delegated gateway credential, as last loaded or renewed (D38)
+	tickets      *run.FileTickets                     // loaded at the first file-taking call
+	step         int                                  // the model step in progress (D41)
+	salvageN     int                                  // host-initiated calls made while salvaging a file at the step limit
+	lastResult   *mcpclient.CallResult                // the gateway result of the call execute just finished
+	limits       ctxwin.Limits                        // the thresholds of the model this run asks, from its window (D52)
+	corr         ctxwin.Correction                    // the estimate's correction by the provider's usage reports (D52)
+	lastView     string                               // the items shortened at the previous step, to record only a change
+	sticky       map[string]int                       // the limit each item was cut to at an earlier step of this run (D52)
+	batch        batchState                           // where the run is in D58's batches of shortening
+	notes        []keptNote                           // D59: the budget notes of earlier steps that stay in the view
+	viewRaw      float64                              // the raw estimate of the request now being sent
+	viewFixed    float64                              // ... and corrected
+	hint         string                               // what the budget note adds about the context this step
+	cmiCred      *credential.Token                    // the member's credential for the CMI, as last loaded or renewed (D68)
+	cmiLoaded    bool                                 // cmiCred was asked of the store
+	cmiFailed    bool                                 // the member's CMI credential could not be renewed: no more calls this turn (D68)
+	kTools       []string                             // the knowledge tools this turn offers (setupKnowledge)
+	structDoc    *structout.Document                  // the structured answer of the attempt being judged (D130)
+	attemptUsage *model.Usage                         // the usage of the attempt that held, apart from the attempts before it (metrics are per attempt)
+	lastPrompt   int                                  // the prompt tokens of the last attempt, for the estimate's correction
+	outSchema    map[string]json.RawMessage           // the outputSchema each outward tool listed, pinned for the turn (D71)
 }
 
 // ctxLock is a mutex whose wait ends with a context: a call that is cancelled or past its deadline does not stay queued behind a renewal that
@@ -343,8 +344,8 @@ func (h *Harness) Run(ctx context.Context, c *run.Claim) (err error) {
 	}
 	t := &turn{h: h, ctx: ctx, claim: c, rc: rc, def: rc.Release.Effective(), messages: rc.Messages, stop: run.StopChan(ctx), frontend: map[string]bool{}, visible: map[string]bool{}, external: map[string]bool{}, marked: map[string]bool{}, gatewayExt: map[string]bool{}, repeatable: map[string]bool{}, readOnly: map[string]bool{},
 		subagents: map[string]agent.EmbeddedSubagent{}, resources: rc.Release.OnDemandResources()}
-	if t.def.Output != nil {
-		// D132: an agent whose answer is structured output gets no tool by any path: no gateway tool, no frontend tool, no knowledge tool, no
+	if t.def.NoTools() {
+		// D132: an agent whose answer is structured output, or that thinks (an effort other than off), gets no tool by any path: no gateway tool, no frontend tool, no knowledge tool, no
 		// sub-agent, no skill resource, and one model step (the attempts at a valid answer are within the step)
 		t.def.Tools = agent.ToolPolicy{Allow: []string{}}
 		t.def.Context.Tools = nil
@@ -374,7 +375,7 @@ func (h *Harness) Run(ctx context.Context, c *run.Claim) (err error) {
 	}
 	t.output = out
 	for _, ft := range rc.Run.Input.Tools {
-		if t.def.Output == nil {
+		if !t.def.NoTools() {
 			t.frontend[ft.Name] = true
 		}
 	}
@@ -711,7 +712,7 @@ func (t *turn) prepareTools() error {
 		}
 	}
 	for _, ft := range t.rc.Run.Input.Tools {
-		if t.def.Output != nil {
+		if t.def.NoTools() {
 			break // D132
 		}
 		if t.visible[ft.Name] || agent.Reserved(ft.Name) {
@@ -723,7 +724,7 @@ func (t *turn) prepareTools() error {
 	}
 	// HOST tools (D22, D23): sub-agents and on-demand skill resources, in release order
 	for _, ref := range t.rc.Release.Definition.Subagents {
-		if t.def.Output != nil {
+		if t.def.NoTools() {
 			break // D132
 		}
 		name := agent.SubagentToolName(ref.Name)
@@ -1652,7 +1653,7 @@ func (t *turn) loop() error {
 				return err
 			}
 			if errors.Is(err, run.ErrFenced) || t.ctx.Err() != nil {
-				if st.UsageEstimated {
+				if st.UsageEstimated || st.PromptTokens+st.CompletionTokens > 0 { // D137: a call that was spent is recorded, real usage or estimated
 					t.recordSpentStep(st)
 				}
 				return run.ErrFenced
@@ -1660,9 +1661,7 @@ func (t *turn) loop() error {
 			var oi *outputInvalid
 			if errors.As(err, &oi) {
 				_ = h.Store.FinishStep(t.ctx, t.claim, st, nil)
-				if h.Metrics != nil {
-					h.Metrics.StepFinished(st.Provider, st.Model, "output_invalid", st.Latency, model.Usage{PromptTokens: st.PromptTokens, CompletionTokens: st.CompletionTokens})
-				}
+				// (each attempt was counted with its own provider and model when it ended)
 				return h.fail(t.ctx, t.claim, run.FailOutputInvalid, "the model's answer did not conform to the output schema of the agent")
 			}
 			var gb *guardBlock
@@ -1701,6 +1700,7 @@ func (t *turn) loop() error {
 			// and the run completes. The poll is made here, besides the watcher's, so that an answer that arrives
 			// within a poll interval of the cancel does not hide it.
 			if requested, cerr := h.Store.CancelRequested(t.ctx, t.claim); errors.Is(cerr, run.ErrFenced) {
+				t.recordSpentStep(st) // D137: the call was spent whatever became of the conversation
 				return cerr
 			} else if cerr == nil && requested {
 				t.stopCalls(errCancelRequested)
@@ -1709,7 +1709,7 @@ func (t *turn) loop() error {
 		if t.callCtx.Err() != nil {
 			st.ErrorCode = t.interruptCode()
 			if t.ours() {
-				if resp.Message.Content != "" { // its text was streamed: close it, it is not stored
+				if resp.Message.Content != "" && (t.def.Output == nil || t.def.Output.Delivery == agent.DeliverMessage) { // its text was streamed: close it, it is not stored (an activity opened no text message)
 					if aerr := h.Store.AppendEvents(t.ctx, t.claim, []agui.Event{agui.TextMessageEnd(resp.Message.ID)}); aerr != nil {
 						return aerr
 					}
@@ -1718,17 +1718,19 @@ func (t *turn) loop() error {
 				if h.Metrics != nil {
 					h.Metrics.StepFinished(st.Provider, st.Model, st.ErrorCode, st.Latency, resp.Usage)
 				}
+			} else {
+				t.recordSpentStep(st) // D137: a claim that was lost (the conversation deleted) still records what the call used
 			}
 			return t.settle(errInterrupted)
 		}
 		if h.Metrics != nil {
-			h.Metrics.StepFinished(st.Provider, st.Model, st.StopReason, st.Latency, resp.Usage)
+			h.Metrics.StepFinished(st.Provider, st.Model, st.StopReason, st.Latency, t.metricUsage(resp.Usage))
 		}
 		events := []agui.Event{}
 		if o := t.def.Output; o != nil && o.Delivery == agent.DeliverActivity && resp.Message.Content != "" {
 			events = append(events, agui.ActivitySnapshot(resp.Message.ID, o.ActivityType, json.RawMessage(resp.Message.Content)))
 			if h.Processor != nil { // D133: it sees the validated answer and returns events; the thread already holds the answer
-				more, perr := h.Processor.Process(t.ctx, ProcessInput{ThreadID: t.rc.Run.ThreadID, RunID: t.claim.RunID, ActivityType: o.ActivityType, Output: json.RawMessage(resp.Message.Content)})
+				more, perr := h.Processor.Process(t.callCtx, ProcessInput{ThreadID: t.rc.Run.ThreadID, RunID: t.claim.RunID, ActivityType: o.ActivityType, Output: json.RawMessage(resp.Message.Content)})
 				if perr != nil {
 					_ = h.Store.FinishStep(t.ctx, t.claim, st, nil)
 					return h.fail(t.ctx, t.claim, run.FailInternal, "the output processor failed")
@@ -1971,6 +1973,20 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 	var failed []run.CandidateFailure // D56: who did not answer, in the order asked
 	var spent spentUsage              // D131: what the attempts whose answer did not hold used; the step records the sum
 	invalidN := 0
+	// D131, D137: whatever else happens after an answer that did not hold, the step owes what those attempts used, and the run ends as OUTPUT_INVALID
+	owe := func() {
+		if st.PromptTokens+st.CompletionTokens < spent.PromptTokens+spent.CompletionTokens {
+			st.PromptTokens, st.CompletionTokens = spent.PromptTokens, spent.CompletionTokens
+		}
+	}
+	finalErr := func(e error) error {
+		if invalidN > 0 {
+			owe()
+			st.ErrorCode = "output_invalid"
+			return &outputInvalid{}
+		}
+		return e
+	}
 	refused := -1 // D56: the largest window (0: not known) of a candidate that refused the request as too big; -1: none did
 	for i, ref := range refs {
 		if refused >= 0 && !t.windowAbove(ref, refused) {
@@ -2000,15 +2016,32 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 			cancel()
 			st.Latency = h.Now().Sub(start)
 			timing := watch.Timing()
-			if err == nil && t.def.Output != nil && s.blocked == "" && t.callCtx.Err() == nil {
+			if err == nil && t.def.Output != nil && s.blocked == "" {
 				// D131: the answer is parsed once and validated against the full schema; one that does not hold is not sent, not told to the router,
-				// and replaced by the next candidate within the release's attempts and the budget that is left
-				if doc, bad := t.checkAnswer(resp); bad != nil {
+				// and replaced by the next candidate within the release's attempts and the budget that is left. D137: this never depends on the call
+				// context being alive: when the deadline, a cancel or a fence ended it, nothing of the answer is used and the step is cut.
+				var doc *structout.Document
+				var bad map[string]any
+				var cerr error
+				if t.callCtx.Err() == nil {
+					doc, bad, cerr = t.checkAnswer(resp)
+				}
+				if t.callCtx.Err() != nil || cerr != nil {
+					spent.add(resp.Usage)
+					st.PromptTokens, st.CompletionTokens, st.StopReason = spent.PromptTokens, spent.CompletionTokens, resp.StopReason
+					st.ErrorCode = t.interruptCode()
+					endSpan(t.logAttempt(ref, st.Latency, timing, &model.Error{Code: "canceled"}, false, resp), resp, timing)
+					return nil, st, errInterrupted
+				}
+				if bad != nil {
 					spent.add(resp.Usage)
 					invalidN++
 					st.PromptTokens, st.CompletionTokens, st.StopReason = spent.PromptTokens, spent.CompletionTokens, resp.StopReason
 					bad["step"], bad["attempt"], bad["provider"], bad["model"] = step, t.attempts, ref.Provider, ref.Model
 					endSpan(t.logAttempt(ref, st.Latency, timing, &model.Error{Code: "output_invalid"}, false, resp), resp, timing)
+					if h.Metrics != nil { // the attempt is its own provider's and model's
+						h.Metrics.StepFinished(ref.Provider, ref.Model, "output_invalid", st.Latency, resp.Usage)
+					}
 					failed = append(failed, run.CandidateFailure{Provider: ref.Provider, Model: ref.Model, Code: "output_invalid"})
 					st.Failed = failed
 					if aerr := h.Store.AppendEvents(t.ctx, t.claim, []agui.Event{agui.Custom(agui.CustomOutputInvalid, bad)}); aerr != nil {
@@ -2019,15 +2052,14 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 						return nil, st, &outputInvalid{}
 					}
 					break
-				} else {
-					t.structDoc = doc
-					resp.Message.Content = string(doc.Bytes) // D130: what is delivered and stored is what was validated
-					lastPrompt := resp.Usage.PromptTokens
-					resp.Usage.PromptTokens += spent.PromptTokens
-					resp.Usage.CompletionTokens += spent.CompletionTokens
-					resp.Usage.ReasoningTokens += spent.ReasoningTokens
-					t.lastPrompt = lastPrompt
 				}
+				t.structDoc = doc
+				resp.Message.Content = string(doc.Bytes) // D130: what is delivered and stored is what was validated
+				t.attemptUsage = &model.Usage{PromptTokens: resp.Usage.PromptTokens, CompletionTokens: resp.Usage.CompletionTokens, ReasoningTokens: resp.Usage.ReasoningTokens}
+				t.lastPrompt = resp.Usage.PromptTokens
+				resp.Usage.PromptTokens += spent.PromptTokens
+				resp.Usage.CompletionTokens += spent.CompletionTokens
+				resp.Usage.ReasoningTokens += spent.ReasoningTokens
 			}
 			var runaway *model.Response // D60: an answer the output limit stopped while the window had room
 			if err == nil && resp.StopReason == model.StopLength && t.cutIsRunaway(lim, resp.Usage) {
@@ -2038,11 +2070,11 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 			endSpan(t.logAttempt(ref, st.Latency, timing, err, s.blocked != "", resp), resp, timing)
 			cut := t.callCtx.Err() != nil // the deadline, a cancel or a stopped worker ended the call (D46)
 			if cut && err != nil {
-				s.estimate(&st, needs.EstimatedInput) // H6: a call cut short reports no usage, and it is still spent
+				t.estimateAttempt(s, &st, spent, needs.EstimatedInput) // H6: a call cut short reports no usage, and it is still spent
 			}
 			h.Router.Observe(ref, st.Latency, err != nil && s.blocked == "" && !cut) // (an answer that did not hold never gets here, D131)
 			if ferr := s.finish(); ferr != nil {
-				s.estimate(&st, needs.EstimatedInput) // fenced while streaming (the conversation was deleted): the call is spent all the same
+				t.estimateAttempt(s, &st, spent, needs.EstimatedInput) // fenced while streaming (the conversation was deleted): the call is spent all the same
 				return nil, st, ferr
 			}
 			if s.blocked != "" {
@@ -2096,6 +2128,7 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 			}
 			if t.stopping() {
 				st.ErrorCode = "stopped" // D47: the attempt failed; no retry and no other candidate is started
+				owe()
 				return nil, st, errStopped
 			}
 			lastErr = err
@@ -2166,7 +2199,7 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 				}
 				if action == "stop" {
 					st.Failed = failed
-					return nil, st, lastErr
+					return nil, st, finalErr(lastErr)
 				}
 				break
 			}
@@ -2186,6 +2219,7 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 			if !t.sleep(wait) {
 				if t.callCtx.Err() == nil && t.stopping() {
 					st.ErrorCode = "stopped" // D47: the wait ends, the retry is not made
+					owe()
 					return nil, st, errStopped
 				}
 				st.ErrorCode = t.interruptCode()
@@ -2200,7 +2234,7 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 		st.ErrorCode = "error"
 	}
 	st.Failed = failed
-	return nil, st, lastErr
+	return nil, st, finalErr(lastErr)
 }
 
 // window is the context window the HOST's configuration gives a candidate (D52), 0 when it says nothing.

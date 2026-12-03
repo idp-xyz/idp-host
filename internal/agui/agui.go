@@ -144,6 +144,9 @@ func contentText(raw json.RawMessage) (string, error) {
 // Validate checks a message as received from a caller.
 func (m *Message) Validate() error {
 	m.Kind, m.ActivityType = "", "" // only the HOST marks a message as an activity
+	if strings.HasPrefix(m.ID, "act_") {
+		return errors.New("message ids starting with act_ are the HOST's (the id of an activity)")
+	}
 	if !ValidID(m.ID) {
 		return errors.New("message id is required")
 	}

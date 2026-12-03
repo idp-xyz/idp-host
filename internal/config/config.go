@@ -9,7 +9,6 @@ import (
 	"os"
 	pathpkg "path"
 	"regexp"
-	"slices"
 	"strings"
 	"time"
 
@@ -28,6 +27,22 @@ type File struct {
 	A2APeers    []A2APeer    `yaml:"a2aPeers"`    // remote A2A agents this HOST may delegate to (ADR-0001 D30)
 	CMI         *CMI         `yaml:"cmi"`         // the context infrastructure runs may draw context from (ADR-0001 D32)
 	Files       *Files       `yaml:"files"`       // which of a member's files may reach an external model (ADR-0001 D43)
+	Structured  *Structured  `yaml:"structured"`  // the HOST's own limits for structured answers (ADR-0001 D136)
+}
+
+// Structured is the HOST's own validator's setting: ValidationBudget is the most (schema node, instance node) visits one validation may make
+// (default 200,000; 1,000 to 50,000,000). A validation that passes it is an answer that does not hold (output.invalid, stage budget), or, for a
+// gateway's outputSchema, a schema that is treated as absent.
+type Structured struct {
+	ValidationBudget int `yaml:"validationBudget"`
+}
+
+// ValidationBudget is the configured budget, or the default.
+func (f *File) ValidationBudget() int {
+	if f.Structured == nil || f.Structured.ValidationBudget == 0 {
+		return structout.Budget
+	}
+	return f.Structured.ValidationBudget
 }
 
 // Files is the ceiling on the sensitivity of the files a run may be given when its release can use an external model
@@ -299,7 +314,7 @@ func (m Model) validate(kind string) error {
 		return errors.New("effortFallback must be nearest or none")
 	}
 	for _, k := range m.DropParams {
-		if k == "" || slices.Contains(model.ReservedKeys, k) {
+		if k == "" || model.ReservedKey(k) || strings.EqualFold(k, "generationConfig") {
 			return fmt.Errorf("dropParams may not name %q", k)
 		}
 	}
@@ -524,6 +539,9 @@ func Load(path string) (*File, error) {
 	dec.KnownFields(true)
 	if err := dec.Decode(&f); err != nil && !errors.Is(err, errEOF(err)) {
 		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if f.Structured != nil && f.Structured.ValidationBudget != 0 && (f.Structured.ValidationBudget < 1000 || f.Structured.ValidationBudget > 50_000_000) {
+		return nil, errors.New("structured.validationBudget must be within [1000, 50000000]")
 	}
 	seen := map[string]bool{}
 	for i := range f.Providers {

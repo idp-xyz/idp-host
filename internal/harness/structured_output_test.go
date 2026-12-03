@@ -16,9 +16,13 @@ import (
 	"idp-host/internal/agui"
 	"idp-host/internal/model"
 	"idp-host/internal/run"
+	"idp-host/internal/structout"
 )
 
 type soReply struct {
+	delay     time.Duration // the provider answers this long after it was asked, whatever the context says
+	after     func()        // run when the answer is ready, before it is returned
+	err       error
 	text      string
 	stop      string
 	usage     model.Usage
@@ -44,6 +48,15 @@ func (s *soProvider) Complete(_ context.Context, req model.Request, onDelta func
 		r, s.replies = s.replies[0], s.replies[1:]
 	}
 	s.mu.Unlock()
+	if r.delay > 0 {
+		time.Sleep(r.delay)
+	}
+	if r.after != nil {
+		r.after()
+	}
+	if r.err != nil {
+		return nil, r.err
+	}
 	if r.deltas {
 		for _, c := range strings.SplitAfter(r.text, ",") {
 			onDelta(model.Delta{Text: c})
@@ -453,5 +466,191 @@ func TestAStructuredAgentIsRunWithoutToolsEvenIfItsDefinitionHasThem(t *testing.
 	}
 	if len(e.p1.reqs[0].Tools) != 0 {
 		t.Errorf("tools offered: %v", e.p1.reqs[0].Tools)
+	}
+}
+
+// soSpyStore records every FinishStep, also those the fence refuses: what a worker that lost its claim still records of a call that was spent.
+type soSpyStore struct {
+	*memStore
+	mu2      sync.Mutex
+	finished []run.Step
+}
+
+func (s *soSpyStore) FinishStep(ctx context.Context, c *run.Claim, st run.Step, ev []agui.Event) error {
+	s.mu2.Lock()
+	s.finished = append(s.finished, st)
+	s.mu2.Unlock()
+	return s.memStore.FinishStep(ctx, c, st, ev)
+}
+
+func (s *soSpyStore) last() run.Step {
+	s.mu2.Lock()
+	defer s.mu2.Unlock()
+	if len(s.finished) == 0 {
+		return run.Step{}
+	}
+	return s.finished[len(s.finished)-1]
+}
+
+func (s *soSpyStore) maxTokens() (p, c int, estimated bool) {
+	s.mu2.Lock()
+	defer s.mu2.Unlock()
+	for _, st := range s.finished {
+		p, c, estimated = max(p, st.PromptTokens), max(c, st.CompletionTokens), estimated || st.UsageEstimated
+	}
+	return
+}
+
+// Review 1, must-fix 3: the structured outcome does not depend on the call context being alive. A provider that answers (valid or not) after the
+// run's deadline made the guard dereference a missing answer and brought the process down; now nothing is sent and the step records the usage.
+func TestAnAnswerThatArrivesAfterTheDeadlineIsNeverSentAndNeverCrashes(t *testing.T) {
+	for name, text := range map[string]string{"valid": soGoodPlan, "invalid": "not json"} {
+		for _, delivery := range []string{agent.DeliverMessage, agent.DeliverActivity} {
+			e := sSetup([]soReply{{text: text, delay: 150 * time.Millisecond, usage: model.Usage{PromptTokens: 100, CompletionTokens: 40}}}, []soReply{{text: soGoodPlan}})
+			m := newMem(structuredDef(delivery), user("plan"), run.Input{})
+			m.rc.Run.DeadlineAt = time.Now().Add(40 * time.Millisecond)
+			sp := &soSpyStore{memStore: m}
+			e.h.Store = sp
+			_ = e.h.Run(context.Background(), claim)
+			if hasType(m, "TEXT_MESSAGE") || hasType(m, "ACTIVITY") {
+				t.Errorf("%s/%s: content was sent: %v", name, delivery, typesOf(m))
+			}
+			if len(m.rc.Messages) != 1 {
+				t.Errorf("%s/%s: the thread was written: %+v", name, delivery, m.rc.Messages)
+			}
+			if m.status != run.StatusFailed || m.failCode != run.FailTimeout {
+				t.Errorf("%s/%s: %s %s", name, delivery, m.status, m.failCode)
+			}
+			if p, c, _ := sp.maxTokens(); p != 100 || c != 40 {
+				t.Errorf("%s/%s: the step recorded %d/%d tokens, the call used 100/40", name, delivery, p, c)
+			}
+			if e.p2.calls() != 0 {
+				t.Errorf("%s/%s: another candidate was asked after the deadline", name, delivery)
+			}
+		}
+	}
+}
+
+// Review 1, should-fix 5: a fence (the conversation deleted) after a call that was spent records its real usage
+func TestAFenceAfterAnInvalidAnswerStillRecordsTheRealUsage(t *testing.T) {
+	m := newMem(structuredDef(agent.DeliverMessage), user("plan"), run.Input{})
+	e := sSetup([]soReply{{text: "not json", usage: model.Usage{PromptTokens: 100, CompletionTokens: 40}, after: func() { m.mu.Lock(); m.fenced = true; m.mu.Unlock() }}}, []soReply{{text: soGoodPlan}})
+	sp := &soSpyStore{memStore: m}
+	e.h.Store = sp
+	_ = e.h.Run(context.Background(), claim)
+	if p, c, _ := sp.maxTokens(); p != 100 || c != 40 {
+		t.Errorf("recorded %d/%d, the call used 100/40", p, c)
+	}
+	// and a valid answer whose emission is fenced
+	m2 := newMem(structuredDef(agent.DeliverMessage), user("plan"), run.Input{})
+	e2 := sSetup([]soReply{{text: soGoodPlan, usage: model.Usage{PromptTokens: 100, CompletionTokens: 40}, after: func() { m2.mu.Lock(); m2.fenceAt = m2.appends + 1; m2.mu.Unlock() }}}, nil)
+	sp2 := &soSpyStore{memStore: m2}
+	e2.h.Store = sp2
+	_ = e2.h.Run(context.Background(), claim)
+	if p, c, _ := sp2.maxTokens(); p != 100 || c != 40 {
+		t.Errorf("a fenced emission recorded %d/%d, the call used 100/40", p, c)
+	}
+}
+
+// Review 1, should-fix 6: A is invalid, B is cut by the deadline: the step is A plus B's estimate, and says it is an estimate
+func TestACutSecondCandidateIsEstimatedAndAddedToTheFirstAttempt(t *testing.T) {
+	e := sSetup([]soReply{{text: "not json", usage: model.Usage{PromptTokens: 100, CompletionTokens: 40}}}, nil)
+	e.h.Providers = model.NewRegistry(e.p1, &soBlocking{name: "sp2"})
+	m := newMem(structuredDef(agent.DeliverMessage), user("plan"), run.Input{})
+	m.rc.Run.DeadlineAt = time.Now().Add(150 * time.Millisecond)
+	sp := &soSpyStore{memStore: m}
+	e.h.Store = sp
+	_ = e.h.Run(context.Background(), claim)
+	st := sp.last()
+	if !st.UsageEstimated || st.PromptTokens <= 100 || st.CompletionTokens < 40 {
+		t.Errorf("the step is %d/%d (estimated %v): A's 100/40 and an estimate of B's are both owed", st.PromptTokens, st.CompletionTokens, st.UsageEstimated)
+	}
+}
+
+// soBlocking is a provider that answers nothing until its context ends.
+type soBlocking struct{ name string }
+
+func (b *soBlocking) Name() string { return b.name }
+func (b *soBlocking) Complete(ctx context.Context, _ model.Request, _ func(model.Delta)) (*model.Response, error) {
+	<-ctx.Done()
+	return nil, &model.Error{Code: "canceled"}
+}
+
+// Review 1 nit: when an attempt did not hold and a later one failed another way, the run is OUTPUT_INVALID, and the usage of the first is owed
+func TestAnInvalidAnswerThenAnotherFailureEndsAsOutputInvalid(t *testing.T) {
+	e := sSetup([]soReply{{text: "not json", usage: model.Usage{PromptTokens: 100, CompletionTokens: 40}}}, []soReply{{err: &model.Error{Code: "status", Status: 400}}})
+	m := newMem(structuredDef(agent.DeliverMessage), user("plan"), run.Input{})
+	sp := &soSpyStore{memStore: m}
+	e.h.Store = sp
+	_ = e.h.Run(context.Background(), claim)
+	if m.failCode != "OUTPUT_INVALID" {
+		t.Errorf("%s %s", m.failCode, m.failMessage)
+	}
+	if p, c, _ := sp.maxTokens(); p != 100 || c != 40 {
+		t.Errorf("recorded %d/%d", p, c)
+	}
+}
+
+// Review 1 nit: a cancel after an activity answer closes no text message that was never opened
+func TestACancelAfterAnActivityAnswerEmitsNoTextMessageEnd(t *testing.T) {
+	m := newMem(structuredDef(agent.DeliverActivity), user("plan"), run.Input{})
+	e := sSetup([]soReply{{text: soGoodPlan, after: func() { m.mu.Lock(); m.rc.Run.CancelRequested = true; m.mu.Unlock() }}}, nil)
+	e.h.Store = m
+	_ = e.h.Run(context.Background(), claim)
+	if hasType(m, "TEXT_MESSAGE") {
+		t.Errorf("%v", typesOf(m))
+	}
+}
+
+// Review 1 nit: the H4 processor works under the run's deadline and cancel
+func TestTheProcessorIsCalledWithTheRunsContext(t *testing.T) {
+	e := sSetup([]soReply{{text: soGoodPlan}}, nil)
+	var got context.Context
+	e.h.Processor = soCtxProcessor(func(ctx context.Context) { got = ctx })
+	m := newMem(structuredDef(agent.DeliverActivity), user("plan"), run.Input{})
+	m.rc.Run.DeadlineAt = time.Now().Add(time.Minute)
+	e.h.Store = m
+	_ = e.h.Run(context.Background(), claim)
+	if got == nil {
+		t.Fatal("not called")
+	}
+	if _, ok := got.Deadline(); !ok && got.Done() == nil {
+		t.Error("the processor's context is bounded by nothing")
+	}
+	if got.Err() == nil {
+		t.Error("its context outlived the run: it is not the run's")
+	}
+}
+
+type soCtxProcessor func(ctx context.Context)
+
+func (f soCtxProcessor) Process(ctx context.Context, _ ProcessInput) ([]agui.Event, error) {
+	f(ctx)
+	return nil, nil
+}
+
+// Review 1, should-fix 7: a release with an effort has no tools either, so a frontend tool is not offered
+func TestAnEffortReleaseIsOfferedNoFrontendTool(t *testing.T) {
+	d := agent.Definition{Instructions: "think", Model: agent.ModelProfile{Provider: "sp1", Model: "m", Effort: model.EffortHigh}}
+	e := sSetup([]soReply{{text: "done"}}, nil)
+	m := newMem(d, user("hi"), run.Input{})
+	m.rc.Run.Input.Tools = []agui.Tool{{Name: "frontend_tool", Description: "x"}}
+	e.h.Store = m
+	_ = e.h.Run(context.Background(), claim)
+	if len(e.p1.reqs) != 1 || len(e.p1.reqs[0].Tools) != 0 {
+		t.Errorf("%+v", e.p1.reqs)
+	}
+}
+
+// D136: an answer whose validation passes the work budget is one that does not hold, at stage budget, whatever the schema
+func TestAValidationThatPassesTheBudgetIsAnInvalidAnswerAtStageBudget(t *testing.T) {
+	old := structout.Budget
+	structout.Budget = 3
+	defer func() { structout.Budget = old }()
+	e := sSetup([]soReply{{text: soGoodPlan}}, []soReply{{text: soGoodPlan}})
+	m := e.run(structuredDef(agent.DeliverMessage), nil)
+	inv := invalids(m)
+	if m.failCode != "OUTPUT_INVALID" || len(inv) != 2 || inv[0]["stage"] != "budget" {
+		t.Errorf("%s %v", m.failCode, inv)
 	}
 }

@@ -145,3 +145,52 @@ func TestAReleaseWithoutOutputIsUnchanged(t *testing.T) {
 		t.Fatal(string(env.Document))
 	}
 }
+
+// Review 1, should-fix 4: a json column accepts U+0000 where jsonb refused it, and a NUL in a definition then breaks every query that casts it
+func TestAU0000AnywhereInADefinitionIsRefusedNamingTheField(t *testing.T) {
+	for field, mut := range map[string]func(d *Definition){
+		"instructions": func(d *Definition) { d.Instructions = "help\x00me" },
+		"subagents":    func(d *Definition) { d.Subagents = []SubagentRef{{Name: "x", Description: "a\x00b"}} },
+		"output.schema": func(d *Definition) {
+			d.Output.Schema = json.RawMessage(`{"type":"object","properties":{"a":{"const":"\u0000"}},"required":["a"],"additionalProperties":false}`)
+		},
+		"evaluation": func(d *Definition) {
+			d.Evaluation.Cases = []EvalCase{{Name: "c", Input: "x\x00", Expect: Expectation{NoToolCall: true}}}
+		},
+		"guards": func(d *Definition) { d.Guards.Output.Patterns = []string{"a\x00"} },
+	} {
+		d := structured()
+		if field == "subagents" || field == "evaluation" || field == "guards" || field == "instructions" {
+			d.Output = nil
+		}
+		mut(&d)
+		d.Normalize()
+		err := d.Validate()
+		if err == nil || !strings.Contains(err.Error(), "U+0000") || !strings.Contains(err.Error(), strings.Split(field, ".")[0]) {
+			t.Errorf("%s: %v", field, err)
+		}
+	}
+	d := structured()
+	d.Output.Schema = json.RawMessage(`{"type":"object","properties":{"a":{"const":"\\u0000"}},"required":["a"],"additionalProperties":false}`) // an escaped backslash: no NUL
+	d.Normalize()
+	if err := d.Validate(); err != nil {
+		t.Errorf("a backslash followed by u0000 is not a NUL: %v", err)
+	}
+}
+
+// Review 1, should-fix 7: an effort other than off keeps tools out of the release; off does not
+func TestAnEffortOtherThanOffMeansNoToolsAndOffMeansNothing(t *testing.T) {
+	d := sample().Definition
+	for _, e := range []string{EffortLow, EffortMedium, EffortHigh} {
+		d.Model.Effort = e
+		refuses(t, "effort "+e+" with tools", d, "effort")
+	}
+	d.Model.Effort = EffortOff
+	d.Normalize()
+	if err := d.Validate(); err != nil {
+		t.Errorf("effort off with tools: %v", err)
+	}
+	if !(&Definition{Model: ModelProfile{Effort: EffortHigh}}).NoTools() || (&Definition{Model: ModelProfile{Effort: EffortOff}}).NoTools() || (&Definition{}).NoTools() || !(&Definition{Output: &Output{}}).NoTools() {
+		t.Error("NoTools says the wrong thing")
+	}
+}

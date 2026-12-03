@@ -117,9 +117,9 @@ func TestGoldenEffortOfAThinkingByDefaultModelDropsItsTemperature(t *testing.T) 
 	}
 }
 
-// the old switch keeps working: every model of the provider takes reasoning_effort, off is none
+// the old switch keeps working: every model of the provider takes reasoning_effort, off is low
 func TestGoldenTheOldReasoningEffortSwitchIsTheFourLevelFragment(t *testing.T) {
-	for effort, want := range map[string]string{"off": `"none"`, "low": `"low"`, "medium": `"medium"`, "high": `"high"`} {
+	for effort, want := range map[string]string{"off": `"low"`, "low": `"low"`, "medium": `"medium"`, "high": `"high"`} {
 		body, resp := askBody(t, Config{ReasoningEffort: true}, model.Request{Effort: effort}, "")
 		if field(t, body, "reasoning_effort") != want || resp.Usage.EffortApplied != effort {
 			t.Errorf("%s: %s %q", effort, body, resp.Usage.EffortApplied)
@@ -204,5 +204,23 @@ func TestFragmentsMayNotSetReservedKeys(t *testing.T) {
 		if err := model.CheckFragment(map[string]any{k: 1}); err == nil {
 			t.Errorf("%s accepted", k)
 		}
+	}
+}
+
+// Review 1 nit: the old switch fills in the effort of a model entry that has none (an entry for the structured answer only must not shadow it), and
+// off is the lowest effort the older reasoning models take ("low"), which keeps what the question rewrite sent before
+func TestGoldenTheOldSwitchFillsEntriesWithoutEffortAndMapsOffToLow(t *testing.T) {
+	s := model.ProviderSettings{Models: []model.ModelSettings{{Match: "qwen*", Structured: &model.StructuredPolicy{Mode: model.StructuredJSONObject}}}}
+	for effort, want := range map[string]string{"off": `"low"`, "low": `"low"`, "medium": `"medium"`, "high": `"high"`} {
+		body, resp := askBody(t, Config{ReasoningEffort: true, Settings: s}, model.Request{Model: "qwen3", Effort: effort}, "")
+		if field(t, body, "reasoning_effort") != want || resp.Usage.EffortApplied != effort {
+			t.Errorf("%s: %s applied %q", effort, body, resp.Usage.EffortApplied)
+		}
+	}
+	// an entry with an effort of its own keeps it
+	own := model.ProviderSettings{Models: []model.ModelSettings{{Match: "qwen*", Effort: map[string]map[string]any{"off": frag(`{"x":1}`)}}}}
+	body, _ := askBody(t, Config{ReasoningEffort: true, Settings: own}, model.Request{Model: "qwen3", Effort: "off"}, "")
+	if field(t, body, "x") != "1" || strings.Contains(body, "reasoning_effort") {
+		t.Errorf("%s", body)
 	}
 }

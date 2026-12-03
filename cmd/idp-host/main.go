@@ -73,6 +73,7 @@ import (
 	"idp-host/internal/memfacts"
 	"idp-host/internal/model"
 	"idp-host/internal/observability"
+	"idp-host/internal/structout"
 	"idp-host/internal/transport"
 	"idp-host/internal/worker"
 )
@@ -236,9 +237,10 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 		}
 	}
 	var providers []model.Provider
-	retry := map[string]model.RetryPolicy{} // D45
-	traceProviders := map[string]bool{}     // D57
-	settings := cfg.ProviderSettings()      // D127, D129: the thinking effort fragments and how each provider is asked for a structured answer
+	retry := map[string]model.RetryPolicy{}   // D45
+	traceProviders := map[string]bool{}       // D57
+	structout.Budget = cfg.ValidationBudget() // D136: the work budget of one validation
+	settings := cfg.ProviderSettings()        // D127, D129: the thinking effort fragments and how each provider is asked for a structured answer
 	for _, p := range cfg.Providers {
 		retry[p.Name] = p.RetryPolicy()
 		traceProviders[p.Name] = p.PropagatesTrace()

@@ -5,14 +5,15 @@
 package structout
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/dlclark/regexp2"
-	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 // The limits of a release's schema and, in the release's own output settings, of an answer.
@@ -31,72 +32,96 @@ const (
 
 const draft2020 = "https://json-schema.org/draft/2020-12/schema"
 
-// denyLoader is the compiler's only loader: a $ref, a $schema or an $id base that is not in the document itself is an error.
-type denyLoader struct{}
-
-func (denyLoader) Load(string) (any, error) {
-	return nil, errors.New("references outside the document are not allowed")
-}
-
-func newCompiler() *jsonschema.Compiler {
-	c := jsonschema.NewCompiler()
-	c.DefaultDraft(jsonschema.Draft2020)
-	c.UseLoader(denyLoader{})
-	return c
-}
-
-const schemaURL = "urn:idp:host:outputSchema"
-
-func compileTree(tree any) (*jsonschema.Schema, error) {
-	c := newCompiler()
-	if err := c.AddResource(schemaURL, toPlain(tree)); err != nil {
-		return nil, err
-	}
-	return c.Compile(schemaURL)
-}
-
-// SafeCompile compiles a schema that is not the HOST's own (a gateway tool's outputSchema) without letting it reach a file or an address,
-// and refuses one that is cyclic or whose validation could run away (see analyze). It accepts every keyword.
-func SafeCompile(raw json.RawMessage) (*jsonschema.Schema, error) {
+// SafeCompile compiles a schema that is not the HOST's own (a gateway tool's outputSchema): the annotation keywords are ignored and every other
+// keyword the interpreter lacks makes the schema unusable (the caller treats it as absent): $anchor, $dynamicRef, a $ref that is not #/$defs/<name>,
+// $id, oneOf, allOf, not, if, patternProperties, prefixItems, contains, dependent*, unevaluated*. A schema that is recursive, or whose anyOf branch
+// counts multiply to more than 256 along a path, is refused too. Nothing is read from a file or an address.
+func SafeCompile(raw json.RawMessage) (*Schema, error) {
 	tree, err := parseOrdered(raw)
 	if err != nil {
 		return nil, errors.New("the schema is not JSON")
 	}
-	if err := analyze(tree); err != nil {
+	root, ok := tree.(*Obj)
+	if !ok {
+		return nil, errors.New("the schema must be an object")
+	}
+	n, err := compileTree(root, true)
+	if err != nil {
 		return nil, err
 	}
-	return compileTree(tree)
+	return &Schema{raw: append(json.RawMessage(nil), raw...), root: n}, nil
 }
 
-// Schema is a release's output schema, compiled.
+// ErrBudget is the error of a validation that visited more nodes than its budget allows.
+var ErrBudget = errors.New("the validation passed its work budget")
+
+// Schema is a compiled schema (a release's output schema, or a gateway's outputSchema).
 type Schema struct {
-	raw      json.RawMessage
-	compiled *jsonschema.Schema
+	raw  json.RawMessage
+	root *node
 }
 
-// Raw is the schema as the release holds it (the key order kept).
+// Raw is the schema as it was given (the key order kept).
 func (s *Schema) Raw() json.RawMessage { return s.raw }
 
-// Violation is where an instance broke the schema: locations only, never a value or the validator's message (which quotes the value).
+// Violation is where an instance broke the schema: locations only, never a value or a message that quotes one. A segment of the instance location
+// that is not an array index or a property the schema declares is "?": the model chose it.
 type Violation struct{ InstanceLocation, KeywordLocation string }
 
-// Validate checks a tree made by Parse (or any plain JSON tree) against the schema; nil when it is valid.
-func (s *Schema) Validate(tree any) *Violation {
-	err := s.compiled.Validate(tree)
-	if err == nil {
-		return nil
+// Validate checks a plain tree (made by Parse, or ParseTree) against the schema within the work budget (visits of a schema node and an instance
+// node; zero or less means Budget). It returns the first violation, ErrBudget when the budget is passed, or the context's error.
+func (s *Schema) Validate(ctx context.Context, tree any, budget int) (*Violation, error) {
+	if budget <= 0 {
+		budget = Budget
 	}
-	var ve *jsonschema.ValidationError
-	if !errors.As(err, &ve) {
-		return &Violation{}
+	r := &run{ctx: ctx, budget: budget}
+	ok, err := r.check(s.root, tree, nil, false)
+	if err != nil {
+		return nil, err
 	}
-	out := ve.BasicOutput()
-	for _, u := range out.Errors {
-		if u.Error != nil {
-			return &Violation{InstanceLocation: u.InstanceLocation, KeywordLocation: u.KeywordLocation}
+	if ok {
+		return nil, nil
+	}
+	if r.fail == nil {
+		r.fail = &Violation{}
+	}
+	r.fail.InstanceLocation = s.maskLocation(r.fail.InstanceLocation)
+	return r.fail, nil
+}
+
+// maskLocation replaces every segment that is neither an array index nor a property the schema declares by "?".
+func (s *Schema) maskLocation(loc string) string {
+	if loc == "" {
+		return ""
+	}
+	declared := map[string]bool{}
+	var walk func(n *node, seen map[*node]bool)
+	walk = func(n *node, seen map[*node]bool) {
+		if n == nil || seen[n] {
+			return
 		}
+		seen[n] = true
+		for name, c := range n.props {
+			declared[name] = true
+			walk(c, seen)
+		}
+		for _, c := range n.anyOf {
+			walk(c, seen)
+		}
+		walk(n.addl, seen)
+		walk(n.items, seen)
+		walk(n.ref, seen)
 	}
-	return &Violation{InstanceLocation: out.InstanceLocation, KeywordLocation: out.KeywordLocation}
+	walk(s.root, map[*node]bool{})
+	parts := strings.Split(loc[1:], "/")
+	for i, p := range parts {
+		un := strings.NewReplacer("~1", "/", "~0", "~").Replace(p)
+		if _, err := strconv.Atoi(un); err == nil || declared[un] {
+			continue
+		}
+		parts[i] = "?"
+	}
+	return "/" + strings.Join(parts, "/")
 }
 
 var allowedKeywords = map[string]bool{"type": true, "properties": true, "required": true, "additionalProperties": true, "items": true, "enum": true, "const": true,
@@ -123,16 +148,13 @@ func Compile(raw json.RawMessage) (*Schema, error) {
 	if err := v.root(root); err != nil {
 		return nil, err
 	}
-	if err := analyze(root); err != nil {
-		return nil, err
-	}
 	stripped := root.clone()
 	stripped.del("$id") // the root's $id is only a base for relative references, and there are none
-	c, err := compileTree(stripped)
+	n, err := compileTree(stripped, false)
 	if err != nil {
-		return nil, errors.New("the schema does not compile")
+		return nil, fmt.Errorf("the schema does not compile: %w", err)
 	}
-	return &Schema{raw: append(json.RawMessage(nil), raw...), compiled: c}, nil
+	return &Schema{raw: append(json.RawMessage(nil), raw...), root: n}, nil
 }
 
 type checker struct{ defs map[string]bool }
@@ -244,6 +266,18 @@ func (c *checker) schemaObj(o *Obj, depth int, root bool) error {
 		for _, t := range tl {
 			if !types[t] {
 				return fmt.Errorf("unknown type %q", t)
+			}
+		}
+	}
+	if ap, has := o.Vals["additionalProperties"]; has {
+		if b, ok := ap.(bool); !ok || b {
+			return errors.New("additionalProperties must be false wherever it is written")
+		}
+	}
+	if hasRef {
+		for _, k := range o.Keys {
+			if k != "$ref" && k != "title" && k != "description" {
+				return errors.New("a $ref has no sibling keyword but title and description")
 			}
 		}
 	}
@@ -362,4 +396,17 @@ func SchemaPrompt(raw json.RawMessage) string {
 		"JSON Schema:",
 		compact,
 	}, "\n")
+}
+
+// Budget is the default work budget of one validation: the (schema node, instance node) visits it may make (ADR-0001 D136). The operator sets it
+// in the configuration (structured.validationBudget); tests may set it.
+var Budget = 200000
+
+// ParseTree reads a JSON document into the plain tree a Schema validates (numbers as json.Number); a duplicated key is an error.
+func ParseTree(raw json.RawMessage) (any, error) {
+	t, err := parseOrdered(raw)
+	if err != nil {
+		return nil, err
+	}
+	return toPlain(t), nil
 }

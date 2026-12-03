@@ -1,6 +1,7 @@
 package structout
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -95,11 +96,16 @@ func TestA1NothingIsFetchedOrRead(t *testing.T) {
 	}
 }
 
-// the gateway's schema keeps its freedom (oneOf and the like) as long as it loads nothing and cannot run away
-func TestSafeCompileAcceptsOrdinaryGatewaySchemas(t *testing.T) {
-	for _, s := range []string{`{"type":"object","properties":{"a":{"oneOf":[{"type":"string"},{"type":"null"}]}}}`, `{"type":"object","properties":{"a":{"type":"string","format":"email"}},"definitions":{"x":{"type":"string"}}}`, `{"type":"object","properties":{"a":{"$ref":"#/definitions/x"}},"definitions":{"x":{"type":"string"}}}`} {
+// the gateway's schema keeps what the interpreter has: annotations are ignored, definitions are followed, and a keyword it lacks makes the schema absent
+func TestSafeCompileAcceptsTheSupportedGatewaySchemas(t *testing.T) {
+	for _, s := range []string{`{"type":"object","properties":{"a":{"type":"string","format":"email"}}}`, `{"type":"object","properties":{"a":{"$ref":"#/$defs/x"}},"$defs":{"x":{"type":"string"}}}`} {
 		if _, err := SafeCompile(json.RawMessage(s)); err != nil {
 			t.Errorf("%s: %v", s, err)
+		}
+	}
+	for _, s := range []string{`{"type":"object","properties":{"a":{"oneOf":[{"type":"string"},{"type":"null"}]}}}`, `{"type":"object","properties":{"a":{"$ref":"#/definitions/x"}},"definitions":{"x":{"type":"string"}}}`} {
+		if _, err := SafeCompile(json.RawMessage(s)); err == nil {
+			t.Errorf("%s was accepted", s)
 		}
 	}
 }
@@ -299,7 +305,7 @@ func TestA19ReencodedBytes(t *testing.T) {
 		if string(d.Bytes) != want {
 			t.Errorf("%q: re-encoded as %s, want %s", in, d.Bytes, want)
 		}
-		if v := sch.Validate(d.Tree); v != nil && !strings.Contains(in, "9007") {
+		if v, _ := sch.Validate(context.Background(), d.Tree, 1000000); v != nil && !strings.Contains(in, "9007") {
 			t.Errorf("%q: %+v", in, v)
 		}
 		// what the consumer reads out of the delivered bytes is what the validator saw
@@ -323,7 +329,7 @@ func TestValidateReportsLocationsOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v := sch.Validate(d.Tree)
+	v, _ := sch.Validate(context.Background(), d.Tree, 1000000)
 	if v == nil {
 		t.Fatal("a title over maxLength passed")
 	}
@@ -334,7 +340,7 @@ func TestValidateReportsLocationsOnly(t *testing.T) {
 		t.Error("an instance value is in the violation")
 	}
 	d2, _ := Parse([]byte(`{"title":"a","n":1,"tags":[],"extra":1}`), 1<<20, 32)
-	if v := sch.Validate(d2.Tree); v == nil {
+	if v, _ := sch.Validate(context.Background(), d2.Tree, 1000000); v == nil {
 		t.Error("an extra property passed")
 	}
 }

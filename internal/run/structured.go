@@ -7,14 +7,14 @@ package run
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"unicode"
 	"unicode/utf8"
-
-	"github.com/santhosh-tekuri/jsonschema/v6"
 
 	"idp-host/internal/structout"
 )
@@ -32,6 +32,7 @@ const (
 	ReasonViolation = "schema_violation"  // the structure is not valid against the schema the tool listed
 	ReasonUnusable  = "unusable_entry"    // valid, but an entry is one the HOST would not record (an address that is not http or https...)
 	ReasonBadSchema = "schema_unreadable" // the listed schema could not be compiled
+	ReasonBudget    = "schema_budget"     // validating against the listed schema passed its work budget (D136)
 )
 
 var schemaCache sync.Map // schema text -> *jsonschema.Schema (or the error that compiling gave)
@@ -39,12 +40,12 @@ var schemaCache sync.Map // schema text -> *jsonschema.Schema (or the error that
 // compiled compiles the schema a gateway listed. It is data from another system: structout.SafeCompile refuses every address and file (the
 // default loader of the compiler read file:// references, from $ref, $schema and the base an $id gives) and every schema that is cyclic or whose
 // validation could run away; such a schema is treated as absent by ParseStructured (ReasonBadSchema).
-func compiled(schema json.RawMessage) (*jsonschema.Schema, error) {
+func compiled(schema json.RawMessage) (*structout.Schema, error) {
 	if v, ok := schemaCache.Load(string(schema)); ok {
 		if e, isErr := v.(error); isErr {
 			return nil, e
 		}
-		return v.(*jsonschema.Schema), nil
+		return v.(*structout.Schema), nil
 	}
 	sch, err := structout.SafeCompile(schema)
 	if err != nil {
@@ -99,8 +100,15 @@ func ParseStructured(schema, structured json.RawMessage) (*StructuredWeb, string
 	if err != nil {
 		return nil, ReasonBadSchema
 	}
-	inst, err := jsonschema.UnmarshalJSON(bytes.NewReader(structured))
-	if err != nil || sch.Validate(inst) != nil {
+	inst, err := structout.ParseTree(structured)
+	if err != nil {
+		return nil, ReasonViolation
+	}
+	viol, verr := sch.Validate(context.Background(), inst, structout.Budget)
+	if errors.Is(verr, structout.ErrBudget) {
+		return nil, ReasonBudget // D136: a schema whose validation passes its work budget is treated as absent
+	}
+	if verr != nil || viol != nil {
 		return nil, ReasonViolation
 	}
 	var doc struct {

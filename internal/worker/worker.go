@@ -6,7 +6,9 @@ package worker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -23,6 +25,11 @@ type Store interface {
 // Runner drives one claimed run's turn; the harness is the one in production.
 type Runner interface {
 	Run(ctx context.Context, c *run.Claim) error
+}
+
+// Aborter is a Runner that can fail a run it could not finish: the worker calls it when a run panicked.
+type Aborter interface {
+	Abort(ctx context.Context, c *run.Claim, message string) error
 }
 
 // Worker is the pool.
@@ -162,7 +169,7 @@ func (w *Worker) serve(ctx context.Context, c *run.Claim) {
 		}
 	}()
 	start := time.Now()
-	err := w.Harness.Run(hctx, c)
+	err := w.runGuarded(hctx, c)
 	close(stop)
 	switch {
 	case err == nil:
@@ -177,6 +184,27 @@ func (w *Worker) serve(ctx context.Context, c *run.Claim) {
 			w.Log.Error("run turn aborted", "run", c.RunID, "error", err)
 		}
 	}
+}
+
+// runGuarded is Harness.Run with a recover: one run's panic fails that run with an internal error and a logged stack, and never takes the process (and
+// every other run in it) down (D137). The run is failed under a context of its own, bounded, because the run's may be the one that ended.
+func (w *Worker) runGuarded(ctx context.Context, c *run.Claim) (err error) {
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+		w.Log.Error("run panicked", "run", c.RunID, "tenant", c.TenantID, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+		err = fmt.Errorf("run panicked: %v", r)
+		if a, ok := w.Harness.(Aborter); ok {
+			actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			if aerr := a.Abort(actx, c, "the run stopped on an internal error"); aerr != nil {
+				w.Log.Error("a panicked run could not be failed", "run", c.RunID, "error", aerr)
+			}
+		}
+	}()
+	return w.Harness.Run(ctx, c)
 }
 
 func sleep(ctx context.Context, d time.Duration) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -165,5 +166,40 @@ func TestAWorkerTellsTheRunInProgressToStopWithoutCancellingIt(t *testing.T) {
 	}
 	if !r.handed.Load() || r.cut.Load() || time.Since(at) > 2*time.Second {
 		t.Errorf("handed over %v, cut short %v after %v", r.handed.Load(), r.cut.Load(), time.Since(at))
+	}
+}
+
+type panics struct{ aborted chan string }
+
+func (p *panics) Run(context.Context, *run.Claim) error { panic("boom: a nil dereference in a run") }
+func (p *panics) Abort(_ context.Context, c *run.Claim, msg string) error {
+	p.aborted <- c.RunID + ": " + msg
+	return nil
+}
+
+// Review 1, must-fix 3 (defence in depth): one run's panic fails that run with an internal error and a logged stack; the process and the other runs go on
+func TestAPanicInARunFailsThatRunAndNotTheProcess(t *testing.T) {
+	p := &panics{aborted: make(chan string, 2)}
+	var logs strings.Builder
+	w := &Worker{ID: "w", Store: &claimsOnce{}, Harness: p, Concurrency: 1, Lease: time.Minute, Poll: 5 * time.Millisecond, Log: slog.New(slog.NewTextHandler(&logs, nil))}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); w.Run(ctx) }()
+	select {
+	case got := <-p.aborted:
+		if !strings.Contains(got, "run_1") {
+			t.Errorf("%s", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the run was not failed")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the worker did not stop")
+	}
+	if !strings.Contains(logs.String(), "boom") || !strings.Contains(logs.String(), "goroutine") {
+		t.Errorf("no stack in the log: %s", logs.String())
 	}
 }

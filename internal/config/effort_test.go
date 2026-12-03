@@ -82,3 +82,18 @@ func TestTheEffortAndStructuredSettingsAreValidated(t *testing.T) {
 		t.Errorf("the old switch alone stays valid: %v", err)
 	}
 }
+
+func TestTheValidationBudgetIsConfigurable(t *testing.T) {
+	f, err := load(t, "structured: {validationBudget: 5000}\n")
+	if err != nil || f.ValidationBudget() != 5000 {
+		t.Fatalf("%v", err)
+	}
+	if f, _ := load(t, ""); f.ValidationBudget() != 200000 {
+		t.Errorf("default %d", f.ValidationBudget())
+	}
+	for _, b := range []string{"10", "100000000"} {
+		if _, err := load(t, "structured: {validationBudget: "+b+"}\n"); err == nil || !strings.Contains(err.Error(), "validationBudget") {
+			t.Errorf("%s: %v", b, err)
+		}
+	}
+}
