@@ -2620,3 +2620,48 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | `FAKEMODEL_DEEPSEEK_LENIENT=1` | 忽略 | TestTheEnvironmentSetsTheDeepSeekMode |
 
 这三条测试先写、先跑红（模型与 harness 的断言失败，替身的测试因 `FromEnv` 不存在而编译失败），再实现。
+
+### 代码复核之后（D190–D197；决策人委托维护方决定，2026-12-09）
+
+对 06e76d0、306b629、780896a 的复核没有必须修的项；这里是应修与小项。每一项先把复核者的复现写成测试、跑红，再修。
+
+| # | 决定 | 依据 |
+|---|---|---|
+| D190 | **`thinksByDefault` 配错要在启动时就发现，"off" 从不解析成会思考的档位。**（a）`thinksByDefault: true` 的每个模型都要有显式 `off` 条目（以前只检查声明了回传的供应商；没有 off 时 `Fragment` 把 off 解析成最近的 `low`，也就是开着思考，D188 的"强制关"并没有关）。（b）`Fragment` 对 `off` 不再取最近一档：没有 off 条目又不是 `thinksByDefault`，off 的意思是什么也不发。（c）声明了 `reasoningRoundTrip` 的供应商必须写明 `thinksByDefault`（`*bool`，没写启动失败）：没写时 HOST 不知道它缺省思考，思考内容存了却从不发，请求在第二步 400。（d）400 安全网的条件改为"请求带工具、生效的 effort 不是显式的 off、请求里至少有一条助手消息"（以前看 `Thinks`，所以漏配的供应商也救不了；线程的第一个请求没有助手消息，那里的 400 与思考内容无关，不重试）。第一次 400 仍留 `model.error`（`outcome: retry_thinking_off`）与 `detail_bytes` 日志 | 复核 2、小项 4 |
+| D191 | **端点身份带路径，并可显式写 `stateScope`。** 身份 = 类型 + 协议 + 主机 + 端口 + base URL 的路径（小写协议与主机，去掉末尾斜杠与查询）；网关后面按路径分开的两家（`https://gw/deepseek`、`https://gw/other`）以前身份相同，回退时 DeepSeek 的思考内容会发给另一家。供应商可选字段 `stateScope`：写了就以 `kind|scope:名字` 代替地址，只有写同一个值的共用状态，是有意为之。启动时，两个声明了回传的供应商身份相同（同一地址两个名字）又没写同一个 `stateScope`，拒绝启动；以前"同一端点两个名字共用状态"的做法改为必须明说。已存的状态（旧格式只有主机）会因身份不一致而成为断档，不会发给任何人 | 复核 3 |
+| D192 | **小项。** (5) D33 记忆：死路结束的运行最后一条是工具消息，`exchange()` 用本运行最后那段话（`endText`）。(6) 断档标记与它的事件在一个事务里（`Store.NoteReasoningGap(ctx, claim, event)`：先改标记，再写事件，失败一起回滚；以前先后两个事务，中间失败会丢掉事件而标记已在）。(7) 被截断调用的估算含已发送的思考内容的 token（`needs.EstimatedInput + extraRaw`）。(8) D60 重试事件只在模型有 off 条目时写 `effort: off` 并强制关；没有 off 条目时什么也不声称（off 没有东西可发）。(11) 配置变化使一个已生效的发布件失去回传时，不悄悄去掉工具：启动时列出这样的当前发布件（`Store.ReleasesFailing`，逐租户用服务角色读，记一条警告），每个去掉工具的运行写 `idp.host/reasoning.tools_withheld {candidate, effort}`（发布件本来没有工具的不写）。(12) 没有 `IDP_HOST_CREDENTIAL_KEY`（存储不能保存，`Store.ReasoningStored()`）时，带工具的请求从头就用思考关，原因码 `no_store`，也不保存 | 复核小项 |
+| D193 | **清理命令。** `-endpoint` 接受供应商的 URL 或身份（`openai|https://host/path`、`openai|scope:名字`，大小写不拘；`NormalizeEndpoint`），别的写法（只有主机名、`openai|host`、不认识的）拒绝而不是匹配不到；打印清掉的条数与每个端点各几条；语句仍同时写明租户。**文档：**清理只清当前行；表页里旧的行版本（UPDATE 之后还没回收的）、WAL 与备份里仍有封存值，它们用租户密钥（凭据密钥经 HMAC 派生）能打开，所以真正要让它们打不开，要换掉凭据密钥或销毁备份；这与 H6 对备份的说法一致 | 复核 9 |
+| D194 | **SSE 的字节上限。** 以前一条事件的数据行在遇到空行之前一直累积、行总量的宽限是上限的 100 倍：一条 200 个 1 MiB 数据行的事件要读 200 MiB，每块 512 KiB 填充加 1 字节负载的流也读 200 MiB（默认 8 MiB 时峰值堆 600 MiB，所有 openai 类供应商，含本机 llama.cpp）。现在：一条事件在空行之前持有的字节不超过上限；所有非负载的字节（行总量减去已收到的负载）累计不超过上限；负载自己的上限仍只用来判 D60 的失控。长时间的思考分成许多小块时，只要块外的开销与负载各自不到上限就不是失控 | 复核 1 |
+| D195 | **替身：思考内容属于那条消息；拒绝要留痕。** 严格模式除了字节，还检查这段思考内容是替身为"这条消息"发出的：带工具调用的看调用 id，纯文字的看文字；把另一条消息的思考内容安到这条上、一份用在两条上，都是 400。每次严格模式拒绝写一行 `strict-400 <原因>` 到 `LogOut`，S2 可以断言一行也没有（行里只有原因，没有思考内容）。替身进一步像真的 API：没有前置 `tool_calls` 的 `tool` 消息返回 400 | 复核 10、S2 |
+| D196 | **D41 的抢救不再留下孤儿工具消息。** 抢救的宿主调用现在作为一条助手消息（带那次调用）与它的调用记录在一个事务里写入（`AppendAssistantTurn`，与模型的一步同一做法），答案是随后的工具消息；以前只写调用记录与工具消息，线程里有没有前置调用的工具消息，同一会话的下一个运行发给 OpenAI 兼容的 API 就是 400 | 复核 |
+| D197 | **测试里的两个"随机失败"。**（a）`TestHostEndToEnd/a2a`：测试里留下的后台 `worker.Once` 协程会在下一个运行排队时把它领走，`e.drive()` 就找不到活，任务还是 `working`。复核者的复现（一次 110 ms 的间隔加一个慢 400 ms 的模型）先确定性地跑红，之后协程由 `env.alongside()` 启动并在用完后等待它结束，复现保留在测试里。（b）`concurrent-identical-requests` 的 500：不是服务器的路径。6 个进程并行、每个 20 个并发请求时，每个进程的连接池（按 CPU 数）加起来超过测试集群的 100 个连接，`FATAL: remaining connection slots are reserved` 变成 500，卡住不动也是这个原因；服务器对一次合法的幂等竞争的答案没有问题（同一个 Idempotency-Key 的 20 个并发请求都是 202/200 且 run 相同，单独成测试 `TestConcurrentIdenticalRequestsAreOneRunAndNoneAFailure`）。修的是测试环境：每个测试库自己的登录角色（集群级的角色名不再互相覆盖）、迁移建组角色时按顾问锁排队、服务连接池 12、`make pg-up` 的 `max_connections=400`。6 个进程各 5 次并行：30 次全过 | 复核 |
+
+**先跑红的测试（D190–D197）：**TestNonPayloadBytesOfAStreamAreBoundedByTheLimit（三个复现）、TestOffIsNeverTheNearestThinkingLevel、TestThinksByDefaultIsCheckedAndStatedByARoundTripProvider、TestRoundTripProvidersThatShareAnEndpointIdentityAreRefusedUnlessTheySaySo、TestTheEndpointIdentityHasThePathAndAnExplicitScopeReplacesIt、TestTheSafetyNetFiresForAnEffortThatWasNotExplicitlyOffAndOnlyWithAnAssistantMessage、TestWithoutAKeyTheReasonIsNoStoreAndNothingIsKept、TestWhenAProviderNoLongerGivesItsReasoningBackTheToolsAreWithheldWithAnEvent、TestTheEstimateOfACutCallIncludesTheReasoningThatWasSent、TestTheRunawayRetryEventReportsTheEffortActuallyApplied、TestADeadEndedRunIsRememberedWithItsLastWords、TestTheStrictModeChecksThatTheReasoningBelongsToTheMessage、TestTheStrictModeLogsEveryRefusal、TestSalvageKeepsTheWorkspaceThatRan（加了孤儿检查与"之后的运行"）、TestHostEndToEnd/a2a（带复核者的复现）、TestConcurrentIdenticalRequestsAreOneRunAndNoneAFailure（并行时 500）；TestOnlyTheRunLoader…、TestTheGapFlagAndItsEvent…、TestTheStartupLists…、TestAnOperatorsEndpointIsNormalisedOrRefused 在实现之后写（编译失败即红），靠移除行证明。
+
+**移除行（D190–D197）——每一行都跑过：拿掉控制，指定的测试变红，再恢复。**
+
+| 行为 | 移除 | 测试（变红的） |
+|---|---|---|
+| 非负载字节的两道上限（事件内、累计） | 都去掉 | TestNonPayloadBytesOfAStreamAreBoundedByTheLimit |
+| 累计的非负载上限（事件内上限留着） | 去掉 | 同上 |
+| off 不取最近一档 | 取最近一档 | TestOffIsNeverTheNearestThinkingLevel |
+| `thinksByDefault` 要显式 off | 只对声明回传的检查 | TestThinksByDefaultIsCheckedAndStatedByARoundTripProvider |
+| 声明回传必须写明 `thinksByDefault` | 去掉 | 同上 |
+| 身份相同的两个供应商被拒 | 去掉 | TestRoundTripProvidersThatShareAnEndpointIdentityAreRefusedUnlessTheySaySo |
+| 身份带路径 | 不带 | TestTheEndpointIdentityHasThePathAndAnExplicitScopeReplacesIt、TestRoundTripProviders… |
+| `stateScope` 代替地址 | 去掉 | TestTheEndpointIdentityHasThePathAndAnExplicitScopeReplacesIt |
+| 安全网看"不是显式 off" | 看 `Thinks` | TestTheSafetyNetFiresForAnEffortThatWasNotExplicitlyOff… |
+| 安全网要有助手消息 | 去掉 | 同上 |
+| 第一次 400 留 `model.error` | 去掉 | 同上 |
+| D33：死路运行的记忆 | 去掉 | TestADeadEndedRunIsRememberedWithItsLastWords |
+| 标记与事件一个事务 | 吞掉事件的错误 | TestTheGapFlagAndItsEventAreWrittenInOneTransaction |
+| 被截断调用的估算含思考内容 | 去掉 | TestTheEstimateOfACutCallIncludesTheReasoningThatWasSent |
+| D60 重试事件只报实际用的 effort | 恒报 off | TestTheRunawayRetryEventReportsTheEffortActuallyApplied |
+| 清理读懂端点的写法 | 不检查 | TestThePurgeClearsTheSealedReasoningByTenantOrEndpoint |
+| 替身查思考内容属于哪条消息 | 去掉 | TestTheStrictModeChecksThatTheReasoningBelongsToTheMessage |
+| 替身留 `strict-400` 行 | 去掉 | TestTheStrictModeLogsEveryRefusal |
+| 去掉工具时写 `tools_withheld` | 去掉 | TestWhenAProviderNoLongerGivesItsReasoningBackTheToolsAreWithheldWithAnEvent |
+| 启动列出失去工具的发布件 | 不查 | TestTheStartupListsTheReleasesThatLostTheirTools |
+| `no_store` | 去掉 | TestWithoutAKeyTheReasonIsNoStoreAndNothingIsKept |
+| 抢救写助手消息与调用 | 只写调用记录 | TestSalvageKeepsTheWorkspaceThatRan |
+| 只有运行加载器读这一列（新语句也守着） | 语句里带上这一列 | TestOnlyTheRunLoaderReadsTheProviderStateColumn |
