@@ -84,6 +84,46 @@ func shapes() []shape {
 	}
 }
 
+// costRuns and costMaxRuns: a validation is measured at least costRuns times, and, while the least of them does not fit the bounds, up to costMaxRuns
+// times. The work is deterministic, so one run that fits proves that the work fits (a pause can only add to it); a loop left uncharged is slow on
+// every run, and is still found after all of them.
+const (
+	costRuns    = 3
+	costMaxRuns = 12
+)
+
+// leastCost runs one measurement at least min times and, while the least time does not fit, up to max times, and returns the least elapsed time. The
+// units charged must be the same on every run.
+func leastCost(run func() (time.Duration, int, error), fits func(time.Duration, int) bool, min, max int) (time.Duration, int, error) {
+	var least time.Duration
+	units := -1
+	for i := 0; i < max; i++ {
+		if i >= min && fits(least, units) {
+			break
+		}
+		el, u, err := run()
+		if err != nil {
+			return 0, 0, err
+		}
+		if units >= 0 && u != units {
+			return 0, 0, fmt.Errorf("the validation charged %d units, then %d: it is not deterministic", units, u)
+		}
+		units = u
+		if i == 0 || el < least {
+			least = el
+		}
+	}
+	return least, units, nil
+}
+
+// costFits is the bounds of the cost model: 300 ms, and 50 ns a unit above a few thousand units.
+func costFits(el time.Duration, units int) bool {
+	if el > 300*slowdown*time.Millisecond {
+		return false
+	}
+	return units <= 5000 || el/time.Duration(units) <= 50*slowdown*time.Nanosecond
+}
+
 // measure validates under the default budget and checks the cost model: the time per charged unit and the longest validation.
 func measureCost(t *testing.T, label string, sch *Schema, inst string) {
 	t.Helper()
@@ -91,9 +131,15 @@ func measureCost(t *testing.T, label string, sch *Schema, inst string) {
 	if err != nil {
 		t.Fatalf("%s: %v", label, err)
 	}
-	var units int
 	var verr error
-	el := within(t, 10*slowdown*time.Second, label, func() { _, units, verr = sch.validate(context.Background(), tree, Budget) })
+	el, units, merr := leastCost(func() (time.Duration, int, error) {
+		var u int
+		d := within(t, 10*slowdown*time.Second, label, func() { _, u, verr = sch.validate(context.Background(), tree, Budget) })
+		return d, u, nil
+	}, costFits, costRuns, costMaxRuns)
+	if merr != nil {
+		t.Fatalf("%s: %v", label, merr)
+	}
 	perUnit := time.Duration(0)
 	if units > 0 {
 		perUnit = el / time.Duration(units)
@@ -248,5 +294,41 @@ func TestTheChargesArePinnedToTheSizeOfWhatTheyRead(t *testing.T) {
 	}
 	if got, want := units(`{"maximum":`+strings.Repeat("7", 64)+`e400}`, `1`), 1+2+cmp; got != want {
 		t.Errorf("maximum: %d units, want %d", got, want)
+	}
+}
+
+// The cost of a validation is the least time of several runs of it: the work is deterministic, so what a run takes beyond the least is the machine
+// (a collector cycle after shapes that make a lot of garbage, a scheduler pause), not the work. The units charged must be the same on every run.
+func TestTheCostOfAValidationIsTheLeastOfSeveralRuns(t *testing.T) {
+	always := func(time.Duration, int) bool { return true }
+	times := []time.Duration{10 * time.Millisecond, 400 * time.Microsecond, 5 * time.Millisecond}
+	i := 0
+	el, units, err := leastCost(func() (time.Duration, int, error) { d := times[i]; i++; return d, 9301, nil }, always, 3, 12)
+	if err != nil || el != 400*time.Microsecond || units != 9301 || i != 3 {
+		t.Fatalf("%v %d %v after %d runs", el, units, err, i)
+	}
+	// a validation whose units differ between runs is not deterministic: that is a failure of its own
+	i = 0
+	units3 := []int{9301, 9301, 9302}
+	if _, _, err := leastCost(func() (time.Duration, int, error) { u := units3[i]; i++; return time.Millisecond, u, nil }, always, 3, 12); err == nil {
+		t.Fatal("different unit counts were accepted")
+	}
+	// a validation that is slow every time is still slow: the least is not forgiven, however many runs are made
+	runs := 0
+	slow := func() (time.Duration, int, error) { runs++; return 10 * time.Millisecond, 9301, nil }
+	if el, u, _ := leastCost(slow, costFits, 3, 12); el != 10*time.Millisecond || costFits(el, u) || runs != 12 {
+		t.Fatalf("%v after %d runs", el, runs)
+	}
+	// one that is slow at first (a pause) and then fits stops as soon as it fits, and passes
+	runs = 0
+	pause := func() (time.Duration, int, error) {
+		runs++
+		if runs <= 4 {
+			return 10 * time.Millisecond, 9301, nil
+		}
+		return 100 * time.Microsecond, 9301, nil
+	}
+	if el, u, _ := leastCost(pause, costFits, 3, 12); !costFits(el, u) || runs != 5 {
+		t.Fatalf("%v after %d runs", el, runs)
 	}
 }

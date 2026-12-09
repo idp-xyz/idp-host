@@ -17,6 +17,7 @@ import (
 
 	"idp-host/internal/agui"
 	"idp-host/internal/model"
+	"idp-host/tests/fixtures/readcount"
 )
 
 func dsProvider(t *testing.T, url string, roundTrip bool, limit int) *Provider {
@@ -166,16 +167,20 @@ func TestTheStreamLimitCountsPayloadNotSSELines(t *testing.T) {
 func TestNonPayloadBytesOfAStreamAreBoundedByTheLimit(t *testing.T) {
 	const limit = 64 << 10
 	run := func(t *testing.T, handler func(w http.ResponseWriter, sent *int64)) (error, int64) {
-		var sent atomic.Int64
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
-			var n int64
-			defer func() { sent.Add(n) }()
+			var n int64 // (what the handler wrote: not what is judged; the adapter's reading is)
 			handler(w, &n)
 		}))
-		_, err := dsProvider(t, srv.URL, true, limit).Complete(context.Background(), model.Request{Model: "m", Messages: history()}, nil)
-		srv.Close() // waits for the handler: what it wrote is known after this
-		return err, sent.Load()
+		hc, _ := model.NewHTTPClient(10*time.Second, "")
+		read := readcount.Wrap(hc)
+		p, perr := New(Config{Name: "ds", BaseURL: srv.URL, HTTP: hc, UsageInStream: true, ReasoningRoundTrip: true, MaxStreamBytes: limit})
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		_, err := p.Complete(context.Background(), model.Request{Model: "m", Messages: history()}, nil)
+		srv.Close()
+		return err, read.Load()
 	}
 	write := func(w http.ResponseWriter, sent *int64, s string) bool {
 		n, err := fmt.Fprint(w, s)
@@ -191,7 +196,7 @@ func TestNonPayloadBytesOfAStreamAreBoundedByTheLimit(t *testing.T) {
 			t.Errorf("%v", err)
 		}
 		if sent > 4*limit+(1<<20) {
-			t.Errorf("the server wrote %d bytes before the adapter stopped reading: the bound is not the limit", sent)
+			t.Errorf("the adapter read %d bytes before it stopped: the bound is not the limit", sent)
 		}
 	}
 	t.Run("one event of many data lines", func(t *testing.T) {

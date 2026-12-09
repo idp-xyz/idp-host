@@ -6,24 +6,25 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"idp-host/internal/agui"
 	"idp-host/internal/model"
+	"idp-host/tests/fixtures/readcount"
 )
+
+// readSlack is what the transport's buffers may hold beyond the bound the adapter enforces.
+const readSlack = 256 << 10
 
 // D60: a stream longer than the host's bound is an output_runaway, not decode (see the OpenAI adapter's test).
 func TestAStreamLongerThanTheLimitIsARunawayNotADecodeError(t *testing.T) {
-	var sent atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = fmt.Fprint(w, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100}}}\n\n"+
 			"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"sum\",\"input\":{}}}\n\n")
 		for r.Context().Err() == nil {
-			n, err := fmt.Fprint(w, "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"again \"}}\n\n")
-			sent.Add(int64(n))
+			_, err := fmt.Fprint(w, "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"again \"}}\n\n")
 			w.(http.Flusher).Flush()
 			if err != nil {
 				return
@@ -32,6 +33,7 @@ func TestAStreamLongerThanTheLimitIsARunawayNotADecodeError(t *testing.T) {
 	}))
 	defer srv.Close()
 	hc, _ := model.NewHTTPClient(10*time.Second, "")
+	read := readcount.Wrap(hc) // what the adapter READ, not what the server managed to write into socket buffers
 	const limit = 64 << 10
 	p, err := New(Config{Name: "p", BaseURL: srv.URL, HTTP: hc, AllowPlainHTTP: true, MaxStreamBytes: limit})
 	if err != nil {
@@ -42,8 +44,9 @@ func TestAStreamLongerThanTheLimitIsARunawayNotADecodeError(t *testing.T) {
 	if !errors.As(err, &me) || me.Code != model.CodeOutputRunaway || !me.Retryable {
 		t.Fatalf("%v %+v", err, me)
 	}
-	if got := sent.Load(); got < limit || got > 4<<20 {
-		t.Errorf("the writer got to %d bytes, want %d.. and far below 8 MiB", got, limit)
+	// the adapter counts every byte of the stream and stops at the first line that takes it past the limit
+	if got := read.Load(); got < limit || got > limit+readSlack {
+		t.Errorf("the adapter read %d bytes, want %d.. and at most %d", got, limit, limit+readSlack)
 	}
 }
 

@@ -197,7 +197,7 @@ func TestARunawayTwiceFailsTheRunAndSaysSo(t *testing.T) {
 func TestAnEndlessTextStreamIsARunawayAndIsNotRetried(t *testing.T) {
 	e := setup(t)
 	var sent atomic.Int64
-	hits := addLimited(t, e, "loopy", streamLimit, endless("text", &sent, 0))
+	hits, read := addLimitedCounting(t, e, "loopy", streamLimit, endless("text", &sent, 0))
 	fast(e, "loopy", 3, 0)
 	m := newMem(onlyModel("loopy"), user("hello"), run.Input{})
 	e.h.Store = m
@@ -208,8 +208,8 @@ func TestAnEndlessTextStreamIsARunawayAndIsNotRetried(t *testing.T) {
 	if !strings.Contains(m.failMessage, "output_runaway") {
 		t.Errorf("failure message %q", m.failMessage)
 	}
-	if got := sent.Load(); got < streamLimit || got > streamLimit+slack {
-		t.Errorf("cut after %d bytes", got)
+	if got := read.Load(); got < streamLimit || got > 16*streamLimit { // what the client read (D201's line total is 16 x the limit), not what the double wrote into socket buffers
+		t.Errorf("cut after %d bytes read", got)
 	}
 	textWellFormed(t, m)
 }

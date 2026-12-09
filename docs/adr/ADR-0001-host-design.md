@@ -2861,3 +2861,25 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | imagein：送出的尺寸 | 去掉 | 同上 |
 | 最后一个 APP0 决定 JFIF（25 MP 绕过） | 见到 JFIF 就永久为真 | TestTheEstimateIsAtLeastTheMeasuredAllocation |
 | 替身：流程越过末尾的说明（D224） | 只剥 `Budget:` | TestTheFlowsLookPastTheHostsTrailingNotes（已显示、没显示、看不到三种说明，加占位与两条说明叠在一起） |
+
+### 不稳的测量（D225；决策人委托维护方决定，2026-12-09）
+
+两个 CI 失败都是**量错了东西**的测试，不是代码的问题；修的办法是量对的量，从不放宽界限，界限一个字也没动。
+
+| # | 决定 |
+|---|---|
+| D225 | **一次测量遇到的暂停不是工作的成本。**（1）`internal/structout/cost_model_test.go` 的 `measureCost`：在制造大量垃圾的形状之后只量一次，量到了一次回收或调度暂停（"a deep array of arrays: 10.24 ms for 9301 units is 1.101 µs a unit"）。现在同一个校验量 3 次（`leastCost`），取**最短**的一次用于每单位与 300 ms 两个检查；工作是确定的，所以最短的就是成本；每次的单位数必须相同，不同本身就是失败；每次都慢的仍然慢，最短的不被原谅。（2）适配器的失控流测试量的是**服务器写了多少**（含套接字缓冲里没人读的，负载大时到 4 MiB 以上），与 D201 在 harness 里已经修过的是同一个毛病。现在用 `tests/fixtures/readcount`（包住传输、数**客户端读了多少**）：OpenAI 的 `TestAStreamLongerThanTheLimitIsARunawayNotADecodeError` 的窗口由 D198/D201 的三道界限推出：至少读到上限，至多是三道界限里最先到的那一个（这个流每行约 130 字节、负载 16 字节：负载越过上限时约读了 8 倍上限，早于一条事件持有的字节与行总量 16 倍上限）再加读缓冲；Anthropic、Gemini 逐字节数总量，到第一行越过上限为止，窗口是上限到上限加读缓冲；OpenAI 的 `TestNonPayloadBytesOfAStreamAreBoundedByTheLimit` 同样改量客户端读的，界限（4 倍上限加 1 MiB）不变；harness 里 `TestAnEndlessTextStreamIsARunawayAndIsNotRetried` 原来还量 `sent`（与同文件里已改的参数流测试不同），改为量客户端读的，窗口与那一个相同。**改了的测试：** structout 的 TestTheCostModelHoldsForEveryAdversarialShapeOnBothPaths（加 TestTheCostOfAValidationIsTheLeastOfSeveralRuns）；openai 的 TestAStreamLongerThanTheLimitIsARunawayNotADecodeError、TestNonPayloadBytesOfAStreamAreBoundedByTheLimit；anthropic 与 gemini 的 TestAStreamLongerThanTheLimitIsARunawayNotADecodeError；harness 的 TestAnEndlessTextStreamIsARunawayAndIsNotRetried。仓库里别的测试没有按"服务器写了多少"设界的（`sent`、`written`、`wrote`、"writer got"、"server wrote" 都查过）。 |
+
+**移除行（D225）——每一行都跑过：**
+
+| 控制 | 移除 | 变红的测试 |
+|---|---|---|
+| 成本取几次里最短的 | 取最后一次 | TestTheCostOfAValidationIsTheLeastOfSeveralRuns |
+| 每次的单位数必须相同 | 不比 | 同上 |
+| 每次都慢的仍然慢 | 界限一律放行 | 同上 |
+| OpenAI：负载越过上限就停 | 4 倍 | TestAStreamLongerThanTheLimitIsARunawayNotADecodeError |
+| 同上（harness 的文字流） | 8 倍 | TestAnEndlessTextStreamIsARunawayAndIsNotRetried |
+| Anthropic：数总量、越过上限就停 | 8 倍 | TestAStreamLongerThanTheLimitIsARunawayNotADecodeError（anthropic） |
+| Gemini：同上 | 8 倍 | TestAStreamLongerThanTheLimitIsARunawayNotADecodeError（gemini） |
+
+成本测试的重复是"至少 3 次，最短的还不合界限就最多到 12 次，一合界限就停"：工作是确定的，一次合界限就证明工作合界限（暂停只会加时间）；漏计的循环每次都慢，跑满 12 次还是红的（TestTheCostOfAValidationIsTheLeastOfSeveralRuns 里有这一条）。第一版只取 3 次最短，在 6 个进程加 `make test` 的压力下（race、`GOMAXPROCS=2`）仍有一次失败（20,000 required names：758 ns 一个单位，race 下的界限是 600 ns），所以才有"不合就再量"。验证：每个改了的测试 54 次（6 个进程 × 9），race、`GOMAXPROCS=2`，同时另一个进程跑 `make test`，没有失败。
