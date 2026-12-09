@@ -7,6 +7,7 @@ package harness
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -31,8 +32,41 @@ const (
 	slack       = 3 << 20
 )
 
+// readCounter counts the bytes the CLIENT reads of response bodies: what the adapter took off the connection, not what a server managed to write into the
+// socket buffers (the double writes as fast as it can, and how far it gets ahead of the reader depends on the load of the machine).
+type readCounter struct {
+	base http.RoundTripper
+	n    *atomic.Int64
+}
+
+func (c readCounter) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := c.base.RoundTrip(r)
+	if resp != nil {
+		resp.Body = countedBody{resp.Body, c.n}
+	}
+	return resp, err
+}
+
+type countedBody struct {
+	io.ReadCloser
+	n *atomic.Int64
+}
+
+func (b countedBody) Read(p []byte) (int, error) {
+	k, err := b.ReadCloser.Read(p)
+	b.n.Add(int64(k))
+	return k, err
+}
+
 // addLimited is addProvider with the adapter's stream limit injected.
 func addLimited(t *testing.T, e *env, name string, limit int, handle func(n int, w http.ResponseWriter, r *http.Request) bool) *atomic.Int32 {
+	t.Helper()
+	hits, _ := addLimitedCounting(t, e, name, limit, handle)
+	return hits
+}
+
+// addLimitedCounting is addLimited that also says how many bytes the client read.
+func addLimitedCounting(t *testing.T, e *env, name string, limit int, handle func(n int, w http.ResponseWriter, r *http.Request) bool) (*atomic.Int32, *atomic.Int64) {
 	t.Helper()
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -46,6 +80,8 @@ func addLimited(t *testing.T, e *env, name string, limit int, handle func(n int,
 	}))
 	t.Cleanup(srv.Close)
 	hc, _ := model.NewHTTPClient(5*time.Second, "")
+	var read atomic.Int64
+	hc.Transport = readCounter{hc.Transport, &read}
 	p, err := openai.New(openai.Config{Name: name, BaseURL: srv.URL + "/v1", HTTP: hc, UsageInStream: true, MaxStreamBytes: limit})
 	if err != nil {
 		t.Fatal(err)
@@ -56,7 +92,7 @@ func addLimited(t *testing.T, e *env, name string, limit int, handle func(n int,
 		all = append(all, old)
 	}
 	e.h.Providers = model.NewRegistry(append(all, p)...)
-	return &hits
+	return &hits, &read
 }
 
 // endless streams, as fast as the client reads, an answer that never ends: "args" is a tool call whose arguments grow
@@ -101,7 +137,7 @@ func endless(kind string, sent *atomic.Int64, onlyAttempt int) func(int, http.Re
 func TestAnEndlessToolCallStreamIsARunawayAndIsRetriedOnce(t *testing.T) {
 	e := setup(t)
 	var sent atomic.Int64
-	hits := addLimited(t, e, "loopy", streamLimit, endless("args", &sent, 1))
+	hits, read := addLimitedCounting(t, e, "loopy", streamLimit, endless("args", &sent, 1))
 	fast(e, "loopy", 3, 0)
 	m := newMem(onlyModel("loopy"), user("hello"), run.Input{})
 	e.h.Store = m
@@ -111,8 +147,11 @@ func TestAnEndlessToolCallStreamIsARunawayAndIsRetriedOnce(t *testing.T) {
 	if err != nil || m.status != run.StatusCompleted || hits.Load() != 2 {
 		t.Fatalf("%v %s %s, %d requests, %s", err, m.status, m.failCode, hits.Load(), took)
 	}
-	if got := sent.Load(); got < streamLimit || got > streamLimit+slack {
-		t.Errorf("the endless stream was cut after %d bytes, want %d..%d", got, streamLimit, streamLimit+slack)
+	// what the adapter READ, by the rules of the stream limit (D201): the payload (16 bytes of some 130 in each line here) goes over the limit after
+	// limit/16 lines, 1 MiB at this limit, and the lines are never more than 16 times the limit. Not what the server wrote: it gets ahead of the reader by as
+	// much as the buffers and the load of the machine allow.
+	if got := read.Load(); got < streamLimit || got > 16*streamLimit {
+		t.Errorf("the adapter read %d bytes of the endless stream, want %d..%d", got, streamLimit, 16*streamLimit)
 	}
 	if took > 10*time.Second {
 		t.Errorf("took %s", took)

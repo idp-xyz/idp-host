@@ -523,7 +523,10 @@ func (p *Provider) Complete(ctx context.Context, req model.Request, onDelta func
 		if line != "" {
 			event += len(line)
 		}
-		if event > limit || total-acc.payload > limit+1024*carrying {
+		// And all the lines together are bounded by 16 times the limit (D201): in an endless stream every chunk carries payload, the allowance above grows
+		// with them, and only the payload bound would stop it, after a hundred times the limit of lines (a thousand with padding). 16 times is 128 MiB at the
+		// default: 100 000 chunks of a real provider are 30 MB, a think of 65 536 tokens 20 MB.
+		if event > limit || total-acc.payload > limit+1024*carrying || total > 16*limit {
 			return nil, model.RunawayError("the stream is longer than the limit") // D60: an answer that does not end, not an unreadable chunk
 		}
 		switch {

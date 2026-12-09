@@ -274,3 +274,78 @@ func TestTheConfiguredStreamLimitIsHonoured(t *testing.T) {
 		}
 	}
 }
+
+// countingClient is the HTTP client of a provider that counts the bytes it read of response bodies.
+func countingClient(n *atomic.Int64) *http.Client {
+	hc, _ := model.NewHTTPClient(10*time.Second, "")
+	hc.Transport = countingTransport{hc.Transport, n}
+	return hc
+}
+
+type countingTransport struct {
+	base http.RoundTripper
+	n    *atomic.Int64
+}
+
+func (c countingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := c.base.RoundTrip(r)
+	if resp != nil {
+		resp.Body = countingBody{resp.Body, c.n}
+	}
+	return resp, err
+}
+
+type countingBody struct {
+	io.ReadCloser
+	n *atomic.Int64
+}
+
+func (b countingBody) Read(p []byte) (int, error) {
+	k, err := b.ReadCloser.Read(p)
+	b.n.Add(int64(k))
+	return k, err
+}
+
+// Review of 0ea08e6: in an endless stream every chunk carries payload, so the allowance for what is not payload grows with the chunks, and only the payload bound
+// stopped it: real-shaped chunks were read for 136 times the limit (840 MB at the default), padded ones for a thousand times. The lines are bounded by 16 times
+// the limit as well (D201).
+func TestAnEndlessStreamIsCutAtSixteenTimesTheLimitWhateverItsChunksLookLike(t *testing.T) {
+	const limit = 64 << 10
+	real := func(i int) string {
+		return fmt.Sprintf("data: {\"id\":\"3b1c0a52-8d0e-4c1a-9a43-%012d\",\"object\":\"chat.completion.chunk\",\"created\":1765245600,\"model\":\"deepseek-flash\",\"system_fingerprint\":\"fp_8f2c1d9a7b_prod0820_fp8_kvcache\",\"choices\":[{\"index\":0,\"delta\":{\"content\":null,\"reasoning_content\":\"abc\"},\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\n", i)
+	}
+	padded := func(i int) string {
+		return fmt.Sprintf("data: {\"pad\":%q,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n", strings.Repeat("p", 900))
+	}
+	for name, chunk := range map[string]func(int) string{"real-shaped": real, "padded": padded} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				for i := 0; r.Context().Err() == nil; i++ {
+					if _, err := fmt.Fprint(w, chunk(i)); err != nil {
+						return
+					}
+					if i%64 == 0 {
+						w.(http.Flusher).Flush()
+					}
+				}
+			}))
+			defer srv.Close()
+			var read atomic.Int64
+			hc := countingClient(&read)
+			p, err := New(Config{Name: "ds", BaseURL: srv.URL, HTTP: hc, MaxStreamBytes: limit, ReasoningRoundTrip: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = p.Complete(context.Background(), model.Request{Model: "m", Messages: history()}, nil)
+			var me *model.Error
+			if !errors.As(err, &me) || me.Code != model.CodeOutputRunaway {
+				t.Fatalf("%v", err)
+			}
+			// the client's own buffers read a little ahead of the line that crosses the bound: a margin of a few chunks and the buffer
+			if got := read.Load(); got > 16*limit+(256<<10) {
+				t.Errorf("the adapter read %d bytes, %d times the limit", got, got/limit)
+			}
+		})
+	}
+}

@@ -2696,3 +2696,19 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | 清理认旧的只有主机的身份 | 去掉 | TestAnOperatorsEndpointIsNormalisedOrRefused |
 | 清理在存储里按规范化的身份匹配 | 不规范化 | TestThePurgeAcceptsTheLegacyHostOnlyEndpoint |
 | 替身：被截断的回答的文字也是拥有者 | 只认调用 | TestTheStrictModeAcceptsAMessageWhoseCutToolCallsWereDropped |
+
+### 最终复核之后（D201；决策人委托维护方决定，2026-12-09）
+
+| # | 决定 | 依据 |
+|---|---|---|
+| D201 | **一个失控的流，行的总量也有上限：上限的 16 倍。** D198 的允许量（`limit + 1 KiB × 带负载的块`）在没完没了的流里随块数增长得比开销还快，只剩负载的上限在停它：真实形状的单 token 块要读约 136 倍于上限的行（缺省 8 MiB 时约 840 MB），每块 900 字节填充加 1 字节负载的约 1000 倍（约 8 GB）；内存仍在 3–4 MiB，浪费的是时间与带宽。现在三道上限同时有效：(1) 一条事件在空行之前持有的字节 ≤ `limit`（内存的界）；(2) 非负载字节 ≤ `limit + 带负载的块数 × 1 KiB`；(3) 所有行的字节 ≤ 16 × `limit`（缺省 128 MiB；10 万个真实块约 30 MB、65 536 token 的思考约 20 MB 都远在其下）。撞上第 (3) 道与负载的上限一样是 `output_runaway`。**不稳的测试：**`TestAnEndlessToolCallStreamIsARunawayAndIsRetriedOnce` 量的是服务器写了多少字节，其中包括还在套接字缓冲里没人读的，负载大时会拉到 5 MiB；改为量客户端（适配器）读了多少（`readCounter` 包住传输），窗口由规则推出：负载每块 16 字节、约 130 字节一行，在 `limit/16` 行即约 1 MiB 处越过负载的上限，且不超过 16 × `limit`。该测试与 `TestARunawayTwiceFailsTheRunAndSaysSo` 在 `-race` 下 6 个进程并行各 9 次，共 54 次，全过 | 最终复核 |
+
+**先跑红的测试：**TestAnEndlessStreamIsCutAtSixteenTimesTheLimitWhateverItsChunksLookLike（真实形状读了 105 倍上限，填充的读了 966 倍）。
+
+**移除行（D201）——每一行都跑过：拿掉控制，指定的测试变红，再恢复。**
+
+| 行为 | 移除 | 测试（变红的） |
+|---|---|---|
+| 行的总量 ≤ 16 × 上限 | 去掉 | TestAnEndlessStreamIsCutAtSixteenTimesTheLimitWhateverItsChunksLookLike |
+| 倍数是 16 | 1000 | 同上 |
+| 不比 16 倍更紧 | 16 倍的六十四分之一 | TestARealisticLongThinkAtTheDefaultLimitIsNotARunaway |
