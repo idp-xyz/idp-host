@@ -161,6 +161,16 @@ type rig struct {
 	rec  *recProvider
 	logs *bytes.Buffer
 	pics []pic
+	cl   *run.Claim
+}
+
+// as makes the rig's run another run, of another tenant if it is given one.
+func (r *rig) as(tenant, runID string) *rig {
+	c := *claim
+	c.TenantID, c.RunID = tenant, runID
+	r.cl = &c
+	r.m.rc.Run.ID = runID
+	return r
 }
 
 const visionRef = "rec/m-vision"
@@ -215,7 +225,11 @@ func newRig(t *testing.T, pics ...pic) *rig {
 func (r *rig) run() {
 	r.t.Helper()
 	var f *run.Failure
-	if err := r.e.h.Run(context.Background(), claim); err != nil && !errors.As(err, &f) {
+	cl := r.cl
+	if cl == nil {
+		cl = claim
+	}
+	if err := r.e.h.Run(context.Background(), cl); err != nil && !errors.As(err, &f) {
 		r.t.Fatal(err)
 	}
 }
@@ -944,11 +958,20 @@ func TestA400ForAnImageRequestIsRetriedOnceWithoutImages(t *testing.T) {
 		}
 		resetLearnedImages()
 	}
-	// learned for ten minutes, process-wide
+	// D219: one run alone learns nothing; the same pattern in a second run of the tenant does, for ten minutes, for that tenant only
 	r := newRig(t, twoPics()...)
 	r.rec.reply = visionStatus(400, "status")
 	r.run()
-	r2 := newRigKeepingLearned(t, r, twoPics()...)
+	if learnedNoVision("t", visionRef) {
+		t.Fatal("one run taught the process")
+	}
+	r1 := newRigKeepingLearned(t, r, twoPics()...).as("t", "run_2")
+	r1.rec.reply = visionStatus(400, "status")
+	r1.run()
+	if !learnedNoVision("t", visionRef) {
+		t.Fatal("two runs of the tenant did not")
+	}
+	r2 := newRigKeepingLearned(t, r, twoPics()...).as("t", "run_3")
 	r2.rec.reply = func(_ int, req model.Request) (*model.Response, error) { return answer("x"), nil }
 	r2.run()
 	if q := r2.rec.requests(); len(q) == 0 || len(q[0].Images) != 0 || !strings.Contains(devNotes(q[0]), "could not receive") {
@@ -960,10 +983,45 @@ func TestA400ForAnImageRequestIsRetriedOnceWithoutImages(t *testing.T) {
 	// ... and not for longer than that
 	learnedClock = func() time.Time { return time.Now().Add(11 * time.Minute) }
 	defer func() { learnedClock = time.Now }()
-	r3 := newRigKeepingLearned(t, r, twoPics()...)
+	r3 := newRigKeepingLearned(t, r, twoPics()...).as("t", "run_4")
 	r3.run()
 	if q := r3.rec.requests(); len(q[0].Images) == 0 {
 		t.Fatal("the flag outlived its ten minutes")
+	}
+}
+
+// D219: what one tenant's odd image teaches is not taught to the others.
+func TestOneTenantCannotTurnVisionOffForAnother(t *testing.T) {
+	refuse := func(r *rig) *rig { r.rec.reply = visionStatus(400, "status"); r.run(); return r }
+	a1 := refuse(newRig(t, twoPics()...).as("tenant-a", "run_a1"))
+	refuse(newRigKeepingLearned(t, a1, twoPics()...).as("tenant-a", "run_a2"))
+	if !learnedNoVision("tenant-a", visionRef) {
+		t.Fatal("two runs of tenant A should have taught it for tenant A")
+	}
+	if learnedNoVision("tenant-b", visionRef) {
+		t.Fatal("tenant A turned vision off for tenant B")
+	}
+	b := newRigKeepingLearned(t, a1, twoPics()...).as("tenant-b", "run_b1")
+	b.run()
+	if q := b.rec.requests(); b.view.count() != 2 || len(q) == 0 || len(q[0].Images["u1"]) != 2 {
+		t.Fatalf("tenant B was not given the images (%d fetches)", b.view.count())
+	}
+	// two runs that are not two runs: the same run twice counts once; and a run of another tenant adds nothing to this one's
+	resetLearnedImages()
+	c1 := refuse(newRig(t, twoPics()...).as("tenant-c", "run_c"))
+	refuse(newRigKeepingLearned(t, c1, twoPics()...).as("tenant-c", "run_c"))
+	refuse(newRigKeepingLearned(t, c1, twoPics()...).as("tenant-d", "run_d"))
+	if learnedNoVision("tenant-c", visionRef) || learnedNoVision("tenant-d", visionRef) {
+		t.Fatal("the same run counted twice, or runs of two tenants counted together")
+	}
+	// the runs must be within the time to live of each other
+	resetLearnedImages()
+	e1 := refuse(newRig(t, twoPics()...).as("tenant-e", "run_e1"))
+	learnedClock = func() time.Time { return time.Now().Add(11 * time.Minute) }
+	defer func() { learnedClock = time.Now }()
+	refuse(newRigKeepingLearned(t, e1, twoPics()...).as("tenant-e", "run_e2"))
+	if learnedNoVision("tenant-e", visionRef) {
+		t.Fatal("two runs ten minutes apart taught it")
 	}
 }
 
@@ -1331,7 +1389,7 @@ func TestNothingIsLearnedFromARefusalThatIsNotAboutImages(t *testing.T) {
 		if r.m.status != run.StatusFailed {
 			t.Fatalf("%s: %s", name, r.m.status)
 		}
-		if learnedNoVision(visionRef) {
+		if learnedNoVision("t", visionRef) {
 			t.Errorf("%s: the process learned that the model cannot see", name)
 		}
 		// a fresh run of the process still fetches and sends the images
@@ -1350,16 +1408,19 @@ func TestNothingIsLearnedFromARefusalThatIsNotAboutImages(t *testing.T) {
 		r.e.h.Retry = map[string]model.RetryPolicy{"rec": {Attempts: 2, Backoff: time.Millisecond, MaxBackoff: time.Millisecond}}
 		r.rec.reply = visionStatus(c.status, c.code)
 		r.run()
-		if r.m.status != run.StatusCompleted || learnedNoVision(visionRef) {
-			t.Errorf("%s: %s, learned %v", name, r.m.status, learnedNoVision(visionRef))
+		if r.m.status != run.StatusCompleted || learnedNoVision("t", visionRef) {
+			t.Errorf("%s: %s, learned %v", name, r.m.status, learnedNoVision("t", visionRef))
 		}
 	}
-	// a genuine image 400: the image-free retry works, and that is what teaches it
+	// a genuine image 400: the image-free retry works, and that is what teaches it (in two runs of the tenant, D219)
 	r := newRig(t, twoPics()...)
 	r.rec.reply = visionStatus(400, "status")
 	r.run()
-	if r.m.status != run.StatusCompleted || !learnedNoVision(visionRef) {
-		t.Fatalf("%s learned %v", r.m.status, learnedNoVision(visionRef))
+	r = newRigKeepingLearned(t, r, twoPics()...).as("t", "run_2")
+	r.rec.reply = visionStatus(400, "status")
+	r.run()
+	if r.m.status != run.StatusCompleted || !learnedNoVision("t", visionRef) {
+		t.Fatalf("%s learned %v", r.m.status, learnedNoVision("t", visionRef))
 	}
 	// and a refusal that the image-free retry meets as well (here an outage) gives the images back to the claim: the next request carries them
 	r = newRig(t, twoPics()...)
@@ -1375,8 +1436,12 @@ func TestNothingIsLearnedFromARefusalThatIsNotAboutImages(t *testing.T) {
 	}
 	r.run()
 	reqs := r.rec.requests()
-	if learnedNoVision(visionRef) || len(reqs) != 3 || len(reqs[0].Images) == 0 || len(reqs[1].Images) != 0 || len(reqs[2].Images) == 0 {
-		t.Fatalf("learned %v, %d requests", learnedNoVision(visionRef), len(reqs))
+	if learnedNoVision("t", visionRef) || len(reqs) != 3 || len(reqs[0].Images) == 0 || len(reqs[1].Images) != 0 || len(reqs[2].Images) == 0 {
+		t.Fatalf("learned %v, %d requests", learnedNoVision("t", visionRef), len(reqs))
+	}
+	// D223: the images were not refused by the provider after all: nothing says they were
+	if got := r.customs(agui.CustomImageRefused); len(got) != 0 {
+		t.Fatalf("image.refused for images that were sent again: %v", got)
 	}
 }
 
@@ -1448,6 +1513,31 @@ func TestTheImageNoteIsInTheEstimateAndDoesNotMoveTheCorrection(t *testing.T) {
 	for i, f := range fs {
 		if f["factor"].(float64) != 1 {
 			t.Fatalf("step %d: the correction moved to %v on a request that differs from its estimate by the note only", i+1, f["factor"])
+		}
+	}
+}
+
+// D222: dropping an image makes the note longer (the refusal header and a reason): the bound of the note is the larger of the two ends, and
+// no state in between is above it.
+func TestTheNoteBoundIsTheLargestTheNoteCanGet(t *testing.T) {
+	mk := func(n int) *imageItem {
+		return &imageItem{n: n, att: run.Attachment{Name: fmt.Sprintf("photo-%d.png", n), MediaType: "image/png"},
+			img: &model.Image{Ref: fmt.Sprintf("attachment:%d", n), MediaType: "image/png", Width: 1400, Height: 1400}, res: imagein.Result{OrigW: 4000, OrigH: 3000}}
+	}
+	for n := 1; n <= 4; n++ {
+		var all []*imageItem
+		for i := 1; i <= n; i++ {
+			all = append(all, mk(i))
+		}
+		tt := &turn{}
+		tt.imgs().items = all
+		why := func(*imageItem) string { return "window" }
+		bound := tt.noteBound(all, nil, why)
+		for shown := 0; shown <= n; shown++ { // the first `shown` stay, the rest are dropped from the end
+			tok := msgTokens(agui.Message{Role: agui.RoleDeveloper, Content: tt.imageNote("shown", all[:shown], all[shown:], why)})
+			if tok+noteMargin > bound+0.0001 {
+				t.Errorf("%d images, %d shown: the note is %.0f tokens, the bound is %.0f", n, shown, tok, bound)
+			}
 		}
 	}
 }

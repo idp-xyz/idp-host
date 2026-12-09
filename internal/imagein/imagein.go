@@ -78,7 +78,7 @@ type Result struct {
 }
 
 // Refusal is the only error type Prepare returns. Reason is one of: type,
-// mismatch, bytes, pixels, side, memory, malformed, busy.
+// mismatch, bytes, pixels, side, memory, malformed, busy, shape.
 type Refusal struct{ Reason string }
 
 func (r *Refusal) Error() string { return "image refused: " + r.Reason }
@@ -140,6 +140,13 @@ func acquire(ctx context.Context) bool {
 	}
 }
 
+// minSide is the shortest side of an image, original or sent, and maxAspect the ratio of longest to shortest side from which an image is refused
+// (a shape no model server decodes well: D219).
+var (
+	minSide   = 16 // (variables only so that the tests of the other refusals can use the small images they were written with)
+	maxAspect = 50
+)
+
 // Prepare validates, decodes, downscales, orients and re-encodes one image.
 // declared is the descriptor's media type. It waits at most until ctx's
 // deadline (and never more than 30 s) for the decode semaphore; on timeout it
@@ -179,6 +186,9 @@ func Prepare(ctx context.Context, declared string, in []byte, lim Limits) (res R
 	if info.w <= 0 || info.h <= 0 {
 		return Result{}, refuse("malformed")
 	}
+	if lo, hi := min(info.w, info.h), max(info.w, info.h); lo < minSide || hi >= maxAspect*lo { // D219: before anything is decoded
+		return Result{}, refuse("shape")
+	}
 	if max(info.w, info.h) > lim.MaxSide {
 		return Result{}, refuse("side")
 	}
@@ -211,6 +221,9 @@ func Prepare(ctx context.Context, declared string, in []byte, lim Limits) (res R
 
 	stage("scale")
 	tw, th := fitSize(info.w, info.h, lim.OutMaxPixels)
+	if min(tw, th) < minSide { // the size that would be sent is no picture a model can read either
+		return Result{}, refuse("shape")
+	}
 	canvas := scaleToCanvas(img, tw, th)
 	img = nil
 	orientation := 1

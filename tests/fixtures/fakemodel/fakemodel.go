@@ -970,6 +970,16 @@ func (s *Server) decide(msgs []Message, tools []string) Turn {
 		}
 		plain = append(plain, m)
 	}
+	// the HOST's notes after the last message of the conversation (the budget note, the image notes: shown, cannot see, not shown, the placeholder of an
+	// earlier run's images) are not part of it either: the flows look at the last thing said, and a note must not be taken for it (idp-host D202)
+	if i := len(plain); i > 0 {
+		for i > 0 && (plain[i-1].Role == "system" || plain[i-1].Role == "developer") {
+			i--
+		}
+		if i > 0 {
+			plain = plain[:i]
+		}
+	}
 	if q, hist, ok := RewriteRequest(plain); ok {
 		if s.Rewrite != nil {
 			return s.Rewrite(hist, q)

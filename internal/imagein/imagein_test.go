@@ -9,6 +9,7 @@ import (
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"os"
 	"runtime"
 	"runtime/debug"
 	"runtime/metrics"
@@ -303,10 +304,37 @@ func TestTheMemoryEstimateRefusesBeforeDecoding(t *testing.T) {
 	mustOK(t, pngT, p16, DefaultLimits())
 }
 
-// Method: runtime.MemStats.TotalAlloc (cumulative bytes allocated) is read
-// before and after a whole Prepare call, with the input already in memory and
-// a GC in between. TotalAlloc is an upper bound of the peak live heap, so the
-// estimate must be >= the delta.
+// Method: the highest heap-objects size sampled during a whole Prepare call, with the input already in memory and a GC before (peakLiveHeap); the
+// estimate must be at least that. (TotalAlloc, the cumulative allocation, is not used: it counts garbage that was never live together.)
+//
+// bypassJPEG makes the file the Go decoder takes for RGB although it has a JFIF segment: a JFIF APP0, then another APP0 of 5 bytes ("XXXXX", which
+// is the one that decides), then the component ids R, G, B (in the frame and in the scan). convertToRGB then allocates a whole RGBA image.
+func bypassJPEG(t testing.TB, j []byte) []byte {
+	t.Helper()
+	out := spliceJPEG(j, seg(0xE0, []byte("JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00")), seg(0xE0, []byte("XXXXX")))
+	ids := [3]byte{'R', 'G', 'B'}
+	for i := 2; i+4 < len(out); {
+		if out[i] != 0xFF {
+			t.Fatal("bad marker walk")
+		}
+		m, l := out[i+1], int(out[i+2])<<8|int(out[i+3])
+		switch m {
+		case 0xC0: // precision, height, width, n, then (id, sampling, table) per component
+			for c := 0; c < 3; c++ {
+				out[i+4+6+3*c] = ids[c]
+			}
+		case 0xDA: // n, then (id, tables) per component
+			for c := 0; c < 3; c++ {
+				out[i+4+1+2*c] = ids[c]
+			}
+			return out
+		}
+		i += 2 + l
+	}
+	t.Fatal("no scan")
+	return nil
+}
+
 // peakLiveHeap runs f and returns the highest heap-objects size sampled while it ran, above what was there before. The collector is made eager
 // (GOGC 10) so that what is sampled is close to what is live and not what is waiting for a cycle.
 func peakLiveHeap(f func()) int64 {
@@ -371,6 +399,7 @@ func TestTheEstimateIsAtLeastTheMeasuredAllocation(t *testing.T) {
 		{"jpeg progressive 4:4:4 3800x2950, two APP0, RGB ids", jpegT, progressiveDCWith(3800, 2950, 1, 1, [3]byte{'R', 'G', 'B'},
 			seg(0xE0, []byte("JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00")), seg(0xE0, []byte("XXXXX")))},
 		{"jpeg baseline 4:2:0 25 MP", jpegT, mustJPEG(t, softNoise(5000, 5000, 9))},
+		{"jpeg baseline 4:2:0 25 MP, bypassing JFIF (RGB conversion)", jpegT, bypassJPEG(t, mustJPEG(t, softNoise(5000, 5000, 9)))},
 		{"jpeg baseline 4:2:0 25 MP, JFIF", jpegT, spliceJPEG(mustJPEG(t, softNoise(5000, 5000, 9)), seg(0xE0, []byte("JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00")))},
 		{"jpeg gray 900x700", jpegT, mustJPEG(t, gray)},
 		{"jpeg progressive 4:4:4 1200x900", jpegT, progressiveDC(1200, 900, 1, 1)},
@@ -1034,4 +1063,63 @@ func pngInterlaced(t *testing.T) []byte {
 		t.Fatalf("interlaced fixture: %v", err)
 	}
 	return out
+}
+
+// D219: a shape no model server decodes well is refused before it is decoded: a side under 16 pixels, or an aspect ratio of 50:1 and over, on
+// the original size; and a sent size with a side under 16 after the downscale.
+func TestTheShapeIsCheckedBeforeDecoding(t *testing.T) {
+	minSide, maxAspect = 16, 50
+	defer func() { minSide, maxAspect = 1, 1<<30 }()
+	decoded := 0
+	hookStage = func(s string) {
+		if s == "decode" {
+			decoded++
+		}
+	}
+	defer func() { hookStage = nil }()
+	flat := func(w, h int) []byte { return mustPNG(t, solid(w, h, cRed)) }
+	for name, c := range map[string]struct {
+		in   []byte
+		want string
+	}{
+		"8200x8 (above the side cap as well: the shape is what is said)": {flat(8200, 8), "shape"},
+		"2000x40, a ratio of 50":  {flat(2000, 40), "shape"},
+		"2100x40":                 {flat(2100, 40), "shape"},
+		"15x400, a side under 16": {flat(15, 400), "shape"},
+		"400x15":                  {flat(400, 15), "shape"},
+		"1x1":                     {flat(1, 1), "shape"},
+	} {
+		before := decoded
+		_, err := prep(t, pngT, c.in, DefaultLimits())
+		var rf *Refusal
+		if !errors.As(err, &rf) || rf.Reason != c.want {
+			t.Errorf("%s: %v", name, err)
+		}
+		if decoded != before {
+			t.Errorf("%s: the image was decoded before it was refused", name)
+		}
+	}
+	for name, in := range map[string][]byte{"1000x100": flat(1000, 100), "16x16": flat(16, 16), "1900x40": flat(1900, 40)} {
+		if res, err := prep(t, pngT, in, DefaultLimits()); err != nil || res.W < 16 || res.H < 16 {
+			t.Errorf("%s: %v %+v", name, err, res)
+		}
+	}
+	// the sent size is judged too: a thin image that passes the original rule (2400x60 is 40:1) but is cut to fewer than 16 pixels on a side
+	lim := DefaultLimits()
+	lim.OutMaxPixels = 40_000 // 1264x31
+	if res, err := prep(t, pngT, flat(2400, 60), lim); err != nil || res.H < 16 {
+		t.Errorf("%v %+v", err, res)
+	}
+	lim.OutMaxPixels = 10_000 // 632x15
+	_, err := prep(t, pngT, flat(2400, 60), lim)
+	var rf *Refusal
+	if !errors.As(err, &rf) || rf.Reason != "shape" {
+		t.Errorf("sent under 16: %v", err)
+	}
+}
+
+// The tests of the other refusals use images of a few pixels; the shape rule is judged by its own test, which sets it.
+func TestMain(m *testing.M) {
+	minSide, maxAspect = 1, 1<<30
+	os.Exit(m.Run())
 }

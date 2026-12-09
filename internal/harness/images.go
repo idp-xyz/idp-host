@@ -74,45 +74,77 @@ func NewImageClient(caFile string, timeout time.Duration) (*http.Client, error) 
 	return &http.Client{Transport: tr, Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, nil
 }
 
-// ---- what the process has learned: a candidate that refused images (D209) ----
+// ---- what the process has learned: a candidate that refused images (D209, D215, D219) ----
 
 const learnedTTL = 10 * time.Minute
 
+// learnedEntry is what is known of one (tenant, provider, model): the runs in which the pattern (an image 400, then the image-free retry works) was
+// seen and until when each counts, and, once it was seen in two different runs, until when the candidate is taken not to see.
+type learnedEntry struct {
+	runs  map[string]time.Time
+	until time.Time
+}
+
 var (
 	learnedMu    sync.Mutex
-	learned      = map[string]time.Time{}
+	learned      = map[string]*learnedEntry{}
 	learnedClock = time.Now
 )
 
-func learnNoVision(key string) {
+func learnedKey(tenant, key string) string { return tenant + "\x00" + key }
+
+// learnImageRefusal records that, in this run of this tenant, a candidate refused a request with images and answered the same one without them.
+// The process takes the candidate not to see, for this tenant only, once two different runs of the tenant did it within the time to live: one
+// member's one odd image (an extreme shape that one provider refuses) turns nothing off for anyone.
+func learnImageRefusal(tenant, key, runID string) {
 	learnedMu.Lock()
 	defer learnedMu.Unlock()
-	learned[key] = learnedClock().Add(learnedTTL)
+	now := learnedClock()
+	e := learned[learnedKey(tenant, key)]
+	if e == nil {
+		e = &learnedEntry{runs: map[string]time.Time{}}
+		learned[learnedKey(tenant, key)] = e
+	}
+	for id, until := range e.runs {
+		if !now.Before(until) {
+			delete(e.runs, id)
+		}
+	}
+	e.runs[runID] = now.Add(learnedTTL)
+	if len(e.runs) >= 2 {
+		e.until = now.Add(learnedTTL)
+	}
 }
 
-func learnedNoVision(key string) bool {
+func learnedNoVision(tenant, key string) bool {
 	learnedMu.Lock()
 	defer learnedMu.Unlock()
-	until, ok := learned[key]
-	if ok && !learnedClock().Before(until) {
-		delete(learned, key)
+	e := learned[learnedKey(tenant, key)]
+	if e == nil {
 		return false
 	}
-	return ok
+	if !learnedClock().Before(e.until) {
+		return false
+	}
+	return true
 }
 
 func resetLearnedImages() {
 	learnedMu.Lock()
 	defer learnedMu.Unlock()
-	learned = map[string]time.Time{}
+	learned = map[string]*learnedEntry{}
 }
 
 func snapshotLearned() any {
 	learnedMu.Lock()
 	defer learnedMu.Unlock()
-	out := map[string]time.Time{}
-	for k, v := range learned {
-		out[k] = v
+	out := map[string]*learnedEntry{}
+	for k, e := range learned {
+		c := &learnedEntry{runs: map[string]time.Time{}, until: e.until}
+		for id, u := range e.runs {
+			c.runs[id] = u
+		}
+		out[k] = c
 	}
 	return out
 }
@@ -120,7 +152,7 @@ func snapshotLearned() any {
 func restoreLearned(s any) {
 	learnedMu.Lock()
 	defer learnedMu.Unlock()
-	learned = s.(map[string]time.Time)
+	learned = s.(map[string]*learnedEntry)
 }
 
 // ---- the state of the images of one claim ----
@@ -138,11 +170,12 @@ type imageRun struct {
 	fetched     bool
 	listed      bool
 	items       []*imageItem
-	off         map[string]bool // candidates that refused the images in this claim
-	probe       map[string]bool // candidates asked once without the images after a refusal: whether the process learns from the answer
-	answered    map[string]bool // candidates that answered a request that carried them
-	unsupported map[string]bool // candidates image.unsupported was written for
-	dropped     map[string]bool // "n|candidate": image.refused window was written
+	off         map[string]bool         // candidates that refused the images in this claim
+	probe       map[string]bool         // candidates asked once without the images after a refusal: whether the process learns from the answer
+	probeItems  map[string][]*imageItem // ... and the images that were refused, to be said refused once the retry shows it
+	answered    map[string]bool         // candidates that answered a request that carried them
+	unsupported map[string]bool         // candidates image.unsupported was written for
+	dropped     map[string]bool         // "n|candidate": image.refused window was written
 }
 
 // initImageItems lists the run's images by attachment (once): what a candidate that cannot see is told of needs no fetch.
@@ -166,7 +199,7 @@ func (t *turn) initImageItems() {
 
 func (t *turn) imgs() *imageRun {
 	if t.img == nil {
-		t.img = &imageRun{off: map[string]bool{}, probe: map[string]bool{}, answered: map[string]bool{}, unsupported: map[string]bool{}, dropped: map[string]bool{}}
+		t.img = &imageRun{off: map[string]bool{}, probe: map[string]bool{}, probeItems: map[string][]*imageItem{}, answered: map[string]bool{}, unsupported: map[string]bool{}, dropped: map[string]bool{}}
 	}
 	return t.img
 }
@@ -203,7 +236,7 @@ func (t *turn) candidates() []agent.ModelRef {
 
 // canSee: the configuration says the candidate sees, and the process has not learned that it refuses images.
 func (t *turn) canSee(ref agent.ModelRef) bool {
-	return t.h.ModelImages[candKey(ref)].Vision && !learnedNoVision(candKey(ref))
+	return t.h.ModelImages[candKey(ref)].Vision && !learnedNoVision(t.claim.TenantID, candKey(ref))
 }
 
 func (t *turn) anyVision() bool {
@@ -522,7 +555,7 @@ func (t *turn) candidateImages(step int, ref agent.ModelRef, base []agui.Message
 			events = append(events, agui.Custom(agui.CustomImageUnsupported, map[string]any{"step": step, "provider": ref.Provider, "model": ref.Model, "images": len(st.items)}))
 		}
 		note = t.imageNote("cannot", nil, nil, nil)
-	case learnedNoVision(key) || st.off[key]:
+	case learnedNoVision(t.claim.TenantID, key) || st.off[key]:
 		if !st.unsupported[key] {
 			st.unsupported[key] = true
 			events = append(events, agui.Custom(agui.CustomImageUnsupported, map[string]any{"step": step, "provider": ref.Provider, "model": ref.Model, "images": len(st.items)}))
@@ -543,8 +576,8 @@ func (t *turn) candidateImages(step int, ref agent.ModelRef, base []agui.Message
 		}
 		if window := t.declaredWindow(ref); window > 0 { // D206: the images of this candidate are judged by its own window, apart from the text
 			room := float64(window-max(t.def.Model.MaxOutputTokens, 256)) * 1.05
-			// the note is part of the request too (D217): its size with all the images still in it is the most it can be
-			noteAll := msgTokens(agui.Message{Role: agui.RoleDeveloper, Content: t.imageNote("shown", active, refused, func(it *imageItem) string { return why[it] })}) * t.corr.Factor()
+			// the note is part of the request too (D217, D222): the most it can get, whichever images stay
+			noteAll := t.noteBound(active, refused, func(it *imageItem) string { return why[it] }) * t.corr.Factor()
 			for len(active) > 0 {
 				tok := imageTokens(policy, active)
 				if tok <= window/4 && t.viewFixed+noteAll+float64(tok) <= room {
@@ -596,6 +629,28 @@ func (t *turn) candidateImages(step int, ref agent.ModelRef, base []agui.Message
 	}
 	return c, nil
 }
+
+// noteBound is the most tokens the "shown" note can have whichever of the images stay in the request. Images are dropped from the end, so the notes
+// there can be are those with the first k images shown and the rest refused, k from all of them to none; a note with both lists is longer than
+// either end (the refusal header and the reasons), so every k is measured. A margin is added.
+func (t *turn) noteBound(active, refused []*imageItem, why func(*imageItem) string) float64 {
+	reason := func(it *imageItem) string {
+		if w := why(it); w != "" {
+			return w
+		}
+		return "window"
+	}
+	best := 0.0
+	for k := len(active); k >= 0; k-- {
+		rest := append(append([]*imageItem(nil), active[k:]...), refused...)
+		sortItems(rest)
+		best = max(best, msgTokens(agui.Message{Role: agui.RoleDeveloper, Content: t.imageNote("shown", active[:k], rest, reason)}))
+	}
+	return best + noteMargin
+}
+
+// noteMargin is added to the bound of the note, in tokens.
+const noteMargin = 32
 
 func sortItems(items []*imageItem) {
 	for i := 1; i < len(items); i++ {

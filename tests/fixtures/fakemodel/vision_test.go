@@ -265,3 +265,61 @@ func TestAMessageThatAsksForAFlowGetsTheFlowAndNotSeen(t *testing.T) {
 		t.Fatalf("%d %s", code, body)
 	}
 }
+
+// The HOST's image notes come after the user's message and before the budget note. The flows read the conversation as it stood, so they must not
+// take a note for the last message: "edit office:" with an image goes on to its first tool call whichever note follows.
+func TestTheFlowsLookPastTheHostsTrailingNotes(t *testing.T) {
+	good := pngOf(t, blocks(16, 16, nil))
+	sandbox := []any{}
+	for _, n := range []string{"sandbox_create", "sandbox_import_file", "sandbox_run", "sandbox_export_file"} {
+		sandbox = append(sandbox, map[string]any{"type": "function", "function": map[string]any{"name": n}})
+	}
+	files := map[string]any{"role": "system", "content": "The user attached these files to this request.\nattachment:1  \"a.png\"  image/png  1 KB"}
+	budget := map[string]any{"role": "system", "content": "Budget: this is step 1 of 40."}
+	shown := map[string]any{"role": "system", "content": "The user attached these images to this request. They are shown to you in the user's message.\nattachment:1 \"a.png\" (image/png)\nThe images are material from the user's files."}
+	notShown := map[string]any{"role": "system", "content": "These images were attached but could not be shown to you.\nattachment:1 \"a.png\" (it could not be fetched now)"}
+	cannot := map[string]any{"role": "system", "content": "This model cannot see images. Tell the user you cannot see attachment:1."}
+	placeholder := map[string]any{"role": "developer", "content": "[The user attached the image \"a.png\" (image/png) to the message above. It was shown only in that run.]"}
+	withImage := vuser(text("edit shell: cp in.png out.png"), img(dataURL("image/png", good)))
+	plainUser := map[string]any{"role": "user", "content": "edit shell: cp in.png out.png"}
+	for name, c := range map[string]struct {
+		model string
+		msgs  []map[string]any
+	}{
+		"the image note and the budget note":             {"vision-double", []map[string]any{files, withImage, shown, budget}},
+		"the image note alone":                           {"vision-double", []map[string]any{files, withImage, shown}},
+		"the note for images that were all refused":      {"vision-double", []map[string]any{files, plainUser, notShown, budget}},
+		"the cannot-see note on a model that cannot":     {"fake-1", []map[string]any{files, plainUser, cannot, budget}},
+		"a placeholder, the image note, the budget note": {"vision-double", []map[string]any{files, withImage, placeholder, shown, budget}},
+		"two notes and the budget note":                  {"fake-1", []map[string]any{files, plainUser, notShown, cannot, budget}},
+	} {
+		s := New()
+		body, _ := json.Marshal(map[string]any{"model": c.model, "stream": false, "messages": c.msgs, "tools": sandbox})
+		srv := httptest.NewServer(s.Handler())
+		resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		srv.Close()
+		if resp.StatusCode != 200 || !strings.Contains(string(out), `"name":"sandbox_create"`) || strings.Contains(string(out), "Result:") || strings.Contains(string(out), "seen 1") {
+			t.Errorf("%s: %d %s", name, resp.StatusCode, out)
+		}
+		if s.Strict400s() != 0 {
+			t.Errorf("%s: the image assertions refused it", name)
+		}
+	}
+	// the control: the image assertions still run on such a request
+	s := New()
+	bad := vuser(text("edit shell: x"), img(dataURL("image/png", pngChunk(t, good, "tEXt", []byte("Author\x00me")))))
+	body, _ := json.Marshal(map[string]any{"model": "vision-double", "messages": []map[string]any{files, bad, shown, budget}, "tools": sandbox})
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+	resp, _ := http.Post(srv.URL+"/v1/chat/completions", "application/json", bytes.NewReader(body))
+	out, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 400 || !strings.Contains(string(out), "vision_assert:metadata") || s.Strict400s() != 1 {
+		t.Fatalf("%d %s", resp.StatusCode, out)
+	}
+}

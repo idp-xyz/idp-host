@@ -2809,7 +2809,7 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | D215 | **图片 400 安全网只在去图重试成功之后才教进程。** D209 原先在重试之前就调用 `learnNoVision`：一次 context_length、一个与图无关的 400（内容过滤、D183 的思考 400）、一次短暂的故障，就让这个进程里所有租户的这个模型 10 分钟看不了图。现在：触发时只在本次认领里把这个候选记为"拒收图"（`off`）并带着"没能接收"的说明去重试；**只有重试成功、并且触发的是 400 或 413 时**才 `learnNoVision`。context_length 与 5xx 从不教进程（重试成功时只是本次认领不再带图）。去图的重试以同样方式失败，就把 `off` 还给本次认领（图在下一次请求里照旧发出），错误交给 D56/D183，进程什么也没学到。 |
 | D216 | **路由从不因图片 token 丢候选。** 路由的窗口检查只看文字（`EstimatedInput + MaxOutputTokens`）；图片 token 只用来给候选排序与算成本。放不下的是候选的请求里的图：`candidateImages` 用 `min(配置的窗口, 发布件为该候选声明的 maxContextTokens)` 判断，从后往前丢图（`image.refused window`）。此前 cost 策略加一个 `MaxContextTokens: 4000` 的候选和两张 1400×1400 的图，得到 `FAILED no_candidate`、0 次请求。 |
 | D217 | **"images"说明在请求的估算里。** 说明是在 `viewRaw` 算好之后加的，`corr.Observe` 因此看到比估算多 75–200 个 prompt token，D52 的校正被带偏，按候选的窗口检查也漏掉它。现在每次尝试把说明的 token（`msgTokens(note)`）加进这次尝试的估算：校正的观察、被打断时的估算、图片残差都带着它；窗口检查用"带全部图时的说明"作上界。 |
-| D218 | **imagein 的内存估算。**（a）JPEG 的 APP0：Go 的解码器让**最后一个**长度 ≥ 5 的 APP0 决定文件是不是 JFIF（`processApp0Marker`）；`walk.go` 原先见到 JFIF 就永久置 true。JFIF APP0 加一个 "XXXXX" 的 APP0 再加分量 id R、G、B（或 Adobe 变换 0），Go 就做 `convertToRGB`，整张 RGBA 估算里没有：3800×2950 的渐进式 4:4:4，估算 199,409,728（低于 192 MiB 的上限），实测 221,290,344。现在照 Go 一样处理，估算 244,249,728，被拒（`memory`）。（b）25 MP 的 4:2:0 baseline：估算 68 MB 对 TotalAlloc 168 MB 的差，是**垃圾**不是存活内存，并且主要来自**测试的素材**（`softNoise` 的 100 MB `image.RGBA`）；`Prepare` 自己在这个输入上分配 46 MB，同一时刻存活的峰值也是 46 MB，估算 68.8 MB 够用。缩放本来就按具体图像类型直接读 `Pix`（`rgbRow` 的类型分支，通用的 `At()` 只作后备）。估算测试改为量**存活堆的峰值**（`runtime/metrics` 的 `/memory/classes/heap/objects:bytes`，GOGC 10，从另一个 goroutine 采样），估算必须不低于它；新增两个用例：双 APP0 的 3800×2950 渐进式和 25 MP 的 4:2:0（有无 JFIF 各一）。 |
+| D218 | **imagein 的内存估算。**（a）JPEG 的 APP0：Go 的解码器让**最后一个**长度 ≥ 5 的 APP0 决定文件是不是 JFIF（`processApp0Marker`）；`walk.go` 原先见到 JFIF 就永久置 true。JFIF APP0 加一个 "XXXXX" 的 APP0 再加分量 id R、G、B（或 Adobe 变换 0），Go 就做 `convertToRGB`，整张 RGBA 估算里没有：3800×2950 的渐进式 4:4:4，估算 199,409,728（低于 192 MiB 的上限），实测 221,290,344。现在照 Go 一样处理，估算 244,249,728，被拒（`memory`）。（b）25 MP 的 4:2:0 baseline：评审看到的"估算 68 MB 对 TotalAlloc 168 MB"，那 168 MB 是 **绕过 JFIF 的文件**的账：JFIF APP0、再一个 APP0 "XXXXX"、再 RGB 分量 id，`convertToRGB` 在 `Prepare` 里多分配约 100 MB 的 RGBA。在 `img` 上实测：存活堆峰值 146.8 MB（TotalAlloc 约 146 MB），新的扫描器估算 168.8 MB，够；旧的扫描器估算 68.8 MB，约低 2.1 倍（与 (a) 是同一个缺口）。**纯 YCbCr 或只有 JFIF 的 25 MP 4:2:0 文件**估算 68.8 MB 对实测 46 MB，是对的（我先前说的 46 MB 指的是这个）。（我先前把 168 MB 说成"垃圾、来自测试素材"，是错的，已更正。）缩放本来就按具体图像类型直接读 `Pix`（`rgbRow` 的类型分支，通用的 `At()` 只作后备）。估算测试改为量**存活堆的峰值**（`runtime/metrics` 的 `/memory/classes/heap/objects:bytes`，GOGC 10，从另一个 goroutine 采样），估算必须不低于它；新增用例：双 APP0 的 3800×2950 渐进式，25 MP 的 4:2:0（纯 YCbCr、只有 JFIF、绕过 JFIF 各一）。 |
 
 **另有两处小改与替身的一个变化：**
 
@@ -2831,3 +2831,33 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | 最后一个 APP0 决定 JFIF | 见到 JFIF 就永久为真 | TestTheEstimateIsAtLeastTheMeasuredAllocation |
 | 非 JFIF 的 3 分量 JPEG 计 RGB 转换 | 不计 | 同上 |
 | 替身：flow 消息走脚本 | 一律 seen | TestAMessageThatAsksForAFlowGetsTheFlowAndNotSeen |
+
+### 复核的最后一轮（D219–D224；决策人委托维护方决定，2026-12-09）
+
+| # | 决定 |
+|---|---|
+| D219 | **学到的"不能看图"按租户、要两个运行。** 成员能传一张提供者会 400 的图（比如极端长宽比），去图重试成功，D215 的标志就让这个进程里**所有租户**的这个模型 10 分钟看不了图。现在标志按（租户、provider、模型）记；一个运行的"图 400、去图重试成功"只记下这个运行（运行 id），**同一租户的两个不同运行**在 10 分钟内都这样，才算学到，也只对这个租户；同一个运行重复算一次，另一个租户的运行不凑数；超过 10 分钟的不凑数。 |
+| D220 | **imagein 的形状检查（新的拒绝原因 `shape`）。** 解码之前按**原图**的宽高：最短边不足 16，或最长边与最短边之比**达到 50**（`>= 50`，所以 2000×40 被拒；规则字面是"> 50"，边界上的 50:1 也拒，是有意收紧一档，1000×100 与 1900×40 照常显示）；缩小之后要送出的尺寸有一边不足 16 也是 `shape`。形状检查排在边长上限之前（8200×8 是 `shape`）。原因列表、README 与事件说明里加上 `shape`。imagein 自己原有的测试用几个像素的小图，由 `TestMain` 把两个门限放宽，形状测试单独把它们设回 16 与 50。 |
+| D221 | **更正 D218(b)**（见上）：评审的 168 MB 是绕过 JFIF 的 25 MP 4:2:0 文件的账（`convertToRGB` 多分配 100 MB），不是垃圾；旧扫描器低估约 2.1 倍，新的够用；估算测试加上这个用例，并更正了测试里过时的 TotalAlloc 注释。 |
+| D222 | **说明的上界取所有状态里最长的。** 丢掉一张图会给说明加上"不能显示"的抬头与理由，所以最长的说明不是"全显示"那一个（2 张时 174 对 247 个 token）。上界是前 k 张显示、其余不显示的所有 k 里最长的一个，再加 32 个 token 的余量；`noteAll` 的注释"最大"改为实情。 |
+| D223 | **`image.refused {provider}` 只在去图重试成功之后才写。** 去图的重试以同样方式失败时，图在本次认领里照旧发出，这时已经写了"提供者拒收"是假话。现在触发时只记下是哪几张，重试成功才写。 |
+| D224 | **替身：脚本流程越过 HOST 末尾的说明。** 验收发现带图的运行里 `edit office:`、`call:` 从不调工具：HOST 在用户消息之后、预算提示之前加了图片说明（已显示、看不到、没显示、占位），替身只剥掉末尾的 `Budget:`，于是最后一条是说明，流程答 `Result: <说明>`。现在 `decide` 在流程看最后一条消息之前，把末尾所有的 system 与 developer 消息（预算、图片说明的各种、占位，以及别的）都去掉，再交给脚本；图的断言照旧先做。 |
+
+**先跑红的测试：**TestOneTenantCannotTurnVisionOffForAnother、TestA400ForAnImageRequestIsRetriedOnceWithoutImages 的"一个运行不教进程"（编译：`learnedNoVision` 改了签名；之后每一行移除都见红）、TestTheShapeIsCheckedBeforeDecoding（8200×8 得到 `side`，2000×40、2100×40、15×400、400×15、1×1 都被解码了）、TestTheNoteBoundIsTheLargestTheNoteCanGet（2 张图显示 1 张时 247 对界 211）、TestNothingIsLearnedFromARefusalThatIsNotAboutImages 里的"图没被拒却写了 image.refused"、TestTheEstimateIsAtLeastTheMeasuredAllocation 的 25 MP 绕过用例（旧扫描器 68.8 对 146）、TestTheFlowsLookPastTheHostsTrailingNotes（五种说明都得到 `Result: <说明>`，没有工具调用）。
+
+**移除行（D219–D223）——每一行都跑过：**
+
+| 防御 | 移除 | 变红的测试 |
+|---|---|---|
+| 标志按租户 | 键里不带租户 | TestOneTenantCannotTurnVisionOffForAnother |
+| 两个运行才算 | 一个就算 | TestOneTenantCannotTurnVisionOffForAnother、TestA400ForAnImageRequestIsRetriedOnceWithoutImages |
+| 是两个**不同**的运行 | 同一个运行算两次 | TestOneTenantCannotTurnVisionOffForAnother |
+| 两个运行在存活期内 | 不清过期的 | 同上 |
+| `image.refused provider` 只在重试成功后写 | 触发就写 | TestNothingIsLearnedFromARefusalThatIsNotAboutImages |
+| 说明上界：所有 k | 只量两端 | TestTheNoteBoundIsTheLargestTheNoteCanGet |
+| 说明上界：余量 | 去掉 | 同上 |
+| imagein：最短边 | 去掉 | TestTheShapeIsCheckedBeforeDecoding |
+| imagein：长宽比 | 去掉 | 同上 |
+| imagein：送出的尺寸 | 去掉 | 同上 |
+| 最后一个 APP0 决定 JFIF（25 MP 绕过） | 见到 JFIF 就永久为真 | TestTheEstimateIsAtLeastTheMeasuredAllocation |
+| 替身：流程越过末尾的说明（D224） | 只剥 `Budget:` | TestTheFlowsLookPastTheHostsTrailingNotes（已显示、没显示、看不到三种说明，加占位与两条说明叠在一起） |

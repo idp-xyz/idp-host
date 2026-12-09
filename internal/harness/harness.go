@@ -2302,8 +2302,18 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 			if err == nil {
 				if learn, probing := t.imgs().probe[candKey(ref)]; probing && len(ci.sent) == 0 {
 					delete(t.imgs().probe, candKey(ref))
-					if learn { // D215: the same request without the images was answered: it was them
-						learnNoVision(candKey(ref))
+					if learn { // D215, D219: the same request without the images was answered: it was them (it counts for the process once two runs of the tenant say so)
+						learnImageRefusal(t.claim.TenantID, candKey(ref), t.claim.RunID)
+					}
+					var evs []agui.Event
+					for _, it := range t.imgs().probeItems[candKey(ref)] {
+						evs = append(evs, agui.Custom(agui.CustomImageRefused, map[string]any{"ref": it.img.Ref, "reason": "provider", "provider": ref.Provider, "model": ref.Model}))
+					}
+					delete(t.imgs().probeItems, candKey(ref))
+					if len(evs) > 0 {
+						if aerr := h.Store.AppendEvents(t.ctx, t.claim, evs); aerr != nil {
+							return nil, st, aerr
+						}
 					}
 				}
 				resp.Message.ID = msgID
@@ -2381,6 +2391,7 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 				// D215: the image-free retry failed as well: the images were not what was refused. They go back to being sent in this claim, and the
 				// error is the D56/D183 machinery's, as before
 				delete(t.imgs().probe, candKey(ref))
+				delete(t.imgs().probeItems, candKey(ref))
 				t.imgs().off[candKey(ref)] = false
 			}
 			if len(ci.sent) > 0 && !cut && !s.streamed() && !t.imgs().answered[candKey(ref)] && (imageFault(me) || (me.Code == "status" && (me.Status == 500 || me.Status == 501) && (!me.Retryable || attempt >= policy.Attempts))) {
@@ -2396,10 +2407,8 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 				if me.Detail != "" {
 					h.Log.Warn("model call failed", "run", t.claim.RunID, "step", step, "attempt", attempt, "provider", ref.Provider, "model", ref.Model, "code", st.ErrorCode, "detail_bytes", len(me.Detail))
 				}
+				t.imgs().probeItems[k] = ci.sent // (said refused once the retry shows that they were, D223)
 				evs := []agui.Event{agui.Custom(agui.CustomModelError, map[string]any{"step": step, "provider": ref.Provider, "model": ref.Model, "attempt": attempt, "code": st.ErrorCode, "outcome": "retry_images_off"})}
-				for _, it := range ci.sent {
-					evs = append(evs, agui.Custom(agui.CustomImageRefused, map[string]any{"ref": it.img.Ref, "reason": "provider", "provider": ref.Provider, "model": ref.Model}))
-				}
 				if aerr := h.Store.AppendEvents(t.ctx, t.claim, evs); aerr != nil {
 					return nil, st, aerr
 				}
