@@ -585,30 +585,45 @@ func (t *turn) allWithdrawn() bool {
 // tool blocks, and none is offered to call.
 func (t *turn) forbidAll() bool { return !t.wrappingUp() && t.allWithdrawn() }
 
-// loopDeadEnd reports whether the run is stuck on withdrawn tools: its provider cannot be told to call none, and the model went on calling
-// them (D165).
+// loopDeadEnd reports whether the run is stuck on withdrawn tools: every tool is withdrawn and the model went on calling them (D165). It does
+// not matter whether the provider was told to call none: an adapter can send it and a server can ignore it (D171).
 func (t *turn) loopDeadEnd() bool {
-	return t.lg != nil && t.lg.denied >= withdrawnDeniedEnd && t.forbidAll() && (t.forbids == nil || !*t.forbids)
+	return t.lg != nil && t.lg.denied >= withdrawnDeniedEnd && t.forbidAll()
 }
 
 // endToolLoop ends such a run: with the last thing the model said in it, when it said something, and otherwise as failed (TOOL_LOOP).
 func (t *turn) endToolLoop() error {
-	start := 0
-	for i, m := range t.messages {
-		if m.Role == agui.RoleUser {
-			start = i + 1
+	if text := t.lastRunText(); text != "" {
+		msg := agui.Message{ID: t.h.NewMessageID(), Role: agui.RoleAssistant, Content: text}
+		events := []agui.Event{agui.TextMessageStart(msg.ID, agui.RoleAssistant), agui.TextMessageContent(msg.ID, msg.Content), agui.TextMessageEnd(msg.ID)}
+		if err := t.h.Store.AppendMessages(t.ctx, t.claim, []agui.Message{msg}, events); err != nil {
+			return err
 		}
-	}
-	for i := len(t.messages) - 1; i >= start; i-- {
-		if m := t.messages[i]; m.Role == agui.RoleAssistant && strings.TrimSpace(m.Content) != "" {
-			msg := agui.Message{ID: t.h.NewMessageID(), Role: agui.RoleAssistant, Content: m.Content}
-			events := []agui.Event{agui.TextMessageStart(msg.ID, agui.RoleAssistant), agui.TextMessageContent(msg.ID, msg.Content), agui.TextMessageEnd(msg.ID)}
-			if err := t.h.Store.AppendMessages(t.ctx, t.claim, []agui.Message{msg}, events); err != nil {
-				return err
-			}
-			t.messages = append(t.messages, msg)
-			return t.complete()
-		}
+		t.messages = append(t.messages, msg)
+		return t.complete()
 	}
 	return t.h.fail(t.ctx, t.claim, run.FailToolLoop, "the model kept calling tools that were withdrawn from the run")
+}
+
+// lastRunText is the last text the model said in this run (D173): a plain assistant message whose tool calls this run answered (the HOST
+// stamps its run on the tool messages). The messages of an earlier run that this one continues, and the JSON of an activity, are not it.
+func (t *turn) lastRunText() string {
+	mine := map[string]bool{}
+	for _, m := range t.messages {
+		if m.Role == agui.RoleTool && m.Host != nil && m.Host.Run == t.rc.Run.ID {
+			mine[m.ToolCallID] = true
+		}
+	}
+	for i := len(t.messages) - 1; i >= 0; i-- {
+		m := t.messages[i]
+		if m.Role != agui.RoleAssistant || m.Kind == agui.KindActivity || strings.TrimSpace(m.Content) == "" {
+			continue
+		}
+		for _, c := range m.ToolCalls {
+			if mine[c.ID] {
+				return m.Content
+			}
+		}
+	}
+	return ""
 }

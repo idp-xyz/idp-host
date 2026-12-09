@@ -103,9 +103,6 @@ func (p *Provider) idle() time.Duration {
 // Name implements model.Provider.
 func (p *Provider) Name() string { return p.cfg.Name }
 
-// CanForbidTools says the adapter maps model.Request.ToolChoiceNone to the provider (D165).
-func (p *Provider) CanForbidTools() bool { return true }
-
 type wireMessage struct {
 	Role       string         `json:"role"`
 	Content    *string        `json:"content"`

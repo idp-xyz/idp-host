@@ -289,7 +289,6 @@ type turn struct {
 	lg           *loopGuard                           // the failures of the run's tools, rebuilt from the stored thread (D152)
 	openWorld    map[string]bool                      // gateway tool -> the gateway lists it with openWorldHint true
 	memberText   map[string]bool                      // gateway tool -> its input schema names idp-member-text somewhere: every string of a call of it is checked (D150, D170)
-	forbids      *bool                                // the provider of the last model call can be told to call no tool (D165); nil before the first call
 }
 
 // ctxLock is a mutex whose wait ends with a context: a call that is cancelled or past its deadline does not stay queued behind a renewal that
@@ -1055,7 +1054,15 @@ func (t *turn) toolCallError(err error) string {
 	var rpc *mcpclient.RPCError
 	if errors.As(err, &rpc) {
 		// the model reads the gateway's message (it is how it corrects a call); it is stored with the thread, which erasure purges (H6)
-		msg = fmt.Sprintf("MCP error %d: %s", rpc.Code, rpc.Message)
+		words := rpc.Message
+		if len(words) > 4096 { // D172: the gateway's words are theirs, and kept with the thread
+			cut := 4096
+			for cut > 0 && !utf8.RuneStart(words[cut]) {
+				cut--
+			}
+			words = words[:cut] + "…"
+		}
+		msg = fmt.Sprintf("MCP error %d: %s", rpc.Code, words)
 	}
 	if errors.As(err, &rpc) && rpc.Code == -32602 && len(rpc.Data) > 0 {
 		var d struct {
@@ -2114,9 +2121,6 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 			s := &streamer{t: t, msgID: msgID, last: h.Now(), cancel: cancel, out: t.output, strict: t.def.Guards.Output.Strict || t.def.Output != nil, structured: t.def.Output != nil}
 			start := h.Now()
 			watch := model.NewStopwatch(h.Now) // D54: the adapter says when the request was sent and when the first output came
-			f, ok := p.(model.ToolForbidder)
-			can := ok && f.CanForbidTools()
-			t.forbids = &can
 			resp, err := p.Complete(mctx, model.Request{Model: ref.Model, Instructions: t.def.Instructions, Messages: msgs, Tools: tools, ToolChoiceNone: t.forbidAll(),
 				Temperature: temperature, PresencePenalty: presence, MaxOutputTokens: lim.tokens, Effort: t.def.Model.Effort, Output: t.structuredRequest(), Watch: watch}, s.delta)
 			cancel()
@@ -2833,7 +2837,13 @@ func (t *turn) guardedMessages() ([]agui.Message, error) {
 		}
 		if m.Role == agui.RoleTool && m.Content == "" && m.Error != "" && upstreamError(m.Host) {
 			// D168: the words of an error that came from the gateway or the tool's service are theirs: untrusted, like a result
-			m.Content = "error: " + guard.Wrap("tool_error", m.Error)
+			wrapped := guard.Wrap("tool_error", m.Error)
+			if in.ToolResults != guard.ModeOff { // like a result: the findings are reported, and block mode withholds it
+				var findings []guard.Finding
+				wrapped, findings = guard.ApplyView(in.ToolResults, "tool_error", m.Error, m.Error)
+				report("tool:"+m.ID, "tool_error", m.ToolCallID, findings, in.ToolResults == guard.ModeBlock)
+			}
+			m.Content = "error: " + wrapped
 		}
 		if m.Role == agui.RoleTool && m.Host != nil && m.Host.Advice != "" {
 			// D157: the HOST's advice is read after the result and outside what is untrusted, so that no result can write it

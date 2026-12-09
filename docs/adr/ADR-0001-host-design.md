@@ -2488,3 +2488,25 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | 发给提供商前清掉 `host`（harness） | 去掉 | TestAnAdapterThatCannotForbidTools…（提供商收到了注记） |
 | 发给 worker 前清掉 `host` | 去掉 | TestTheHostsNoteIsNotSentToTheWorker |
 | 成员文字检查每一个字符串 | 不进对象 | TestMemberTextFailsClosedWhateverTheShapeOfTheSchema |
+
+### 第三次复核（D171–D173；决策人委托维护方决定，2026-12-08）
+
+对 0951a30 的复核没有必须修的；剩一项应修、两个小项。先写测试、跑红，再实现，最后做移除行。
+
+| # | 决定 | 依据 |
+|---|---|---|
+| D171 | **死路规则不看提供商会不会表达 none。** 所有工具都撤下、模型仍然调用时，连续 3 次被拒的调用就结束运行（最后一段话作为回答，没有则 `TOOL_LOOP`），不论请求里是否带了 `tool_choice: none`。OpenAI 兼容的适配器对每个兼容服务器都会发 `none`，而服务器可以不理它（本地的 llama.cpp 是否遵守 `none` 没有验证）。因此 `model.ToolForbidder` 与各适配器的 `CanForbidTools` 去掉（没有用处了），D165 里"表达不了的适配器"一句以本条为准 | 复核：对忽略 `none` 的服务器，运行仍会到步数上限 |
+| D172 | **上游错误的文字像结果一样过输入护栏，并限长。** 无正文的上游错误（D168）经 `ApplyView`：发现项记为 `idp.host/guard.flagged`（来源 `tool_error`），`toolResults: block` 时整段换成"被输入护栏扣下"的说明；护栏关闭时仍包装（D168）。网关的 `message` 在存下之前截到 4 KiB（-32602 的 reason 本来是 600 字节） | 复核 |
+| D173 | **死路时用的那段话必须是本运行的。** 取本运行最后一条有文字的助手消息：它的某个工具调用被本运行答过（`host.run`），并且不是 `kind: activity`（那是 JSON）。同一会话上一个运行留下的话（没有新用户消息的续跑）、活动的 JSON 都不用；没有合适的就 `TOOL_LOOP`，不重复使用别的文字 | 复核 |
+
+**这次先跑红的测试：** TestAServerThatIgnoresToolChoiceNoneStillEndsTheRun（到步数上限）、TestAnUpstreamErrorIsScannedAndCapped、TestADeadEndedRunDoesNotReuseAnEarlierRunsText、TestTheLastTextOfARunSkipsActivitiesAndOtherRuns（先以旧规则为桩）。
+
+**移除行（D171–D173）——每一行都跑过：拿掉控制，指定的测试变红，再恢复。**
+
+| 行为 | 移除 | 测试（变红的） |
+|---|---|---|
+| 死路规则不论提供商 | 恒为假 | TestAServerThatIgnoresToolChoiceNoneStillEndsTheRun、TestAnAdapterThatCannotForbidToolsEndsTheRunAfterThreeDeniedCalls |
+| 上游错误过护栏 | 只包装 | TestAnUpstreamErrorIsScannedAndCapped |
+| 网关的 message 限长 | 去掉 | TestAnUpstreamErrorIsScannedAndCapped |
+| 只用本运行答过的助手消息 | 任何助手消息 | TestADeadEndedRunDoesNotReuseAnEarlierRunsText、TestTheLastTextOfARunSkipsActivitiesAndOtherRuns |
+| 不用活动消息 | 去掉 | TestTheLastTextOfARunSkipsActivitiesAndOtherRuns |
