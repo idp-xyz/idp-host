@@ -34,7 +34,7 @@ IDP TELOS 的 Agent Hosting & Coordination：`idp-host` 一个二进制，同时
 | `internal/credential`、`adapters/identity`、`internal/authorization` | 令牌交换与加密；JWT/JWKS 与开发令牌；角色 |
 | `adapters/store/postgres`、`migrations/` | 仓库、迁移、RLS、租约与 fencing |
 | `internal/config`、`internal/observability`、`internal/transport` | providers/gateways 配置文件；日志、追踪（自写 OTLP/HTTP JSON 导出器）、指标；HTTP、SSE、TLS |
-| `api/openapi.yaml`、`api/contracts/` | OpenAPI 3.1（测试保证与路由一致）；契约 `idp.telos.host` 1.16.0（待平台发布）的权威副本与一致性测试（`go test ./internal/run -run TestContract`） |
+| `api/openapi.yaml`、`api/contracts/` | OpenAPI 3.1（测试保证与路由一致）；契约 `idp.telos.host` 1.17.0（待平台发布）的权威副本与一致性测试（`go test ./internal/run -run TestContract`） |
 | `tests/integration`、`tests/e2e`、`tests/live`、`tests/deploy`、`tests/fixtures` | 真实 PostgreSQL 上的进程内全链路；compose 端到端；真实模型门禁；Kubernetes 清单一致性；模型与 MCP 的测试替身 |
 | `deploy/` | 镜像（scratch）、compose 拓扑（含 idp-mcp 的发布镜像）、端到端驱动脚本、Kubernetes 清单 |
 
@@ -185,6 +185,38 @@ providers:
 ```
 
 只用 `auto` 与 `none` 的 `tool_choice`（具名与 `required` 在思考模式下按"会被拒"处理）。思考模式下 `temperature`、`presence_penalty` 无效，D60 的失控重试因此改为关思考。流的字节上限按负载（文字、思考、工具调用）计，不按 SSE 行计；安全网：声明了回传的供应商对"思考加工具"的请求返回 400 时，同一候选关掉思考重试一次，记 `idp.host/reasoning.rejected`（只按结构判断，不读错误文字）。模型替身 `tests/fixtures/fakemodel` 的 `DeepSeek` 模式按上述规则严格检查（缺了或改了一个字节就 400），`DeepSeekLenient` 关掉检查；它的请求体日志（`BodyLogEnv`）里有回传的思考内容，验收的泄露扫描要排除它或关掉它。compose 里用环境变量 `FAKEMODEL_DEEPSEEK=1`（与 `FAKEMODEL_DEEPSEEK_LENIENT=1`）开启（D189）。
+
+**成员附的图片给能看图的模型（ADR D202–D214，契约 1.17.0，只增不改，设计 `docs/adr/image-input-design.md`）。** 成员在附件里附的 PNG、JPEG，经 D43/D44 筛选之后，交给声明了 `vision: true` 的候选去看，放在本次运行的用户消息里、文字之后（OpenAI 兼容的 `image_url` 加 data URL）；其他文件仍然不经过模型。字节只在认领期间的内存里：从 Workspace 用附件的查看票据（`viewTicket`）取，经 `internal/imagein` 解码、缩小、重新编码（只剩像素），不进线程、事件、日志、工具调用与运行的 input；后续轮次只读到一行占位。没有能看图的候选就不取；不能看图的候选读到一条说明（"This model cannot see images…"），图里的字当作材料而不是指令。
+
+```yaml
+providers:
+  - name: local
+    kind: openai                 # vision 只给 kind openai；别的 kind 配 vision: true，启动失败
+    baseUrl: http://llm:8080/v1
+    external: false
+    models:
+      - name: qwen3-vl
+        contextWindow: 131072
+        vision: true
+        imagePixelsPerToken: 784  # 缺省；一张图 clamp(ceil(宽×高 / 784) + 32, imageMinTokens, imageMaxTokens) 个 token，按送出的尺寸算，不乘校正系数
+        imageMaxTokens: 16384     # 缺省
+        imageMinTokens: 256       # 缺省
+        imageMaxPixels: 2000000   # 缺省；送给这个模型的图最多这么多像素
+images:                           # 全部可省；范围在启动时检查
+  maxBytes: 5242880               # 单张，等于 Workspace 的 IDP_WORKSPACE_FILE_VIEW_MB
+  maxPixels: 25000000
+  maxSide: 8192
+  maxDecodeBytes: 201326592       # 解码、缩放、编码整条流水线估算的内存（192 MiB）；超过是 image.refused memory
+  maxOutputBytes: 2097152         # 送出去的一张
+  maxPerRun: 4
+  maxRunBytes: 20971520           # 取来的与送出的都按它计
+files:
+  viewUrl: https://workspace:8561/internal/v1/files   # 图从 {viewUrl}/view 取；没配就不取，图都是 image.refused unavailable，HOST 照常启动
+  viewCaFile: /etc/idp/workspace-ca.pem
+  viewInsecure: false             # true：允许明文 http（可信的内网）
+```
+
+取图的客户端不跟随重定向、不用代理、除 `viewInsecure` 外必须 https、最多读 `maxBytes+1` 字节、SHA-256 必须等于附件描述里的、每次认领总共 60 秒；失败只记状态码。每次认领取一次（确认后续跑、worker 换手时再取一次，`image.shown` 带 `resumed: true`），取之前按当前配置重新筛选。事件 `idp.host/image.shown {ref, mediaType, origWidth, origHeight, width, height, bytes, removed[], resumed}`、`idp.host/image.refused {ref, reason[, provider, model]}`、`idp.host/image.unsupported {step, provider, model, images}`，都不带图的内容。带图的请求被 400、413、`context_length`（或重试用完后仍是 500、501）拒绝，而这个候选在本次认领里还没有用这些图成功应答过时，HOST 去掉图、说明换成"没能接收"，再问一次，并在本进程里记住这个模型 10 分钟（不计入路由）。同一工具成功用了 15 步，在结果后提示一次（`tool.loop {class: progress, code: steps, count: 15, action: advise}`）。**部署顺序：** 先部署 HOST（契约 1.17.0），再在 Workspace 打开 `IDP_WORKSPACE_FILE_VIEW=on`；回滚 HOST 之前先把开关关掉（只认 1.16.0 的 HOST 对 `viewTicket` 是 422）。要让长运行能看图，`IDP_WORKSPACE_FILE_TICKET_MIN`（或 `IDP_WORKSPACE_FILE_VIEW_TTL_MIN`）不短于看图 agent 的 `runTimeoutSeconds`。host-worker 到 `workspace:8561` 是新的出口，生产环境要在 NetworkPolicy 里放行；建议给 host-worker 设 `GOMEMLIMIT`。
 
 ## 许可证
 
