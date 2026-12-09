@@ -2,10 +2,12 @@ package harness
 
 import (
 	"context"
+	"fmt"
 	"regexp"
 	"strings"
 	"testing"
 
+	"idp-host/internal/agent"
 	"idp-host/internal/agui"
 	"idp-host/internal/run"
 	"idp-host/tests/fixtures/fakemcp"
@@ -481,4 +483,70 @@ func errorsAs(err error, f **run.Failure) bool {
 	}
 	*f = ff
 	return true
+}
+
+// Review of 6804684: the ids of a salvage are the run's own. Two salvages on one thread (two runs that ended at the step limit with a file in the
+// workspace) used `salvage_1` twice, and the table's UNIQUE (thread, id) made the second run abort with the thread left with a call nobody answered.
+func TestTwoSalvagesOnOneThreadAndThenAPlainRunAllSucceed(t *testing.T) {
+	e := setup(t)
+	sandboxTools(e.mcp)
+	e.mcp.Tools = append(e.mcp.Tools, fakemcp.Tool{
+		Name: "sandbox_list_files", InputSchema: `{"type":"object","properties":{"workspaceId":{"type":"string"}}}`,
+		Handle: func(map[string]any) (string, bool) { return "1 files", false },
+		Structured: func(map[string]any) any {
+			return map[string]any{"files": []map[string]any{{"path": "out.xlsx", "size": 10}}}
+		},
+	})
+	for i := range e.mcp.Tools {
+		if e.mcp.Tools[i].Name == "sandbox_run" {
+			e.mcp.Tools[i].Handle = func(map[string]any) (string, bool) { return "exit code 0", false }
+			e.mcp.Tools[i].Structured = func(map[string]any) any { return map[string]any{"exitCode": 0} }
+		}
+	}
+	wsRe := regexp.MustCompile(`workspace ([0-9a-f]{32}) created`)
+	e.model.Script = func(msgs []fakemodel.Message, tools []string) fakemodel.Turn {
+		if len(tools) == 1 && strings.Contains(tools[0], "sandbox_export_file") {
+			return fakemodel.Turn{ToolCalls: []fakemodel.Call{{Name: "sandbox_run", Args: `{"workspaceId":"dead","language":"office","code":"true"}`}}}
+		}
+		if len(tools) == 0 {
+			return fakemodel.Turn{Text: "ok"}
+		}
+		real := ""
+		for _, msg := range msgs {
+			if w := wsRe.FindStringSubmatch(msg.Content); msg.Role == "tool" && w != nil {
+				real = w[1]
+			}
+		}
+		if real == "" {
+			return fakemodel.Turn{ToolCalls: []fakemodel.Call{{Name: "sandbox_create", Args: `{}`}}}
+		}
+		return fakemodel.Turn{ToolCalls: []fakemodel.Call{{Name: "sandbox_run", Args: `{"workspaceId":"` + real + `","language":"office","code":"true"}`}}}
+	}
+	d := filesDef()
+	d.Limits.MaxSteps = 4
+	d.Tools.Allow = []string{"sandbox_create", "sandbox_run", "sandbox_list_files", "sandbox_export_file"}
+	thread := []agui.Message{{ID: "u1", Role: agui.RoleUser, Content: "make the workbook"}}
+	for n := 1; n <= 2; n++ {
+		m := newMem(d, thread, filesInput())
+		m.rc.Run.ID = fmt.Sprintf("run_%d", n)
+		m.fileTickets = &run.FileTickets{Write: writeTicket}
+		e.h.Store = m
+		err := e.h.Run(context.Background(), claim)
+		var f *run.Failure
+		// (the second run finds the file delivered by the first on the thread: it lists the workspace again, and delivers nothing more)
+		if !errorsAs(err, &f) || f.Code != run.FailStepLimit || (n == 1 && !strings.Contains(m.failMessage, "1 file was delivered")) {
+			t.Fatalf("salvage run %d: %v %q (status %s)", n, err, m.failMessage, m.status)
+		}
+		thread = append(append([]agui.Message(nil), m.rc.Messages...), agui.Message{ID: fmt.Sprintf("u%d", n+1), Role: agui.RoleUser, Content: "again"})
+	}
+	// a third run on the thread, plain: the thread holds no call nobody answered
+	e.model.Script = fakemodel.DefaultScript
+	d3 := def()
+	d3.Tools = agent.ToolPolicy{Allow: []string{}}
+	m3 := newMem(d3, thread, run.Input{})
+	m3.rc.Run.ID = "run_3"
+	e.h.Store = m3
+	if err := e.h.Run(context.Background(), claim); err != nil || m3.status != run.StatusCompleted {
+		t.Fatalf("the run after two salvages: %v %s %s", err, m3.status, m3.failMessage)
+	}
 }

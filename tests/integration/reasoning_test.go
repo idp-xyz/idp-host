@@ -340,7 +340,7 @@ func TestThePurgeClearsTheSealedReasoningByTenantOrEndpoint(t *testing.T) {
 	if _, err := postgres.PurgeProviderState(ctx, e.ownerURL, "", ""); err == nil {
 		t.Error("a purge that names nothing was accepted")
 	}
-	for _, bad := range []string{"api.deepseek.com", "openai|api.deepseek.com", "nonsense"} {
+	for _, bad := range []string{"api.deepseek.com", "openai|api deepseek.com", "nonsense"} {
 		if _, err := postgres.PurgeProviderState(ctx, e.ownerURL, "", bad); err == nil {
 			t.Errorf("the endpoint %q was accepted", bad)
 		}
@@ -518,5 +518,22 @@ func TestR7AConfidentialPackageIsWithheldFromARunOnDeepSeek(t *testing.T) {
 	}
 	if strings.Contains(sent, "BODY-DEAL") || !strings.Contains(sent, "BODY-OPEN") {
 		t.Errorf("the confidential entry reached DeepSeek, or the open one did not")
+	}
+}
+
+// Review nit 7: rows stored by the builds before D191 have the host alone as their endpoint; the purge can still name them.
+func TestThePurgeAcceptsTheLegacyHostOnlyEndpoint(t *testing.T) {
+	e := newEnv(t)
+	d := newDS(t, e, perRun(1))
+	d.agent("thinker", model.EffortHigh)
+	d.say("carol", "thinker", "lg-1", "alpha question")
+	host := strings.TrimPrefix(d.url, "http://")
+	d.exec(`UPDATE thread_messages SET state_endpoint = $1 WHERE provider_state IS NOT NULL`, "openai|"+host)
+	res, err := postgres.PurgeProviderState(context.Background(), e.ownerURL, "", "OpenAI|"+strings.ToUpper(host))
+	if err != nil || res.Messages != 2 || res.ByEndpoint["openai|"+host] != 2 {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if d.countState(`true`) != 0 {
+		t.Error("state survives")
 	}
 }

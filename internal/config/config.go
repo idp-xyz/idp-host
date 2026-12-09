@@ -173,6 +173,9 @@ type Provider struct {
 	// the provider must have an explicit effort off entry, and its low, medium and high entries must say thinking enabled: the HOST turns thinking off
 	// for a request that cannot give the reasoning back, and nothing else does.
 	ReasoningRoundTrip bool `yaml:"reasoningRoundTrip"`
+	// MaxStreamBytes bounds the bytes of one streamed answer read from this provider (kind openai); 0 is the default of 8 MiB (D198). A long think at the
+	// output limit of 65 536 tokens is some 20 MB of lines at 300 bytes a token, so a provider that thinks at length needs it raised.
+	MaxStreamBytes int `yaml:"maxStreamBytes"`
 	// ThinksByDefault says that a request without an effort makes the provider's models think (DeepSeek): an effort left empty then means on (D174).
 	// A provider that gives its reasoning back must state it, true or false (an unset value is refused at startup, D190): the HOST sends the reasoning
 	// back and turns thinking off by it. true also needs an explicit effort off for every model.
@@ -437,6 +440,9 @@ func (p Provider) validate() error {
 	}
 	if err := p.validateReasoning(); err != nil {
 		return err
+	}
+	if p.MaxStreamBytes != 0 && (p.MaxStreamBytes < 64<<10 || p.MaxStreamBytes > 1<<30) {
+		return errors.New("maxStreamBytes must be within [65536, 1073741824] bytes (0 = 8 MiB)")
 	}
 	for _, m := range p.Models {
 		if err := m.validate(p.Kind); err != nil {
@@ -896,11 +902,26 @@ func (p Provider) validateReasoning() error {
 // identities, and providers that say the same stateScope share it by their own word.
 func (f *File) checkStateIdentities() error {
 	byID := map[string]string{}
+	scopeSide := map[string]struct {
+		name     string
+		external bool
+	}{}
 	for _, p := range f.Providers {
 		if !p.ReasoningRoundTrip {
 			continue
 		}
 		id := model.EndpointIDFor(p.Kind, p.BaseURL, p.StateScope)
+		if first, ok := scopeSide[id]; ok && p.StateScope != "" && first.external != p.IsExternal() {
+			return fmt.Errorf("providers %s and %s share stateScope %q and differ in external: reasoning is sent to every provider that shares a scope, and not across the boundary of D43/D44", first.name, p.Name, p.StateScope)
+		}
+		if p.StateScope != "" {
+			if _, ok := scopeSide[id]; !ok {
+				scopeSide[id] = struct {
+					name     string
+					external bool
+				}{p.Name, p.IsExternal()}
+			}
+		}
 		if other, ok := byID[id]; ok && p.StateScope == "" {
 			return fmt.Errorf("providers %s and %s are the same endpoint for provider state (%s): say stateScope on both if they are to share it, or give them different addresses", other, p.Name, id)
 		} else if !ok {

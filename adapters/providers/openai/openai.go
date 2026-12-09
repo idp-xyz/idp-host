@@ -485,7 +485,7 @@ func (p *Provider) Complete(ctx context.Context, req model.Request, onDelta func
 	sc := bufio.NewScanner(stream)
 	sc.Buffer(make([]byte, 64<<10), 4<<20)
 	var data []string
-	total, event := 0, 0 // all the bytes read; the bytes of the event being held until its blank line
+	total, event, carrying := 0, 0, 0 // all the bytes read; the bytes of the event being held until its blank line; the chunks that carried payload
 	limit := model.StreamLimit(p.cfg.MaxStreamBytes)
 	flush := func() error {
 		if len(data) == 0 {
@@ -503,7 +503,11 @@ func (p *Provider) Complete(ctx context.Context, req model.Request, onDelta func
 		if c.Error != nil {
 			return model.ClassifyStreamError(*c.Error) // D50: the provider's own error, inside a stream that began with 200
 		}
+		before := acc.payload
 		acc.apply(&c, onDelta)
+		if acc.payload > before {
+			carrying++
+		}
 		if acc.payload > limit { // D174: the payload (text, reasoning, calls) is what runs away; a long think is not a runaway of the lines around it
 			return model.RunawayError("the answer is longer than the limit") // D60
 		}
@@ -512,12 +516,14 @@ func (p *Provider) Complete(ctx context.Context, req model.Request, onDelta func
 	for sc.Scan() {
 		line := strings.TrimSuffix(sc.Text(), "\r")
 		total += len(line)
-		// what is not payload is bounded by the limit itself, as the lines were before D174: the bytes one event holds until its blank line, and all
-		// the bytes around the payload (the payload has its own bound, in flush). A long think in many chunks is payload; padding is not.
+		// What is not payload is bounded too (D194, D198). The bytes one event holds until its blank line are bounded by the limit: that is the memory.
+		// The bytes around the payload are bounded by an allowance that grows with the chunks that carry payload, 1 KiB each (a chunk of a real provider
+		// is 300 bytes around a token of a few), and by the limit itself for what carries none (keep-alives, comments, padding): a long think of
+		// many small chunks is no runaway, and 512 KiB of padding around one byte is.
 		if line != "" {
 			event += len(line)
 		}
-		if event > limit || total-acc.payload > limit {
+		if event > limit || total-acc.payload > limit+1024*carrying {
 			return nil, model.RunawayError("the stream is longer than the limit") // D60: an answer that does not end, not an unreadable chunk
 		}
 		switch {

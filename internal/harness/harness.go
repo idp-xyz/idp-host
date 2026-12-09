@@ -309,6 +309,7 @@ type turn struct {
 	dropped        map[string]string                    // assistant message id -> why its reasoning was not kept in this run (D174)
 	reasoningAdded int                                  // bytes of reasoning kept in this run, for the thread's cap
 	gapNoted       bool                                 // idp.host/reasoning.unavailable was written in this run
+	learnedThinks  map[string]bool                      // candidates that refused a request as one that thinks (D198)
 	endText        string                               // the words a dead-ended run ends with, said in an earlier message (D174)
 	extraRaw       float64                              // the raw estimate of the reasoning the request in flight carries (D174)
 }
@@ -2160,17 +2161,18 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 		for attempt := 1; ; attempt++ {
 			// D174: the reasoning the provider gave for the earlier assistant messages goes back to the endpoint it came from, or thinking goes off
 			plan := t.planReplay(ref, tools)
-			if plan.unusable {
-				h.Log.Warn("model candidate skipped: its reasoning cannot be given back and the model has no effort off entry", "run", t.claim.RunID, "step", step, "provider", ref.Provider, "model", ref.Model)
-				lastErr = &model.Error{Code: "no_thinking_off"}
-				failed = append(failed, run.CandidateFailure{Provider: ref.Provider, Model: ref.Model, Code: "no_thinking_off"})
-				st.ErrorCode = "no_thinking_off"
-				break
-			}
 			effort, sentReasoning := t.def.Model.Effort, plan.reasoning
 			if plan.off || forceOff || (t.def.Output != nil && ps.ThinksByDefault) {
 				// (D188: a structured answer is never asked of a provider that thinks by default with thinking on: json_object with thinking is not confirmed)
 				effort, sentReasoning = model.EffortOff, nil
+			}
+			if _, hasOff := ps.OffFragment(ref.Model); plan.unusable || (effort == model.EffortOff && (ps.RoundTrip || ps.ThinksByDefault) && !hasOff) {
+				// thinking has to be off and the model has no off entry to say so: "off" would send nothing and the model would think (D198)
+				h.Log.Warn("model candidate skipped: thinking must be off and the model has no effort off entry", "run", t.claim.RunID, "step", step, "provider", ref.Provider, "model", ref.Model)
+				lastErr = &model.Error{Code: "no_thinking_off"}
+				failed = append(failed, run.CandidateFailure{Provider: ref.Provider, Model: ref.Model, Code: "no_thinking_off"})
+				st.ErrorCode = "no_thinking_off"
+				break
 			}
 			t.extraRaw = 0
 			if len(sentReasoning) > 0 {
@@ -2332,7 +2334,8 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 				// was sent (its rules may have moved, or a gap went unseen). The same candidate is asked once more with thinking off. The status and
 				// the shape of the request decide; the provider's words are not read.
 				offRetried, forceOff = true, true
-				if me.Detail != "" { // the first 400 stays on record, as for any other error (D50, H6): the size of what was said, never what
+				t.learnedThinks[ref.Provider+"/"+ref.Model] = true // D198: the candidate thinks, whatever the configuration says; the steps after this one do not find out by a 400
+				if me.Detail != "" {                               // the first 400 stays on record, as for any other error (D50, H6): the size of what was said, never what
 					h.Log.Warn("model call failed", "run", t.claim.RunID, "step", step, "attempt", attempt, "provider", ref.Provider, "model", ref.Model, "code", st.ErrorCode, "detail_bytes", len(me.Detail))
 				}
 				if aerr := h.Store.AppendEvents(t.ctx, t.claim, []agui.Event{

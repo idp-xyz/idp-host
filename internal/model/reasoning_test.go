@@ -36,7 +36,7 @@ func TestR10AToolsReleaseWithANonRoundTripCandidateIsRefusedAtCompile(t *testing
 		{"effort high, local primary", agent.ModelProfile{Provider: "local", Model: "m", Effort: "high"}, "local/m"},
 		{"no effort, a local fallback that does not think by default", agent.ModelProfile{Provider: "ds", Model: "deepseek-flash", Fallbacks: []agent.ModelRef{{Provider: "local", Model: "m"}}}, ""},
 		{"no effort, a thinking provider that keeps no reasoning", agent.ModelProfile{Provider: "bare", Model: "m"}, "bare/m"},
-		{"effort off on that provider", agent.ModelProfile{Provider: "bare", Model: "m", Effort: "off"}, ""},
+		{"effort off on that provider, which has no off entry (D198: nothing would turn it off)", agent.ModelProfile{Provider: "bare", Model: "m", Effort: "off"}, "bare/m"},
 		{"a routing candidate that cannot", agent.ModelProfile{Provider: "ds", Model: "deepseek-flash", Effort: "low", Routing: &agent.Routing{Candidates: []agent.Candidate{{Provider: "local", Model: "m"}}}}, "local/m"},
 		{"a round-trip model without an explicit off entry", agent.ModelProfile{Provider: "ds-nb", Model: "deepseek-flash", Effort: "high"}, "explicit effort off"},
 	} {
@@ -153,9 +153,39 @@ func TestAnOperatorsEndpointIsNormalisedOrRefused(t *testing.T) {
 	if got, err := NormalizeEndpoint("OpenAI|scope:Shared-1"); err != nil || got != "openai|scope:Shared-1" {
 		t.Errorf("a scope keeps its case: %q %v", got, err)
 	}
-	for _, in := range []string{"", "api.deepseek.com", "openai|api.deepseek.com", "deepseek", "ftp://x.test", "openai|", "openai|scope:", "a|b|c", "https://"} {
+	// rows stored by the earlier builds have the host alone as their identity: the purge can still name them
+	for in, w := range map[string]string{"openai|api.deepseek.com": "openai|api.deepseek.com", "OpenAI|API.DeepSeek.com:8443": "openai|api.deepseek.com:8443"} {
+		if got, err := NormalizeEndpoint(in); err != nil || got != w {
+			t.Errorf("legacy %q: %q %v", in, got, err)
+		}
+	}
+	for _, in := range []string{"", "api.deepseek.com", "openai|api deepseek.com", "openai|api.deepseek.com/x", "deepseek", "ftp://x.test", "openai|", "openai|scope:", "a|b|c", "https://"} {
 		if got, err := NormalizeEndpoint(in); err == nil {
 			t.Errorf("%q was accepted as %q", in, got)
+		}
+	}
+}
+
+// Review of 6804684, 3: a candidate whose provider thinks by default and has no explicit off entry for the model is refused where its off is needed, though the
+// provider does not give its reasoning back and the entries are for another model of it.
+func TestAModelWithNoOffEntryOfAThinksByDefaultProviderIsRefusedWhereOffIsNeeded(t *testing.T) {
+	off := map[string]map[string]any{EffortOff: {"thinking": map[string]any{"type": "disabled"}}}
+	s := map[string]ProviderSettings{"ds2": {ThinksByDefault: true, Models: []ModelSettings{{Match: "deepseek-flash", Effort: off}}}}
+	tools := func(m agent.ModelProfile) *agent.Document { return withTools(m) }
+	structured := func(m agent.ModelProfile) *agent.Document {
+		return &agent.Document{Definition: agent.Definition{Model: m, Output: &agent.Output{Format: "json"}}}
+	}
+	for name, mk := range map[string]func(agent.ModelProfile) *agent.Document{"tools": tools, "structured": structured} {
+		err := CheckThinking(s, mk(agent.ModelProfile{Provider: "ds2", Model: "deepseek-v4-pro", Effort: "off"}))
+		if err == nil || !strings.Contains(err.Error(), "ds2/deepseek-v4-pro") || !strings.Contains(err.Error(), "off") {
+			t.Errorf("%s, a model that matches no entry: %v", name, err)
+		}
+		if err := CheckThinking(s, mk(agent.ModelProfile{Provider: "ds2", Model: "deepseek-flash", Effort: "off"})); err != nil {
+			t.Errorf("%s, the model with its entry: %v", name, err)
+		}
+		fb := agent.ModelProfile{Provider: "ds2", Model: "deepseek-flash", Effort: "off", Fallbacks: []agent.ModelRef{{Provider: "ds2", Model: "deepseek-v4-pro"}}}
+		if err := CheckThinking(s, mk(fb)); err == nil || !strings.Contains(err.Error(), "deepseek-v4-pro") {
+			t.Errorf("%s, a fallback with no entry: %v", name, err)
 		}
 	}
 }

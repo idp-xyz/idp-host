@@ -182,3 +182,35 @@ func TestRoundTripProvidersThatShareAnEndpointIdentityAreRefusedUnlessTheySaySo(
 		t.Error("the same scope is one identity")
 	}
 }
+
+// Review of 6804684: the operator sets how many bytes of an answer the HOST reads from one provider (the default 8 MiB is below a long answer at 65 536 tokens).
+func TestMaxStreamBytesIsReadAndChecked(t *testing.T) {
+	head := "providers:\n  - name: p\n    kind: openai\n    baseUrl: https://api.example.test/v1\n"
+	f, err := load(t, head+"    maxStreamBytes: 33554432\n")
+	if err != nil || f.Providers[0].MaxStreamBytes != 33554432 {
+		t.Fatalf("%v %+v", err, f)
+	}
+	if f, err = load(t, head); err != nil || f.Providers[0].MaxStreamBytes != 0 {
+		t.Errorf("default: %v", err)
+	}
+	for _, bad := range []string{"-1", "1024", "2147483648"} {
+		if _, err := load(t, head+"    maxStreamBytes: "+bad+"\n"); err == nil || !strings.Contains(err.Error(), "maxStreamBytes") {
+			t.Errorf("%s: %v", bad, err)
+		}
+	}
+}
+
+// Review nit 5: a scope shared between providers sends the reasoning to every one of them; one that is outside the enterprise and one that is not
+// do not share.
+func TestAStateScopeIsNotSharedAcrossTheExternalBoundary(t *testing.T) {
+	p := func(name, host, external string) string {
+		return "  - name: " + name + "\n    kind: openai\n    baseUrl: https://" + host + "/v1\n    external: " + external + "\n    reasoningRoundTrip: true\n    thinksByDefault: true\n    stateScope: shared\n" +
+			"    models:\n      - name: m\n        effort: {off: {thinking: {type: disabled}}, low: {thinking: {type: enabled}}}\n"
+	}
+	if _, err := load(t, "providers:\n"+p("a", "one.example.test", "true")+p("b", "two.example.test", "false")); err == nil || !strings.Contains(err.Error(), "external") {
+		t.Errorf("%v", err)
+	}
+	if _, err := load(t, "providers:\n"+p("a", "one.example.test", "true")+p("b", "two.example.test", "true")); err != nil {
+		t.Errorf("the same side: %v", err)
+	}
+}

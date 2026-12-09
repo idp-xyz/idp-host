@@ -3,6 +3,7 @@ package harness
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -58,6 +59,18 @@ func newMem(def agent.Definition, msgs []agui.Message, input run.Input) *memStor
 		rc: run.Context{Run: run.Run{ID: "run_1", ThreadID: "thr_1", Owner: "alice", Status: run.StatusRunning, Input: input, DeadlineAt: time.Now().Add(time.Minute)},
 			Release: &agent.Document{Definition: def}, Messages: msgs},
 		events: []agui.Event{agui.RunStarted("thr_1", "run_1")}}
+}
+
+// dupID is the table's UNIQUE (tenant_id, thread_id, id) on thread_messages: a message whose id is on the thread already is refused.
+func (m *memStore) dupID(msgs ...agui.Message) error {
+	for _, n := range msgs {
+		for _, have := range m.rc.Messages {
+			if have.ID == n.ID && n.ID != "" {
+				return fmt.Errorf("message %s already exists on the thread", n.ID)
+			}
+		}
+	}
+	return nil
 }
 
 func (m *memStore) check() error {
@@ -119,6 +132,9 @@ func (m *memStore) AppendMessages(_ context.Context, _ *run.Claim, msgs []agui.M
 	if err := m.check(); err != nil {
 		return err
 	}
+	if err := m.dupID(msgs...); err != nil {
+		return err
+	}
 	m.rc.Messages = append(m.rc.Messages, msgs...)
 	return m.appendEvents(events)
 }
@@ -127,6 +143,9 @@ func (m *memStore) AppendAssistantTurn(_ context.Context, _ *run.Claim, msg agui
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.check(); err != nil {
+		return err
+	}
+	if err := m.dupID(msg); err != nil {
 		return err
 	}
 	m.rc.Messages = append(m.rc.Messages, msg)
@@ -152,6 +171,9 @@ func (m *memStore) answer(id, state, result string, isError bool, msg agui.Messa
 	switch state {
 	case run.CallDone, run.CallFailed, run.CallDenied, run.CallRejected, run.CallExpired:
 		c.FinishedAt = time.Now()
+	}
+	if err := m.dupID(msg); err != nil {
+		return err
 	}
 	m.rc.Messages = append(m.rc.Messages, msg)
 	m.sources.Merge(src) // D49: with the call's answer, as the real store does

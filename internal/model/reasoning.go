@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"idp-host/internal/agent"
@@ -29,6 +30,8 @@ func EndpointIDFor(kind, baseURL, scope string) string {
 	return kind + "|" + strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + strings.TrimRight(u.EscapedPath(), "/")
 }
 
+var legacyHostRE = regexp.MustCompile(`^(?i)[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?$`)
+
 // NormalizeEndpoint reads the endpoint an operator names (purge-reasoning -endpoint) into the identity that is stored: an identity (kind|address or
 // kind|scope:name, in any case but the scope's), or the URL of the provider (kind openai). Anything else is refused, so that a purge never silently
 // matches nothing for want of a normal form.
@@ -40,6 +43,9 @@ func NormalizeEndpoint(in string) (string, error) {
 		if kind == "" || strings.Contains(rest, "|") {
 			return "", errors.New("an endpoint is kind|address, kind|scope:name, or the URL of the provider")
 		}
+	}
+	if strings.Contains(in, "|") && legacyHostRE.MatchString(rest) {
+		return kind + "|" + strings.ToLower(rest), nil // the identity of the builds before D191: the host alone
 	}
 	if name, ok := strings.CutPrefix(rest, "scope:"); ok && strings.Contains(in, "|") {
 		if name == "" {
@@ -120,9 +126,11 @@ func CheckThinking(settings map[string]ProviderSettings, doc *agent.Document) er
 func checkOffEntries(settings map[string]ProviderSettings, doc *agent.Document) error {
 	for _, ref := range Candidates(doc.Definition.Model) {
 		s := settings[ref.Provider]
-		if s.RoundTrip {
+		if s.RoundTrip || s.ThinksByDefault {
+			// a provider that thinks by default has no way to be asked not to without an off entry that matches the model: "off" would send nothing
+			// and the model would think (D198; the startup checks the models that are named, this one the models a release names)
 			if _, ok := s.OffFragment(ref.Model); !ok {
-				return fmt.Errorf("candidate %s/%s gives its reasoning back and has no explicit effort off entry in the configuration", ref.Provider, ref.Model)
+				return fmt.Errorf("candidate %s/%s thinks by default or gives its reasoning back, and no entry of the configuration gives its model an explicit effort off", ref.Provider, ref.Model)
 			}
 		}
 	}

@@ -227,3 +227,50 @@ func TestNonPayloadBytesOfAStreamAreBoundedByTheLimit(t *testing.T) {
 		check(t, err, sent)
 	})
 }
+
+// Review of 6804684: what DeepSeek really sends is a line of some 300 bytes for a token of a few. A think of 100 000 tokens is 30 MB of lines and 300 KB
+// of payload, and it is no runaway at the default limit (8 MiB): the allowance for what is not payload goes with the number of chunks that carry payload.
+func TestARealisticLongThinkAtTheDefaultLimitIsNotARunaway(t *testing.T) {
+	line := func(i int) string {
+		return fmt.Sprintf("data: {\"id\":\"3b1c0a52-8d0e-4c1a-9a43-%012d\",\"object\":\"chat.completion.chunk\",\"created\":1765245600,\"model\":\"deepseek-flash\",\"system_fingerprint\":\"fp_8f2c1d9a7b_prod0820_fp8_kvcache\",\"choices\":[{\"index\":0,\"delta\":{\"content\":null,\"reasoning_content\":\"abc\"},\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\n", i)
+	}
+	if n := len(line(1)); n < 280 || n > 420 {
+		t.Fatalf("the chunk is %d bytes", n)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for i := 0; i < 100000; i++ {
+			if _, err := fmt.Fprint(w, line(i)); err != nil {
+				return
+			}
+		}
+		fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	resp, err := dsProvider(t, srv.URL, true, 0).Complete(context.Background(), model.Request{Model: "m", Messages: history()}, nil)
+	if err != nil {
+		t.Fatalf("a long think of 100 000 tokens was a runaway: %v", err)
+	}
+	if len(resp.Reasoning) != 300000 {
+		t.Errorf("%d bytes of reasoning", len(resp.Reasoning))
+	}
+}
+
+// The operator's stream limit is what the adapter reads: a configuration that sets maxStreamBytes higher lets a longer answer through, and a lower one stops it.
+func TestTheConfiguredStreamLimitIsHonoured(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for i := 0; i < 100; i++ {
+			fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":%q}}]}\n\n", strings.Repeat("y", 1024))
+		}
+		fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	for limit, wantRunaway := range map[int]bool{64 << 10: true, 256 << 10: false} {
+		_, err := dsProvider(t, srv.URL, true, limit).Complete(context.Background(), model.Request{Model: "m", Messages: history()}, nil)
+		var me *model.Error
+		if got := errors.As(err, &me) && me.Code == model.CodeOutputRunaway; got != wantRunaway || (!wantRunaway && err != nil) {
+			t.Errorf("limit %d: %v", limit, err)
+		}
+	}
+}

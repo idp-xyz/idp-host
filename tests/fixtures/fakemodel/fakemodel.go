@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -495,15 +496,25 @@ type Server struct {
 	// DeepSeekLenient turns the 400s of the strict rules off (the other behaviour stays): for tests of what the HOST does with a provider that
 	// does not insist.
 	DeepSeekLenient bool
+	CallIDPrefix    string // see callPrefix
 	// StatusFor, when set, is asked before the DeepSeek rules with the request's model, whether it is a thinking request that carries tools, and
 	// the number of this request (1 is the first); a non-zero answer is the HTTP status the double answers instead (a 400 the HOST did not
 	// cause, a 503 that sends the step to a fallback).
 	StatusFor  func(model string, thinkingWithTools bool, n int) int
 	reqN       int
-	emitted    map[string]string // marker -> the reasoning emitted for it
-	owner      map[string]string // marker -> the message it was emitted for: its tool calls, or its text
+	emitted    map[string]string   // marker -> the reasoning emitted for it
+	owner      map[string][]string // marker -> the messages it was emitted for: its tool calls or its text, and for a cut answer both (the HOST drops the calls of a cut, D55)
 	rsnSeq     int
 	strict400s int
+}
+
+// CallIDPrefix is what the ids of the tool calls start with (default "call"): two doubles that answer one thread must not mint the same id, which the thread's
+// table refuses twice.
+func (s *Server) callPrefix() string {
+	if s.CallIDPrefix != "" {
+		return s.CallIDPrefix
+	}
+	return "call"
 }
 
 // Strict400s is how many requests the DeepSeek rules refused.
@@ -572,7 +583,7 @@ func (s *Server) deepSeekCheck(req *oaiRequest) string {
 			have = *m.ReasoningContent
 		}
 		match := rsnMarkerRE.FindStringSubmatch(have)
-		if have == "" || match == nil || s.emitted[match[1]] != have || s.owner[match[1]] != ownerOf(m.ToolCalls, m.Content) {
+		if have == "" || match == nil || s.emitted[match[1]] != have || !slices.Contains(s.owner[match[1]], ownerOf(m.ToolCalls, m.Content)) {
 			return "The reasoning_content in the thinking mode must be passed back to the API."
 		}
 	}
@@ -1157,7 +1168,7 @@ func (s *Server) openai(w http.ResponseWriter, r *http.Request) {
 	}
 	var toolCalls []map[string]any
 	for i, c := range turn.ToolCalls {
-		toolCalls = append(toolCalls, map[string]any{"index": i, "id": fmt.Sprintf("call_%d_%d", s.calls.Load(), i), "type": "function",
+		toolCalls = append(toolCalls, map[string]any{"index": i, "id": fmt.Sprintf("%s_%d_%d", s.callPrefix(), s.calls.Load(), i), "type": "function",
 			"function": map[string]any{"name": c.Name, "arguments": c.Args}})
 	}
 	if emitID != "" { // the reasoning belongs to this message: its calls, or its text
@@ -1165,13 +1176,16 @@ func (s *Server) openai(w http.ResponseWriter, r *http.Request) {
 		for _, c := range toolCalls {
 			ids = append(ids, c["id"].(string))
 		}
-		own := "text:" + turn.Text
+		own := []string{"text:" + turn.Text}
 		if len(ids) > 0 {
-			own = "calls:" + strings.Join(ids, ",")
+			own = []string{"calls:" + strings.Join(ids, ",")}
+			if turn.CutOff {
+				own = append(own, "text:"+turn.Text) // a cut answer is stored by the HOST without its calls
+			}
 		}
 		s.mu.Lock()
 		if s.owner == nil {
-			s.owner = map[string]string{}
+			s.owner = map[string][]string{}
 		}
 		s.owner[emitID] = own
 		s.mu.Unlock()
@@ -1235,7 +1249,7 @@ func (s *Server) openai(w http.ResponseWriter, r *http.Request) {
 		send(chunk(map[string]any{"content": piece}, nil))
 	}
 	for i, c := range turn.ToolCalls {
-		id := fmt.Sprintf("call_%d_%d", s.calls.Load(), i)
+		id := fmt.Sprintf("%s_%d_%d", s.callPrefix(), s.calls.Load(), i)
 		send(chunk(map[string]any{"tool_calls": []any{map[string]any{"index": i, "id": id, "type": "function", "function": map[string]any{"name": c.Name, "arguments": ""}}}}, nil))
 		for _, piece := range split(c.Args, 4) {
 			send(chunk(map[string]any{"tool_calls": []any{map[string]any{"index": i, "function": map[string]any{"arguments": piece}}}}, nil))

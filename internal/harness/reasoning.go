@@ -44,7 +44,11 @@ type replay struct {
 // did not declare reasoningRoundTrip, and nothing in a request without tools (the provider ignores it there, and it would be paid for).
 func (t *turn) planReplay(ref agent.ModelRef, tools []model.ToolSpec) replay {
 	ps := t.h.ProviderSettings[ref.Provider]
-	if !ps.RoundTrip || ps.Endpoint == "" || len(tools) == 0 || !ps.Thinks(t.def.Model.Effort) {
+	if t.learnedThinks == nil {
+		t.learnedThinks = map[string]bool{}
+	}
+	thinks := ps.Thinks(t.def.Model.Effort) || (t.learnedThinks[ref.Provider+"/"+ref.Model] && t.def.Model.Effort != model.EffortOff)
+	if !ps.RoundTrip || ps.Endpoint == "" || len(tools) == 0 || !thinks {
 		return replay{}
 	}
 	out := replay{reasoning: map[string]string{}}

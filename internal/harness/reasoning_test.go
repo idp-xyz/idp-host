@@ -314,6 +314,7 @@ func TestR4FallbackToAnotherProviderSendsNoStateAndComingBackThinksOff(t *testin
 	}
 	other := fakemodel.New()
 	other.Script = steps(3, "other")
+	other.CallIDPrefix = "othercall"
 	os := httptest.NewServer(other.Handler())
 	t.Cleanup(os.Close)
 	hc, _ := model.NewHTTPClient(5*time.Second, "")
@@ -836,12 +837,44 @@ func TestACandidateWithoutAnOffEntryIsSkippedWhenThinkingMustGoOff(t *testing.T)
 	}
 }
 
+// Review nit 4: after one rejection the candidate is taken for a thinking one for the rest of the run, so a provider wrongly declared as not thinking by
+// default costs one extra request, not one at every step.
+func TestAfterOneRejectionTheCandidateIsTakenForThinkingForTheRestOfTheRun(t *testing.T) {
+	r := newDS(t, steps(4, "r"))
+	ps := r.ps
+	ps.ThinksByDefault = false
+	r.e.h.ProviderSettings = map[string]model.ProviderSettings{"ds": ps}
+	m := r.run(t, r.def(""), user("please sum"))
+	mustComplete(t, m)
+	if got, want := len(r.srv.Bodies()), 5+1; got > want {
+		t.Errorf("%d requests for 5 steps: more than one extra", got)
+	}
+	if got := r.srv.Strict400s(); got > 1 {
+		t.Errorf("%d refusals: the rejection was not learned", got)
+	}
+}
+
+// Review of 6804684, 3, at run time: the candidate of a thinks-by-default provider that has no off entry for its model is not asked with an "off" that sends nothing.
+func TestAThinksByDefaultCandidateWithNoOffEntryIsSkippedWhenOffIsWanted(t *testing.T) {
+	r := newDS(t, steps(1, "r"))
+	ps := r.ps
+	ps.RoundTrip = false
+	ps.Models = []model.ModelSettings{{Match: "deepseek-flash", Effort: dsEffort()}}
+	r.e.h.ProviderSettings = map[string]model.ProviderSettings{"ds": ps}
+	d := r.def(model.EffortOff)
+	d.Model.Model = "deepseek-v4-pro" // matches no entry
+	m := r.run(t, d, user("please sum"))
+	if m.status != run.StatusFailed || len(r.srv.Bodies()) != 0 {
+		t.Errorf("%s: %d requests were sent that would think", m.status, len(r.srv.Bodies()))
+	}
+}
+
 // D188: json_object together with thinking is not confirmed by the provider's documents, so a structured agent's request to a provider that thinks by
 // default always uses the off fragment (defence in depth behind the compile check), whatever the release's effort says.
 func TestAStructuredRequestToAThinksByDefaultProviderAlwaysThinksOff(t *testing.T) {
 	for _, effort := range []string{"", model.EffortHigh} {
 		e := sSetup([]soReply{{text: soGoodPlan}}, nil)
-		e.h.ProviderSettings = map[string]model.ProviderSettings{"sp1": {ThinksByDefault: true}}
+		e.h.ProviderSettings = map[string]model.ProviderSettings{"sp1": {ThinksByDefault: true, Models: []model.ModelSettings{{Match: "*", Effort: dsEffort()}}}}
 		d := structuredDef(agent.DeliverMessage)
 		d.Model.Effort = effort
 		e.run(d, nil)

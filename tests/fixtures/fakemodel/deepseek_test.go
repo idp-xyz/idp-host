@@ -240,6 +240,30 @@ func TestTheStrictModeChecksThatTheReasoningBelongsToTheMessage(t *testing.T) {
 	}
 }
 
+// Review nit 8: a message whose tool calls the HOST dropped because the answer was cut (D55) keeps its text and its reasoning, and is still the message
+// the reasoning was emitted for.
+func TestTheStrictModeAcceptsAMessageWhoseCutToolCallsWereDropped(t *testing.T) {
+	s, url := dsServer(t)
+	s.Script = func(msgs []Message, tools []string) Turn {
+		return Turn{Text: "I was about to call", CutOff: true, ToolCalls: []Call{{Name: "sum", Args: `{"a":1,"b":`}}}
+	}
+	if code, out := post(t, url, "/chat/completions", map[string]any{"model": "deepseek-flash", "stream": true, "tools": oneTool, "messages": []any{map[string]any{"role": "user", "content": "go"}}}); code != 200 {
+		t.Fatalf("%d %s", code, out)
+	}
+	em := s.EmittedReasoning()
+	stored := map[string]any{"role": "assistant", "content": "I was about to call", "reasoning_content": em[0]}
+	ask := func(a map[string]any) int {
+		code, _ := post(t, url, "/chat/completions", map[string]any{"model": "deepseek-flash", "tools": oneTool, "messages": []any{map[string]any{"role": "user", "content": "go"}, a, map[string]any{"role": "user", "content": "and?"}}})
+		return code
+	}
+	if code := ask(stored); code != 200 {
+		t.Errorf("the message without its cut calls: %d", code)
+	}
+	if code := ask(map[string]any{"role": "assistant", "content": "something else", "reasoning_content": em[0]}); code != 400 {
+		t.Errorf("another text with that reasoning: %d", code)
+	}
+}
+
 // The double says in its log whenever its strict mode refuses, so that an acceptance can assert there were none.
 func TestTheStrictModeLogsEveryRefusal(t *testing.T) {
 	var buf strings.Builder

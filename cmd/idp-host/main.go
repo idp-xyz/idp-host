@@ -281,11 +281,7 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 		}
 		switch p.Kind {
 		case "openai":
-			usage := true
-			if p.UsageInStream != nil {
-				usage = *p.UsageInStream
-			}
-			prov, err := openai.New(openai.Config{Name: p.Name, BaseURL: p.BaseURL, APIKey: p.APIKey, HTTP: hc, UsageInStream: usage, MaxTokensField: p.MaxTokensField, ReasoningEffort: p.ReasoningEffort, Settings: settings[p.Name], AllowPlainHTTP: p.Insecure, IdleTimeout: p.IdleTimeout(), ReasoningRoundTrip: p.ReasoningRoundTrip})
+			prov, err := openai.New(openaiConfig(p, hc, settings[p.Name]))
 			if err != nil {
 				return err
 			}
@@ -618,4 +614,14 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 	err = srv.Shutdown(sctx)
 	wg.Wait()
 	return err
+}
+
+// openaiConfig is the adapter's configuration from the provider's entry (D198: the stream limit is the operator's to set).
+func openaiConfig(p config.Provider, hc *http.Client, settings model.ProviderSettings) openai.Config {
+	usage := true
+	if p.UsageInStream != nil {
+		usage = *p.UsageInStream
+	}
+	return openai.Config{Name: p.Name, BaseURL: p.BaseURL, APIKey: p.APIKey, HTTP: hc, UsageInStream: usage, MaxTokensField: p.MaxTokensField, ReasoningEffort: p.ReasoningEffort,
+		Settings: settings, AllowPlainHTTP: p.Insecure, IdleTimeout: p.IdleTimeout(), ReasoningRoundTrip: p.ReasoningRoundTrip, MaxStreamBytes: p.MaxStreamBytes}
 }

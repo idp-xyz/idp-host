@@ -2665,3 +2665,34 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | `no_store` | 去掉 | TestWithoutAKeyTheReasonIsNoStoreAndNothingIsKept |
 | 抢救写助手消息与调用 | 只写调用记录 | TestSalvageKeepsTheWorkspaceThatRan |
 | 只有运行加载器读这一列（新语句也守着） | 语句里带上这一列 | TestOnlyTheRunLoaderReadsTheProviderStateColumn |
+
+### 窄复核之后（D198–D200；决策人委托维护方决定，2026-12-09）
+
+对 7a8d584 的窄复核确认了大部分修正，剩三项应修与几个小项。每一项先把复核者的复现写成测试、跑红，再修。
+
+| # | 决定 | 依据 |
+|---|---|---|
+| D198 | **SSE 的字节上限矫枉过正了；改成按块的允许量，并让运维能调。** D194 把所有非负载字节限制在上限以内。真实的 DeepSeek 一块约 300 字节、载着 3 字节的 token：缺省 8 MiB 时 4 万个单 token 块（约 10 MB）就是 `output_runaway`，约 2.8 万 token，低于缺省输出上限 32 768 与 README 的 65 536；`main.go` 又没有把 `MaxStreamBytes` 传给适配器。现在：一条事件在空行之前持有的字节仍不超过上限（内存的界）；块外的非负载字节的允许量是 `limit + 每个带负载的块 1 KiB`（没有负载的块——心跳、注释、填充——只花那个 `limit`），所以 10 万个 300 字节的单 token 块（30 MB 的行，300 KB 的负载）通过，每块 512 KiB 填充加 1 字节负载与注释行洪水仍然是失控。供应商新字段 `maxStreamBytes`（缺省 8 MiB，64 KiB 到 1 GiB）由 `openaiConfig` 传给适配器；README 的 DeepSeek 示例写 32 MiB（思考到 65 536 token 约 20 MB 的行）。**D41 抢救的 id 带运行 id：**`salvage_<runId>_<n>`（调用、助手消息 `salvage_msg_<runId>_<n>`、工具消息 `tool_salvage_<runId>_<n>`）；以前每个运行从 1 数起，同一会话上第二次抢救撞上 `UNIQUE (tenant_id, thread_id, id)`，运行中止并停在 RUNNING，会话上留下一个没人回答的工具调用，之后每个请求都是 400。内存存储现在也强制这个唯一约束，测试才忠实 | 窄复核 1、2 |
+| D199 | **`thinksByDefault` 的最后一个洞：没有 off 条目的模型。**启动只检查被点名的模型；一个 `thinksByDefault: true` 而未声明回传的供应商，条目只有 `deepseek-flash`，发布件写 `deepseek-v4-pro`（不匹配任何条目），"off" 什么也不发，DeepSeek 照样思考。`checkOffEntries`（编译、批准）现在对每个候选，只要供应商声明回传**或** `thinksByDefault`，就要求配置里有一个条目给它的模型显式的 off，没有就拒绝并指名；运行时同样（`no_thinking_off`，候选被跳过）：生效的 effort 是 off（发布件写的、断档、重试、结构化的强制关）而模型没有 off 条目，就不发请求。工具发布件与结构化发布件都覆盖（后者本来还要 `effort: off`） | 窄复核 3 |
+| D200 | **小项。**(4) 一个候选被拒过一次（`reasoning.rejected`），本次运行余下的步骤把它当作思考的候选：有断档就直接用思考关，不再每一步一个 400 加一次重试（错把 `thinksByDefault` 写成 false 的供应商，4 步的运行最多多一个请求）。(5) 共用同一个 `stateScope` 的供应商 `external` 必须相同，否则启动失败；README 写明共用的范围就是把思考内容发给每一个共用它的供应商，包括跨越 D43/D44 的边界。(6) README：一个声明了回传的供应商条目就是一家厂商，不要指向按模型名在几家厂商之间路由的网关。(7) `purge-reasoning -endpoint` 也认旧构建存下的只有主机的身份（`openai|api.deepseek.com`，可带端口）。(8) 严格的替身接受 HOST 去掉了工具调用的助手消息（D55 的截断），只要文字与思考内容仍然对得上：被截断的回答的拥有者是调用，也是文字；别的文字配这段思考内容还是 400。替身给工具调用 id 一个前缀（`CallIDPrefix`），两个替身回答同一个会话时不会铸出同一个 id（表会拒绝两次） | 窄复核小项 |
+
+**先跑红的测试（D198–D200）：**TestARealisticLongThinkAtTheDefaultLimitIsNotARunaway（10 万块，`output_runaway`）、TestTwoSalvagesOnOneThreadAndThenAPlainRunAllSucceed（"message tool_salvage_1 already exists on the thread"，运行停在 RUNNING）、TestAModelWithNoOffEntryOfAThinksByDefaultProviderIsRefusedWhereOffIsNeeded、TestAThinksByDefaultCandidateWithNoOffEntryIsSkippedWhenOffIsWanted、TestAfterOneRejectionTheCandidateIsTakenForThinkingForTheRestOfTheRun（9 个请求，4 次拒绝）、TestTheStrictModeAcceptsAMessageWhoseCutToolCallsWereDropped、TestAnOperatorsEndpointIsNormalisedOrRefused（旧身份）、TestMaxStreamBytesIsReadAndChecked 与 TestTheOpenAIAdapterIsConfiguredFromTheProvider（编译失败即红）；TestAStateScopeIsNotSharedAcrossTheExternalBoundary 与 TestThePurgeAcceptsTheLegacyHostOnlyEndpoint 在实现之后写，靠移除行证明。
+
+**移除行（D198–D200）——每一行都跑过：拿掉控制，指定的测试变红，再恢复。**
+
+| 行为 | 移除 | 测试（变红的） |
+|---|---|---|
+| 非负载字节的允许量随带负载的块增长 | 恒为 `limit` | TestARealisticLongThinkAtTheDefaultLimitIsNotARunaway |
+| 允许量是每块 1 KiB | 每块 1 MiB | TestNonPayloadBytesOfAStreamAreBoundedByTheLimit |
+| 一条事件的字节上限 | 去掉 | **仍绿**：行总量的上限也盖住它（事件内的行没有负载，不增加允许量）；两道是重叠的，留着前一道是为了把内存的界写成字面 |
+| `main` 把 `maxStreamBytes` 传给适配器 | 不传 | TestTheOpenAIAdapterIsConfiguredFromTheProvider |
+| `maxStreamBytes` 的范围检查 | 去掉 | TestMaxStreamBytesIsReadAndChecked |
+| 抢救的 id 带运行 id | 从 1 数起 | TestTwoSalvagesOnOneThreadAndThenAPlainRunAllSucceed |
+| 编译：`thinksByDefault` 的模型要有 off 条目 | 只查声明回传的 | TestAModelWithNoOffEntryOfAThinksByDefaultProviderIsRefusedWhereOffIsNeeded |
+| 运行时：同上 | 只查声明回传的 | TestAThinksByDefaultCandidateWithNoOffEntryIsSkippedWhenOffIsWanted |
+| 拒绝一次后记住它思考 | 不记 | TestAfterOneRejectionTheCandidateIsTakenForThinkingForTheRestOfTheRun |
+| 记住的候选按思考算 | 不算 | 同上 |
+| 共用 scope 的 `external` 要相同 | 去掉 | TestAStateScopeIsNotSharedAcrossTheExternalBoundary |
+| 清理认旧的只有主机的身份 | 去掉 | TestAnOperatorsEndpointIsNormalisedOrRefused |
+| 清理在存储里按规范化的身份匹配 | 不规范化 | TestThePurgeAcceptsTheLegacyHostOnlyEndpoint |
+| 替身：被截断的回答的文字也是拥有者 | 只认调用 | TestTheStrictModeAcceptsAMessageWhoseCutToolCallsWereDropped |
