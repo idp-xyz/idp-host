@@ -599,8 +599,7 @@ func TestTextForTheMemberPassesTheBlockedPatternsAndNothingIsRewritten(t *testin
 	m := newMem(loopDef("docexport"), user("go"), run.Input{})
 	m.rc.BlockedPatterns = []string{"TENANTBAN"}
 	runLoop(t, e, m)
-	calls := e.mcp.Calls()
-	if len(calls) != 1 || calls[0].Args["title"] != "TENANTBAN" || calls[0].Args["markdown"] != "# clean" {
+	if calls := e.mcp.Calls(); len(calls) != 0 { // D170: every string of the call is checked when the tool takes text for the member
 		t.Fatalf("calls %+v", calls)
 	}
 	msgs := toolText(m)
@@ -702,11 +701,11 @@ func TestGatewayAnswersThatAreTransientAreNeverCounted(t *testing.T) {
 		&mcpclient.HTTPError{Status: 503},
 		&mcpclient.HTTPError{Status: 429},
 	} {
-		if s := signalForError(e, false); s != "ignored" {
+		if s := signalForError(e, false); !strings.HasPrefix(s, "transient:") {
 			t.Errorf("%v: signal %q", e, s)
 		}
 	}
-	if s := signalForError(context.DeadlineExceeded, true); s != "ignored" {
+	if s := signalForError(context.DeadlineExceeded, true); s != "transient:timeout" {
 		t.Errorf("timeout: %q", s)
 	}
 	if s := signalForError(&mcpclient.RPCError{Code: -32602, Message: "Invalid arguments", HTTPStatus: 200}, false); s != "rpc:-32602" {
@@ -721,8 +720,13 @@ func TestTheSandboxsStructuredCodesAreReadAndTransientOnesNeverCounted(t *testin
 	res := func(code string) *mcpclient.CallResult {
 		return &mcpclient.CallResult{IsError: true, StructuredContent: json.RawMessage(`{"errorCode":"` + code + `"}`)}
 	}
-	for _, c := range []string{"capacity", "rate_limited", "busy", "timeout", "CAPACITY"} {
-		if s := signalForResult(res(c)); s != "ignored" {
+	for _, c := range []string{"capacity", "rate_limited", "busy", "CAPACITY"} {
+		if s := signalForResult(res(c)); s != "transient:"+strings.ToLower(c) {
+			t.Errorf("%s: %q", c, s)
+		}
+	}
+	for _, c := range []string{"owner_quota", "render_timeout", "timeout"} { // counted: the sandbox says these are about the member's request
+		if s := signalForResult(res(c)); s != "tool:"+c {
 			t.Errorf("%s: %q", c, s)
 		}
 	}
@@ -734,8 +738,9 @@ func TestTheSandboxsStructuredCodesAreReadAndTransientOnesNeverCounted(t *testin
 	}
 }
 
-// the same through a run: the texts say nothing of capacity or busy, the structured code does
-func TestSandboxFailuresWithTransientCodesNeverAdviseOrWithdraw(t *testing.T) {
+// the same through a run: the texts say nothing of capacity or busy, the structured code does. They are never failures of a kind that counts; they
+// are bounded as a streak (D164), and the model is not left to loop to the step limit
+func TestSandboxFailuresWithTransientCodesAreNotCountedAsFailures(t *testing.T) {
 	for code, text := range map[string]string{
 		"capacity":     "the export pool is full; try again in a moment",
 		"rate_limited": "too many exports for this member",
@@ -746,20 +751,16 @@ func TestSandboxFailuresWithTransientCodesNeverAdviseOrWithdraw(t *testing.T) {
 		e.mcp.Tools = append(e.mcp.Tools, fakemcp.Tool{Name: "document_export", InputSchema: `{"type":"object"}`,
 			Handle:     func(map[string]any) (string, bool) { return text, true },
 			Structured: func(map[string]any) any { return map[string]any{"errorCode": code} }, StructuredOnError: true})
-		var i atomic.Int64
-		e.model.Script = func(msgs []fakemodel.Message, tools []string) fakemodel.Turn {
-			if i.Add(1) <= 12 {
-				return fakemodel.Turn{ToolCalls: []fakemodel.Call{{Name: "document_export", Args: `{}`}}}
-			}
-			return fakemodel.Turn{Text: "done"}
-		}
+		callWhileOffered(e, "document_export", nil, func(int) string { return `{}` })
 		m := newMem(loopDef("document_export"), user("go"), run.Input{})
 		runLoop(t, e, m)
-		if ev := loopEvents(m); len(ev) != 0 {
-			t.Errorf("%s: %v", code, ev)
+		for _, x := range loopEvents(m) {
+			if x["class"] != "transient" {
+				t.Errorf("%s: %v", code, x)
+			}
 		}
 		for _, msg := range toolText(m) {
-			if msg.Host == nil || msg.Host.Signal != "ignored" || msg.Host.Advice != "" {
+			if msg.Host == nil || msg.Host.Signal != "transient:"+code {
 				t.Fatalf("%s: %+v", code, msg)
 			}
 		}
@@ -990,7 +991,7 @@ func TestNestedMemberTextIsChecked(t *testing.T) {
 	m := newMem(loopDef("report"), user("go"), run.Input{})
 	m.rc.BlockedPatterns = []string{"TENANTBAN"}
 	runLoop(t, e, m)
-	if len(e.mcp.Calls()) != 1 {
+	if len(e.mcp.Calls()) != 0 {
 		t.Fatalf("calls %d", len(e.mcp.Calls()))
 	}
 }
@@ -999,22 +1000,19 @@ func TestNestedMemberTextIsChecked(t *testing.T) {
 func TestTheLastToolWithdrawnStillLeavesTheDefinitionsInTheRequest(t *testing.T) {
 	e := setup(t)
 	loopTools(e, new(atomic.Int64))
-	var offered []string
 	n := 0
 	e.model.Script = func(msgs []fakemodel.Message, tools []string) fakemodel.Turn {
-		offered = append(offered, strings.Join(tools, ","))
-		if n++; n <= 5 {
-			return fakemodel.Turn{ToolCalls: []fakemodel.Call{{Name: "flaky", Args: `{"n":1}`}}}
-		}
-		if n == 6 { // the model calls it anyway: refused as withdrawn, not counted
+		if n++; n <= 6 { // the model calls it anyway at step 6: refused as withdrawn, not counted
 			return fakemodel.Turn{ToolCalls: []fakemodel.Call{{Name: "flaky", Args: `{"n":1}`}}}
 		}
 		return fakemodel.Turn{Text: "done"}
 	}
 	m := newMem(loopDef("flaky"), user("go"), run.Input{})
 	runLoop(t, e, m)
-	if last := offered[len(offered)-1]; last == "" {
-		t.Fatalf("an empty tool list after the tool blocks: %v", offered)
+	bodies := e.model.Bodies()
+	last := bodies[len(bodies)-1]
+	if !strings.Contains(last, `"tools"`) || !strings.Contains(last, `"tool_choice":"none"`) {
+		t.Fatalf("the definitions or tool_choice none are missing: %s", last)
 	}
 	if len(e.mcp.Calls()) != 5 || m.status != run.StatusCompleted {
 		t.Fatalf("calls %d %s", len(e.mcp.Calls()), m.status)

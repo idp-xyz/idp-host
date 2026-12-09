@@ -75,6 +75,9 @@ func (p *Provider) idle() time.Duration {
 // Name implements model.Provider.
 func (p *Provider) Name() string { return p.cfg.Name }
 
+// CanForbidTools says the adapter maps model.Request.ToolChoiceNone to the provider (D165).
+func (p *Provider) CanForbidTools() bool { return true }
+
 type block map[string]any
 
 type wireMessage struct {
@@ -155,6 +158,9 @@ func (p *Provider) body(req model.Request) (map[string]any, error) {
 			tools = append(tools, map[string]any{"name": t.Name, "description": t.Description, "input_schema": params})
 		}
 		b["tools"] = tools
+		if req.ToolChoiceNone {
+			b["tool_choice"] = map[string]any{"type": "none"} // D165
+		}
 	}
 	if req.Temperature != nil {
 		b["temperature"] = *req.Temperature

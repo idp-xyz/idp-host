@@ -38,6 +38,9 @@ type Tool struct {
 	// Refuse, when it returns a reason, answers like the gateway does for arguments that fail the pinned schema:
 	// -32602 "Invalid arguments for tool <name>" with data.reason.
 	Refuse func(args map[string]any) string
+	// Fail, when it returns a status other than 0, answers like idp-mcp does for an upstream that is down: a JSON-RPC error with that HTTP status
+	// (502, 503, 504 with code -32603) and the message.
+	Fail func(args map[string]any) (status, code int, message string)
 	// Delay holds every answer of the tool back this long, and DelayFor (when set, instead) as long as it says for the
 	// arguments: the call is recorded as started when it arrives and as ended when the answer is written, so that a test can
 	// tell which calls ran at the same time (Call.Start, Call.End, MaxInFlight).
@@ -251,6 +254,12 @@ func (s *Server) Handler() http.Handler {
 				}
 			}
 			for _, t := range s.Tools {
+				if t.Name == name && t.Fail != nil {
+					if status, code, msg := t.Fail(args); status != 0 {
+						s.write(w, req.ID, nil, map[string]any{"code": code, "message": msg}, status)
+						return
+					}
+				}
 				if t.Name == name && t.Refuse != nil {
 					if reason := t.Refuse(args); reason != "" {
 						s.write(w, req.ID, nil, map[string]any{"code": -32602, "message": "Invalid arguments for tool " + name, "data": map[string]string{"reason": reason}}, 200)

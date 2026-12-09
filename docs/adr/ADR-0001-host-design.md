@@ -2448,3 +2448,43 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | 参数规范化一致 | 不规范化 | TestTheKeyIsStableAndReadsNoWordsAsSignals |
 | 子运行的撤下文字 | 总用根运行的 | TestAWithdrawnToolInASubagentRunSaysWhereTheFileIs |
 | 撤下之后的拒绝不计数 | `answerDenied` 总是给信号 | **没有变红**：`observe` 对已撤下的工具本来就直接返回（同一条保证有两道），不算守卫 |
+
+### 再复核（D164–D170；决策人委托维护方决定，2026-12-08）
+
+对 3ca59aa 的再复核确认 M1 与 S1–S4 已修，剩下以下几项。先写测试、跑红，再实现，最后做移除行。
+
+| # | 决定 | 依据 |
+|---|---|---|
+| D164 | **不计入的失败也有界。** 暂时性的结果（信号 `transient:<原因>`：网关的 5xx/429/-32029、HOST 自己的工具超时、连不上或被中断的连接、结构化 `errorCode` 为 `capacity`、`rate_limited`、`busy`）不算失败，但按工具连续计数：第 3 次附提示"这个工具暂时不可用，稍后再试或换个办法"，第 8 次撤下这个工具（`tool.loop`，`class: transient`，`code` 是原因，`action: withdraw`）。同一工具的成功或计入的失败使连续数归零；同一步内同一工具只计一次。**代码要精确：** 只有 `capacity`、`rate_limited`、`busy` 是暂时性的；沙箱的 `owner_quota` 与 `render_timeout` 计入；工具自己说的 `timeout` 不再是暂时性的（只有 HOST 自己的 `ToolTimeout` 是）。传输错误（`gateway unreachable … connection refused`、`gateway response: unexpected EOF`）与 5xx 同样处理，不再是 `transport` 类的失败 | 之前一个池一直满、或网关一直 502，模型会循环到步数上限 |
+| D165 | **所有工具都被撤下时，发送 `tool_choice: none`。** 定义照发（历史里有工具块），请求带 `ToolChoiceNone`，适配器映射：OpenAI 兼容 `"tool_choice":"none"`，Anthropic `{"type":"none"}`，Gemini `toolConfig.functionCallingConfig.mode: NONE`。表达不了的适配器（harness-worker，不实现 `model.ToolForbidder`）：模型仍然调用已撤下的工具时，连续 3 次被拒的调用后结束运行——这个运行里模型说过的最后一段话就是回答（作为一条新的助手消息写下，运行完成），没有说过话则 `TOOL_LOOP` 失败（新的失败码，`failureCode` 是自由字符串，契约不变）。对已撤下工具的拒绝不计数，并以信号 `withdrawn` 存下，重建时连续数从存下的消息里算 | D159 只保证"不发空表"，一个不看拒绝文字的模型会循环到步数上限（复核重现：20 步，5 次网关调用，15 次被拒，FAILED） |
+| D166 | **成员文字的规整改为按行。** 每行先去掉容器标记（引用 `>`——有无空格、嵌套 `> >`、列表、编号、标题，反复去掉）与行首行尾的空白，再把各行连起来（不加空格，对应中日韩字符间的软换行；以及加空格）。HTML 标签按三种方式去掉并各检查：md2pdf 认得的标签名（单行内）、任何标签（单行内）、任何标签（跨行）——渲染器把什么当标签是我们无从得知的，多检查只会多拒，不会漏。强调、行内代码、链接写法还原成文字，注释去掉。复核的重现（行尾空格、下一行行首空格、无空格的 `>`、`> >`、列表续行、跨行的 `<y … z>`）都被拒。**剩余风险：** 渲染器总可能与这里的规整不同；真正的做法是**两阶段导出**：沙箱先渲染，HOST 在交付之前对 md2pdf 渲染出的纯文本再做一次禁用模式检查，作为路线图提议（路线图在上一级仓库，本仓库不改） | 复核 3 |
+| D167 | **服务端的 `errorCode` 要先验证。** 小写之后必须匹配 `^[a-z0-9_.-]{1,64}$` 才当作代码；否则当作没有，用文字的哈希。所以错误里带名字与数字的"代码"不会进入 `host.signal` 或 `tool.loop` | 事件与信号不带错误文字（D154） |
+| D168 | **错误里来自上游的那一部分也包在 `<untrusted source="tool_error">` 里。** 信号类别为 `rpc`、`http` 或 `transient` 且消息没有正文时，读到的是 `error: <包装后的上游文字>`；HOST 的提示仍在包装之后（D157）。上游错误里伪造的 `[HOST] …` 在包装之内，真的在包装之外 | 复核 5 |
+| D169 | **发给任何提供商之前清掉 `host`。** `guardedMessages` 在返回前清掉所有消息的注记；harness-worker 适配器本来整条序列化 `agui.Message`，自己也清一次 | 复核 6 |
+| D170 | **成员文字的检查不走 Schema 的结构，失败即关闭。** 工具的输入 Schema 里只要在任何位置出现 `idp-member-text`（`anyOf`、`$ref`、`additionalProperties`、`prefixItems` 都不必去走），这个工具的调用里的**每一个字符串值**都按原文与渲染后的样子检查。**这取代了 D150 里"别的属性里同样的文字不受影响"**：同一个 `document_export` 的标题等属性现在也过护栏 | 复核 6 |
+
+**这次先跑红的测试：** TestATransientFailureThatNeverEndsIsBounded、TestTransportErrorsAreTransient、TestAModelThatKeepsCallingWithdrawnToolsAnswersOnceItMayCallNone、TestAnAdapterThatCannotForbidToolsEndsTheRunAfterThreeDeniedCalls、TestMemberTextBypassesOfTheRenderer、TestAnErrorCodeThatIsNotACodeIsHashed、TestAForgedAdviceInAnUpstreamErrorIsInsideTheWrapperAndTheRealOneIsNot、TestMemberTextFailsClosedWhateverTheShapeOfTheSchema，三个适配器的 TestGoldenToolChoiceNone，harness-worker 的 TestTheHostsNoteIsNotSentToTheWorker；已有测试随之改动：TestGatewayAnswers…、TestTheSandboxs…、TestSandboxFailures…（暂时性的不再是 `ignored`）、TestTextForTheMember… 与 TestNestedMemberTextIsChecked（别的属性里的同样文字现在被拒）、TestTheLastToolWithdrawn…（断言请求带 `tool_choice none`）。TestOwnerQuotaAndRenderTimeoutCount 与 TestAnyOtherOutcomeEndsATransientStreak 在实现之前就是绿的（钉住的是已有行为与实现后的边界），它们在移除行里变红。替身：fakemodel 在 `tool_choice: none`（三种线格式）时告诉脚本没有工具可调；fakemcp 的 `Tool.Fail` 返回带 HTTP 状态的 JSON-RPC 错误（idp-mcp 的 502/503/504 形态）。
+
+**移除行（D164–D170）——每一行都跑过：拿掉控制，指定的测试变红，再恢复。**
+
+| 行为 | 移除 | 测试（变红的） |
+|---|---|---|
+| 连续第 3 次附提示 | 去掉 | TestATransientFailureThatNeverEndsIsBounded |
+| 连续第 8 次撤下 | 去掉 | TestATransientFailureThatNeverEndsIsBounded |
+| 其他结果使连续数归零 | 不归零 | TestAnyOtherOutcomeEndsATransientStreak |
+| 工具的 `timeout` 不是暂时性的 | 放进集合 | TestTheSandboxsStructuredCodesAreReadAndTransientOnesNeverCounted |
+| `owner_quota` 计入 | 放进集合 | TestOwnerQuotaAndRenderTimeoutCount、TestTheSandboxs… |
+| 传输错误是暂时性的 | 仍是 `transport` | TestTransportErrorsAreTransient |
+| OpenAI 兼容的 `tool_choice: none` | 去掉 | TestGoldenToolChoiceNone（openai） |
+| Anthropic 的 `tool_choice` | 去掉 | TestGoldenToolChoiceNone（anthropic） |
+| Gemini 的 `toolConfig` | 去掉 | TestGoldenToolChoiceNone（gemini） |
+| HOST 在全部撤下时要求 none | 不设 `ToolChoiceNone` | TestAModelThatKeepsCalling…、TestTheLastToolWithdrawn… |
+| 3 次被拒之后结束运行 | 去掉 | TestAnAdapterThatCannotForbidToolsEndsTheRunAfterThreeDeniedCalls |
+| 每行去掉首尾空白 | 去掉 | TestMemberTextBypassesOfTheRenderer |
+| 去掉容器标记 | 去掉 | TestMemberTextBypassesOfTheRenderer |
+| 跨行的任意标签 | 去掉 | TestMemberTextBypassesOfTheRenderer |
+| `errorCode` 的格式验证 | 去掉 | TestAnErrorCodeThatIsNotACodeIsHashed |
+| 上游错误的包装 | 去掉 | TestAForgedAdviceInAnUpstreamError… |
+| 发给提供商前清掉 `host`（harness） | 去掉 | TestAnAdapterThatCannotForbidTools…（提供商收到了注记） |
+| 发给 worker 前清掉 `host` | 去掉 | TestTheHostsNoteIsNotSentToTheWorker |
+| 成员文字检查每一个字符串 | 不进对象 | TestMemberTextFailsClosedWhateverTheShapeOfTheSchema |

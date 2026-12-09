@@ -138,3 +138,39 @@ func TestReferencePythonWorker(t *testing.T) {
 		t.Fatalf("%v %+v %q", err, resp, text.String())
 	}
 }
+
+// D169: the worker is sent the thread as the harness holds it; the HOST's notes on a message are not part of it
+func TestTheHostsNoteIsNotSentToTheWorker(t *testing.T) {
+	var raw []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b := new(strings.Builder)
+		buf := make([]byte, 4096)
+		for {
+			n, err := r.Body.Read(buf)
+			b.Write(buf[:n])
+			if err != nil {
+				break
+			}
+		}
+		raw = []byte(b.String())
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"type\":\"text\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"done\",\"stopReason\":\"stop\"}\n\n"))
+	}))
+	defer srv.Close()
+	hc, _ := model.NewHTTPClient(5*time.Second, "")
+	p, err := New(Config{Name: "w", Endpoint: srv.URL, APIKey: "k", HTTP: hc, NewMessageID: func() string { return "m1" }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = p.Complete(context.Background(), model.Request{Model: "m", Messages: []agui.Message{{ID: "u1", Role: agui.RoleUser, Content: "hi"},
+		{ID: "a", Role: agui.RoleAssistant, ToolCalls: []agui.ToolCall{{ID: "c1", Type: "function", Function: agui.FunctionCall{Name: "x", Arguments: `{}`}}}},
+		{ID: "t", Role: agui.RoleTool, ToolCallID: "c1", Content: "r", Host: &agui.HostMeta{Run: "RUNMARK", Signal: "SIGMARK", Advice: "ADVMARK"}}}}, func(model.Delta) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []string{"RUNMARK", "SIGMARK", "ADVMARK", `"host"`} {
+		if strings.Contains(string(raw), w) {
+			t.Errorf("%s in %s", w, raw)
+		}
+	}
+}

@@ -117,7 +117,7 @@ func (p *Provider) Complete(ctx context.Context, req model.Request, onDelta func
 	for _, t := range req.Tools {
 		tools = append(tools, wireTool{Name: t.Name, Description: t.Description, Parameters: t.Parameters})
 	}
-	msgs := req.Messages
+	msgs := agui.WithoutHost(req.Messages) // D169: the worker is sent the thread, not the HOST's notes on it
 	if msgs == nil {
 		msgs = []agui.Message{}
 	}

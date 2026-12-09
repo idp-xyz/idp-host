@@ -288,7 +288,8 @@ type turn struct {
 	outSchema    map[string]json.RawMessage           // the outputSchema each outward tool listed, pinned for the turn (D71)
 	lg           *loopGuard                           // the failures of the run's tools, rebuilt from the stored thread (D152)
 	openWorld    map[string]bool                      // gateway tool -> the gateway lists it with openWorldHint true
-	memberText   map[string]map[string]any            // gateway tool -> its input schema, when a property of it takes text for the member (D150)
+	memberText   map[string]bool                      // gateway tool -> its input schema names idp-member-text somewhere: every string of a call of it is checked (D150, D170)
+	forbids      *bool                                // the provider of the last model call can be told to call no tool (D165); nil before the first call
 }
 
 // ctxLock is a mutex whose wait ends with a context: a call that is cancelled or past its deadline does not stay queued behind a renewal that
@@ -361,7 +362,7 @@ func (h *Harness) Run(ctx context.Context, c *run.Claim) (err error) {
 		// D35: a run claimed after its deadline does nothing more, not even a call its owner confirmed
 		return h.fail(ctx, c, run.FailTimeout, timeoutMessage)
 	}
-	t = &turn{h: h, ctx: ctx, claim: c, rc: rc, def: rc.Release.Effective(), messages: rc.Messages, stop: run.StopChan(ctx), frontend: map[string]bool{}, visible: map[string]bool{}, external: map[string]bool{}, marked: map[string]bool{}, gatewayExt: map[string]bool{}, repeatable: map[string]bool{}, readOnly: map[string]bool{}, openWorld: map[string]bool{}, memberText: map[string]map[string]any{},
+	t = &turn{h: h, ctx: ctx, claim: c, rc: rc, def: rc.Release.Effective(), messages: rc.Messages, stop: run.StopChan(ctx), frontend: map[string]bool{}, visible: map[string]bool{}, external: map[string]bool{}, marked: map[string]bool{}, gatewayExt: map[string]bool{}, repeatable: map[string]bool{}, readOnly: map[string]bool{}, openWorld: map[string]bool{}, memberText: map[string]bool{},
 		subagents: map[string]agent.EmbeddedSubagent{}, resources: rc.Release.OnDemandResources()}
 	if t.def.NoTools() {
 		// D132: an agent whose answer is structured output, or that thinks (an effort other than off), gets no tool by any path: no gateway tool, no frontend tool, no knowledge tool, no
@@ -749,8 +750,8 @@ func (t *turn) prepareTools() error {
 			if tool.Annotations.OpenWorldHint {
 				t.openWorld[tool.Name] = true
 			}
-			if sc := memberTextSchema(tool.InputSchema); sc != nil {
-				t.memberText[tool.Name] = sc
+			if memberTextTool(tool.InputSchema) {
+				t.memberText[tool.Name] = true
 			}
 			if tool.Annotations.ReadOnlyHint {
 				t.readOnly[tool.Name] = true // D53: only the gateway's read-only statement, not idempotent
@@ -1892,6 +1893,9 @@ func (t *turn) loop() error {
 		if rest != "" {
 			return nil
 		}
+		if t.loopDeadEnd() {
+			return t.endToolLoop()
+		}
 	}
 }
 
@@ -2110,7 +2114,10 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 			s := &streamer{t: t, msgID: msgID, last: h.Now(), cancel: cancel, out: t.output, strict: t.def.Guards.Output.Strict || t.def.Output != nil, structured: t.def.Output != nil}
 			start := h.Now()
 			watch := model.NewStopwatch(h.Now) // D54: the adapter says when the request was sent and when the first output came
-			resp, err := p.Complete(mctx, model.Request{Model: ref.Model, Instructions: t.def.Instructions, Messages: msgs, Tools: tools,
+			f, ok := p.(model.ToolForbidder)
+			can := ok && f.CanForbidTools()
+			t.forbids = &can
+			resp, err := p.Complete(mctx, model.Request{Model: ref.Model, Instructions: t.def.Instructions, Messages: msgs, Tools: tools, ToolChoiceNone: t.forbidAll(),
 				Temperature: temperature, PresencePenalty: presence, MaxOutputTokens: lim.tokens, Effort: t.def.Model.Effort, Output: t.structuredRequest(), Watch: watch}, s.delta)
 			cancel()
 			h.hook("model-call")
@@ -2824,6 +2831,10 @@ func (t *turn) guardedMessages() ([]agui.Message, error) {
 		} else {
 			m.Content = body
 		}
+		if m.Role == agui.RoleTool && m.Content == "" && m.Error != "" && upstreamError(m.Host) {
+			// D168: the words of an error that came from the gateway or the tool's service are theirs: untrusted, like a result
+			m.Content = "error: " + guard.Wrap("tool_error", m.Error)
+		}
 		if m.Role == agui.RoleTool && m.Host != nil && m.Host.Advice != "" {
 			// D157: the HOST's advice is read after the result and outside what is untrusted, so that no result can write it
 			if m.Content == "" && m.Error != "" {
@@ -2858,7 +2869,7 @@ func (t *turn) guardedMessages() ([]agui.Message, error) {
 			return nil, err
 		}
 	}
-	return msgs, nil
+	return agui.WithoutHost(msgs), nil // D169: the HOST's notes on the thread's messages are not the provider's
 }
 
 // ensureLimits resolves the thresholds for a turn that was built without them.

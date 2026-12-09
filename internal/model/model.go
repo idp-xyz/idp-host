@@ -44,10 +44,13 @@ type ToolSpec struct {
 
 // Request is one model call.
 type Request struct {
-	Model           string
-	Instructions    string // system prompt
-	Messages        []agui.Message
-	Tools           []ToolSpec
+	Model        string
+	Instructions string // system prompt
+	Messages     []agui.Message
+	Tools        []ToolSpec
+	// ToolChoiceNone says the model may not call a tool this step: the definitions stay (the thread holds tool blocks) and the adapter maps this to the
+	// provider's "none" (D165). An adapter that cannot express it leaves it out; it does not implement CanForbidTools.
+	ToolChoiceNone  bool
 	Temperature     *float64
 	MaxOutputTokens int
 	// PresencePenalty, when set, is sent where the provider documents the field (OpenAI-compatible presence_penalty); the
@@ -136,6 +139,9 @@ type Response struct {
 	Usage      Usage
 	Reasoning  string
 }
+
+// ToolForbidder is implemented by a provider whose adapter maps Request.ToolChoiceNone (D165); the harness-worker adapter cannot.
+type ToolForbidder interface{ CanForbidTools() bool }
 
 // Provider completes requests. Implementations must be safe for concurrent use.
 type Provider interface {

@@ -42,8 +42,18 @@ const (
 	refusalWithdrawnSub = refusalWithdrawn + " 如果有文件，在回答里写明工作区号和文件路径。 (If there is a file, state the workspace id and the file path in your answer.)"
 )
 
-// transientCodes are the structured errorCodes of a tool that say "later, not different": never counted.
-var transientCodes = map[string]bool{"capacity": true, "rate_limited": true, "busy": true, "timeout": true}
+// transientCodes are the structured errorCodes of a tool that say "later, not different": not counted as failures, but bounded as a streak (D164).
+// owner_quota and render_timeout are about the member's request and count; the HOST's own tool timeout is transient, a tool's "timeout" is not.
+var transientCodes = map[string]bool{"capacity": true, "rate_limited": true, "busy": true}
+
+// errorCodeRE is what a server's errorCode must look like to be taken as a code (D167); anything else is only text, and is hashed.
+var errorCodeRE = regexp.MustCompile(`^[a-z0-9_.-]{1,64}$`)
+
+const (
+	transientAdviseAt   = 3 // transient outcomes of a tool in a row that get the advice
+	transientWithdrawAt = 8 // ... and the ones that withdraw it
+	withdrawnDeniedEnd  = 3 // denied calls of withdrawn tools in a row that end a run whose provider cannot be told to call none
+)
 
 // loopGuard counts the failures of the run's tools. It holds no state that the stored thread does not: see turn.loopRebuild.
 type loopGuard struct {
@@ -52,16 +62,20 @@ type loopGuard struct {
 	types     map[string]int  // failures of one (class, code) of an open-world tool, once per step
 	withdrawn map[string]bool // the tools the run no longer offers
 	seen      map[string]bool // what was already counted in a step (step id + key)
+	streak    map[string]int  // transient outcomes of a tool in a row (D164)
+	denied    int             // calls of withdrawn tools refused in a row (D165)
 }
 
 func newLoopGuard() *loopGuard {
-	return &loopGuard{counts: map[string]int{}, total: map[string]int{}, types: map[string]int{}, withdrawn: map[string]bool{}, seen: map[string]bool{}}
+	return &loopGuard{counts: map[string]int{}, total: map[string]int{}, types: map[string]int{}, withdrawn: map[string]bool{}, seen: map[string]bool{}, streak: map[string]int{}}
 }
 
 const (
 	loopIgnored = iota // not a success and not a failure that counts
 	loopSuccess
 	loopFailure
+	loopTransient // a failure that is not the model's to fix (the gateway is down, the pool is full): not counted as one, bounded as a streak
+	loopRefused   // a call of a tool that was withdrawn
 )
 
 // loopFail is the identity of a failure: the tool, the class of the error and its code.
@@ -155,28 +169,29 @@ func hostCode(text, args string) string {
 }
 
 // signalForError is how a call that failed without an answer from the tool is told apart: by the structure of the error and never by its
-// words. It returns "ignored" for what is transient, and class:code for what counts. timedOut says the HOST's own tool timeout ended it.
+// words. What is transient (the gateway's 5xx and 429, -32029, the HOST's own tool timeout, a connection that did not hold) is "transient:<why>";
+// the rest is class:code. timedOut says the HOST's own tool timeout ended the call.
 func signalForError(err error, timedOut bool) string {
 	var rpc *mcpclient.RPCError
 	var he *mcpclient.HTTPError
 	switch {
 	case errors.As(err, &rpc):
 		if rpc.Code == -32029 || rpc.HTTPStatus == 429 || rpc.HTTPStatus >= 500 { // idp-mcp answers its 5xx as JSON-RPC errors that carry the status
-			return "ignored"
+			return "transient:rpc"
 		}
 		return "rpc:" + strconv.Itoa(rpc.Code)
 	case errors.As(err, &he):
 		if he.Status == 429 || he.Status >= 500 {
-			return "ignored"
+			return "transient:http"
 		}
 		return "http:" + strconv.Itoa(he.Status)
 	case timedOut || errors.Is(err, context.DeadlineExceeded):
-		return "ignored" // ToolTimeout
+		return "transient:timeout" // ToolTimeout
 	}
-	return "transport"
+	return "transient:transport" // unreachable, a reset or short answer: the same as a 5xx
 }
 
-// signalForResult is the signal of a result the tool itself reported as an error: its structured errorCode, when it has one.
+// signalForResult is the signal of a result the tool itself reported as an error: its structured errorCode, when it has one and it is a code.
 func signalForResult(res *mcpclient.CallResult) string {
 	var s struct {
 		ErrorCode string `json:"errorCode"`
@@ -184,12 +199,12 @@ func signalForResult(res *mcpclient.CallResult) string {
 	if res != nil && len(res.StructuredContent) > 0 {
 		_ = json.Unmarshal(res.StructuredContent, &s)
 	}
-	code := strings.TrimSpace(s.ErrorCode)
+	code := strings.ToLower(strings.TrimSpace(s.ErrorCode))
 	switch {
-	case code == "":
-		return "tool"
-	case transientCodes[strings.ToLower(code)]:
-		return "ignored"
+	case !errorCodeRE.MatchString(code):
+		return "tool" // no code, or not one: the text is hashed (D167)
+	case transientCodes[code]:
+		return "transient:" + code
 	}
 	return "tool:" + code
 }
@@ -203,6 +218,10 @@ func loopOutcome(tool string, openWorld bool, args, content, errText, signal str
 	}
 	class, code, _ := strings.Cut(signal, ":")
 	switch class {
+	case "transient":
+		return loopTransient, loopFail{tool: tool, class: "transient", code: code}
+	case "withdrawn":
+		return loopRefused, loopFail{tool: tool}
 	case "rpc":
 		if code == "-32602" {
 			code += ":" + shortHash(normalise(errText, args)) // told apart by its reason
@@ -212,8 +231,6 @@ func loopOutcome(tool string, openWorld bool, args, content, errText, signal str
 		if code == "" {
 			code = shortHash(normalise(content, args))
 		}
-	case "transport":
-		code = shortHash(normalise(errText, args))
 	case "host":
 	default: // "ignored", and a message the HOST did not annotate
 		return loopIgnored, loopFail{}
@@ -228,7 +245,34 @@ func loopOutcome(tool string, openWorld bool, args, content, errText, signal str
 // observe takes one result into the counts. stepID is the assistant message of the call: one step counts a key once, so that a parallel group
 // of the same call counts once. It returns the action the count calls for ("", advise or withdraw) and the number it counted.
 func (g *loopGuard) observe(stepID string, kind int, tool string, f loopFail) (action string, count int) {
+	if kind == loopSuccess || kind == loopFailure || kind == loopTransient {
+		g.denied = 0
+	}
+	if kind == loopSuccess || kind == loopFailure {
+		delete(g.streak, tool) // any other outcome of the tool ends a transient streak
+	}
 	switch kind {
+	case loopRefused:
+		g.denied++
+		return "", 0
+	case loopTransient:
+		if g.withdrawn[tool] {
+			return "", 0
+		}
+		sk := stepID + "\x03" + tool // a parallel group of the same tool counts once
+		if g.seen[sk] {
+			return "", 0
+		}
+		g.seen[sk] = true
+		g.streak[tool]++
+		switch n := g.streak[tool]; {
+		case n >= transientWithdrawAt:
+			g.withdrawn[tool] = true
+			return "withdraw", n
+		case n == transientAdviseAt:
+			return "advise", n
+		}
+		return "", 0
 	case loopSuccess:
 		prefix := tool + "\x00"
 		for _, m := range []map[string]int{g.counts, g.types} {
@@ -279,10 +323,16 @@ func (g *loopGuard) observe(stepID string, kind int, tool string, f loopFail) (a
 }
 
 // loopAdvice is what the model reads, outside the untrusted result, when a threshold is reached.
-func loopAdvice(subagent bool, action string, n int) string {
+func loopAdvice(subagent bool, action string, n int, class string) string {
 	var b strings.Builder
 	b.WriteString("[HOST] ")
-	if action == "withdraw" {
+	if class == "transient" {
+		if action == "withdraw" {
+			fmt.Fprintf(&b, "这个工具连续 %d 次暂时不可用，已从本次运行撤下，不再提供。(This tool was unavailable %d times in a row and is withdrawn for the rest of this run.) ", n, n)
+		} else {
+			fmt.Fprintf(&b, "这个工具暂时不可用，稍后再试或换个办法。(This tool is temporarily unavailable, %d times in a row: try later, or another way.) ", n)
+		}
+	} else if action == "withdraw" {
 		fmt.Fprintf(&b, "这个工具已失败 %d 次，已从本次运行撤下，不再提供。(This tool has failed %d times and is withdrawn for the rest of this run.) ", n, n)
 	} else {
 		fmt.Fprintf(&b, "这个调用已用同样的方式失败 %d 次。不要再换参数重试。(This call has failed the same way %d times; do not retry it with other arguments.) ", n, n)
@@ -344,11 +394,14 @@ func (t *turn) loopObserve(tc run.ToolCall, o *callOutcome) []agui.Event {
 		errText = ""
 	}
 	kind, f := loopOutcome(tc.Tool, t.openWorldTool(tc.Tool), canonArgs(tc.Arguments), o.result, errText, o.signal)
+	if t.lg.isWithdrawn(tc.Tool) && kind != loopRefused {
+		kind = loopIgnored
+	}
 	action, n := t.lg.observe(tc.MessageID, kind, tc.Tool, f)
 	if action == "" {
 		return nil
 	}
-	o.advice = loopAdvice(t.subagentRun(), action, n)
+	o.advice = loopAdvice(t.subagentRun(), action, n, f.class)
 	return []agui.Event{agui.Custom(agui.CustomToolLoop, map[string]any{"tool": tc.Tool, "class": f.class, "code": f.code, "count": n, "action": action})}
 }
 
@@ -361,7 +414,9 @@ func (t *turn) hostRefusal(tc run.ToolCall, text string) callOutcome {
 // withdrawn tool does not.
 func (t *turn) answerDenied(tc run.ToolCall, reason string) error {
 	o := callOutcome{state: run.CallDenied, errText: reason}
-	if reason != refusalWithdrawn && reason != refusalWithdrawnSub {
+	if reason == refusalWithdrawn || reason == refusalWithdrawnSub {
+		o.signal = "withdrawn"
+	} else {
 		o.signal = "host:" + hostCode(reason, tc.Arguments)
 	}
 	events := t.loopObserve(tc, &o)
@@ -379,73 +434,70 @@ func (g *loopGuard) withdrawnTools() map[string]bool {
 
 // ---- text meant for the member (design 6.3)
 
-// memberTextSchema returns the tool's input schema when some property of it, at any depth, takes text for the member.
-func memberTextSchema(schema json.RawMessage) map[string]any {
-	if !strings.Contains(string(schema), formatMemberText) {
-		return nil
-	}
-	var s map[string]any
-	if json.Unmarshal(schema, &s) != nil {
-		return nil
-	}
-	return s
+// memberTextTool reports whether the tool's input schema names the format anywhere, at any depth and under any keyword. Then every string of
+// a call of it is checked (D170): the schema is not walked, so $ref, anyOf, oneOf, allOf, additionalProperties and prefixItems cannot hide one.
+func memberTextTool(schema json.RawMessage) bool {
+	return strings.Contains(string(schema), formatMemberText)
 }
 
-// memberTexts collects the values of the properties the schema marks as text for the member, in properties and in array items at any depth.
-func memberTexts(schema map[string]any, v any, out *[]string) {
-	if f, _ := schema["format"].(string); f == formatMemberText {
-		if s, ok := v.(string); ok {
-			*out = append(*out, s)
-		} else if raw, err := json.Marshal(v); err == nil {
-			*out = append(*out, string(raw))
-		}
-		return
-	}
+// allStrings collects every string value of a JSON value, at any depth.
+func allStrings(v any, out *[]string) {
 	switch x := v.(type) {
-	case map[string]any:
-		props, _ := schema["properties"].(map[string]any)
-		for name, sub := range props {
-			if val, ok := x[name]; ok {
-				if sm, ok := sub.(map[string]any); ok {
-					memberTexts(sm, val, out)
-				}
-			}
-		}
+	case string:
+		*out = append(*out, x)
 	case []any:
-		if items, ok := schema["items"].(map[string]any); ok {
-			for _, e := range x {
-				memberTexts(items, e, out)
-			}
+		for _, e := range x {
+			allStrings(e, out)
+		}
+	case map[string]any:
+		for _, e := range x {
+			allStrings(e, out)
 		}
 	}
 }
+
+// mdTags are the tags md2pdf drops and keeps the text of; a tag of another name is text to it. Tags are only taken within one line.
+const mdTags = `a|abbr|b|big|blockquote|br|caption|center|cite|code|dd|del|details|div|dl|dt|em|font|h[1-6]|hr|i|img|ins|kbd|li|mark|ol|p|pre|q|s|samp|small|span|strike|strong|sub|summary|sup|table|tbody|td|tfoot|th|thead|tr|tt|u|ul|var`
 
 var (
-	htmlCommentRE = regexp.MustCompile(`(?s)<!--.*?-->`)
-	htmlTagRE     = regexp.MustCompile(`(?s)</?[A-Za-z!][^>]*>`)
-	mdLinkRE      = regexp.MustCompile(`!?\[([^\]]*)\]\([^)]*\)`)
-	mdLeadRE      = regexp.MustCompile(`(?m)^[ \t]{0,3}(?:#{1,6}|>|[-+*]|[0-9]+\.)[ \t]+`)
-	mdMarksRE     = regexp.MustCompile("[*_~`]+")
+	htmlCommentRE  = regexp.MustCompile(`(?s)<!--.*?-->`)
+	htmlKnownRE    = regexp.MustCompile(`(?i)</?(?:` + mdTags + `)\b[^>\n]*>`)
+	htmlAnyRE      = regexp.MustCompile(`</?[A-Za-z!][^>\n]*>`)
+	htmlAnyMultiRE = regexp.MustCompile(`(?s)</?[A-Za-z!][^>]*>`)
+	mdLinkRE       = regexp.MustCompile(`!?\[([^\]]*)\]\([^)]*\)`)
+	mdLeadRE       = regexp.MustCompile(`^(?:[ \t]*(?:>|[-+*][ \t]+|[0-9]+[.)][ \t]+|#{1,6}[ \t]+))+`)
+	mdMarksRE      = regexp.MustCompile("[*_~`]+")
 )
 
-// renderedForms are the forms of a Markdown text that the pattern check looks at besides the text itself: what a renderer shows of it. HTML
-// comments and tags are dropped, emphasis, code and link syntax reduced to its text, and the line breaks joined with and without a space (a
-// renderer joins a soft break between CJK characters without one). A renderer can always differ from this; see the ADR.
+// renderedForms are the forms of a Markdown text that the pattern check looks at besides the text itself: what a renderer shows of it. Comments
+// are dropped; tags are dropped in three ways (md2pdf's own tag names within a line, any tag within a line, any tag over lines), because what a
+// renderer takes for a tag is the thing we cannot know; emphasis, code and link syntax are reduced to their text; every line is stripped of its
+// container markers (quotes, lists, headings, repeatedly, with or without a space) and of the spaces at its ends; and the lines are joined with
+// and without a space (a renderer joins a soft break between CJK characters without one). A renderer can always differ from this; see the ADR.
 func renderedForms(s string) []string {
-	s = htmlCommentRE.ReplaceAllString(s, "")
-	s = htmlTagRE.ReplaceAllString(s, "")
-	s = mdLinkRE.ReplaceAllString(s, "$1")
-	s = mdLeadRE.ReplaceAllString(s, "")
-	s = mdMarksRE.ReplaceAllString(s, "")
 	s = strings.ReplaceAll(s, "\r\n", "\n")
-	return []string{strings.ReplaceAll(s, "\n", ""), spacesRE.ReplaceAllString(s, " ")}
+	s = htmlCommentRE.ReplaceAllString(s, "")
+	var out []string
+	for _, drop := range []func(string) string{
+		func(x string) string { return htmlKnownRE.ReplaceAllString(x, "") },
+		func(x string) string { return htmlAnyRE.ReplaceAllString(x, "") },
+		func(x string) string { return htmlAnyMultiRE.ReplaceAllString(x, "") },
+	} {
+		x := mdLinkRE.ReplaceAllString(drop(s), "$1")
+		lines := strings.Split(x, "\n")
+		for i, l := range lines {
+			l = mdLeadRE.ReplaceAllString(l, "")
+			lines[i] = strings.TrimSpace(mdMarksRE.ReplaceAllString(l, ""))
+		}
+		out = append(out, strings.Join(lines, ""), strings.Join(lines, " "))
+	}
+	return out
 }
 
 // memberTextRefusal checks the text of a call that is meant for the member against the blocked patterns (D28), as written and as rendered. A
-// hit refuses the call; the text is never changed.
+// hit refuses the call; the text is never changed. When the tool's schema names the format anywhere, every string of the call is checked.
 func (t *turn) memberTextRefusal(tc run.ToolCall) string {
-	schema := t.memberText[tc.Tool]
-	if schema == nil {
+	if !t.memberText[tc.Tool] {
 		return ""
 	}
 	var args any
@@ -453,7 +505,7 @@ func (t *turn) memberTextRefusal(tc run.ToolCall) string {
 		return ""
 	}
 	var texts []string
-	memberTexts(schema, args, &texts)
+	allStrings(args, &texts)
 	for _, text := range texts {
 		for _, form := range append([]string{text}, renderedForms(text)...) {
 			if t.output.Check(form) != "" {
@@ -505,4 +557,58 @@ func (t *turn) undelivered() bool {
 // mayOffer reports whether the run may be offered the tool: a tool that delivers a file is offered to a run that can deliver one only.
 func (t *turn) mayOffer(name string) bool {
 	return t.rc.Run.Input.Delivery || !t.delivers(name)
+}
+
+// upstreamError reports whether the words of a stored error came from the gateway or the tool's service (D168): the signal says where.
+func upstreamError(h *agui.HostMeta) bool {
+	if h == nil {
+		return false
+	}
+	class, _, _ := strings.Cut(h.Signal, ":")
+	return class == "rpc" || class == "http" || class == "transient"
+}
+
+// allWithdrawn reports whether every tool the run is offered has been withdrawn.
+func (t *turn) allWithdrawn() bool {
+	if len(t.tools) == 0 || t.lg == nil {
+		return false
+	}
+	for _, tool := range t.tools {
+		if !t.lg.isWithdrawn(tool.Name) {
+			return false
+		}
+	}
+	return true
+}
+
+// forbidAll reports whether this step tells the provider that no tool may be called (D165): all the definitions stay, because the thread holds
+// tool blocks, and none is offered to call.
+func (t *turn) forbidAll() bool { return !t.wrappingUp() && t.allWithdrawn() }
+
+// loopDeadEnd reports whether the run is stuck on withdrawn tools: its provider cannot be told to call none, and the model went on calling
+// them (D165).
+func (t *turn) loopDeadEnd() bool {
+	return t.lg != nil && t.lg.denied >= withdrawnDeniedEnd && t.forbidAll() && (t.forbids == nil || !*t.forbids)
+}
+
+// endToolLoop ends such a run: with the last thing the model said in it, when it said something, and otherwise as failed (TOOL_LOOP).
+func (t *turn) endToolLoop() error {
+	start := 0
+	for i, m := range t.messages {
+		if m.Role == agui.RoleUser {
+			start = i + 1
+		}
+	}
+	for i := len(t.messages) - 1; i >= start; i-- {
+		if m := t.messages[i]; m.Role == agui.RoleAssistant && strings.TrimSpace(m.Content) != "" {
+			msg := agui.Message{ID: t.h.NewMessageID(), Role: agui.RoleAssistant, Content: m.Content}
+			events := []agui.Event{agui.TextMessageStart(msg.ID, agui.RoleAssistant), agui.TextMessageContent(msg.ID, msg.Content), agui.TextMessageEnd(msg.ID)}
+			if err := t.h.Store.AppendMessages(t.ctx, t.claim, []agui.Message{msg}, events); err != nil {
+				return err
+			}
+			t.messages = append(t.messages, msg)
+			return t.complete()
+		}
+	}
+	return t.h.fail(t.ctx, t.claim, run.FailToolLoop, "the model kept calling tools that were withdrawn from the run")
 }

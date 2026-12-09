@@ -689,6 +689,11 @@ type geminiRequest struct {
 			Name string `json:"name"`
 		} `json:"functionDeclarations"`
 	} `json:"tools"`
+	ToolConfig *struct {
+		FunctionCallingConfig struct {
+			Mode string `json:"mode"`
+		} `json:"functionCallingConfig"`
+	} `json:"toolConfig"`
 }
 
 func (s *Server) gemini(w http.ResponseWriter, r *http.Request) {
@@ -747,6 +752,9 @@ func (s *Server) gemini(w http.ResponseWriter, r *http.Request) {
 		for _, d := range t.FunctionDeclarations {
 			tools = append(tools, d.Name)
 		}
+	}
+	if req.ToolConfig != nil && req.ToolConfig.FunctionCallingConfig.Mode == "NONE" {
+		tools = nil // like the real API: the model may not call a tool, and the script is told there is none to call
 	}
 	if len(msgs) == 0 {
 		writeJSON(w, 400, map[string]any{"error": map[string]any{"message": "no contents"}})
@@ -903,6 +911,7 @@ type oaiRequest struct {
 			Name string `json:"name"`
 		} `json:"function"`
 	} `json:"tools"`
+	ToolChoice    json.RawMessage `json:"tool_choice"`
 	StreamOptions *struct {
 		IncludeUsage bool `json:"include_usage"`
 	} `json:"stream_options"`
@@ -936,6 +945,9 @@ func (s *Server) openai(w http.ResponseWriter, r *http.Request) {
 	var tools []string
 	for _, t := range req.Tools {
 		tools = append(tools, t.Function.Name)
+	}
+	if string(req.ToolChoice) == `"none"` {
+		tools = nil // like the real API: the model may not call a tool, and the script is told there is none to call
 	}
 	if len(msgs) == 0 {
 		writeJSON(w, 400, map[string]any{"error": map[string]any{"message": "no messages"}})
@@ -1049,6 +1061,9 @@ type antRequest struct {
 	Tools []struct {
 		Name string `json:"name"`
 	} `json:"tools"`
+	ToolChoice *struct {
+		Type string `json:"type"`
+	} `json:"tool_choice"`
 }
 
 func (s *Server) anthropic(w http.ResponseWriter, r *http.Request) {
@@ -1088,6 +1103,9 @@ func (s *Server) anthropic(w http.ResponseWriter, r *http.Request) {
 	var tools []string
 	for _, t := range req.Tools {
 		tools = append(tools, t.Name)
+	}
+	if req.ToolChoice != nil && req.ToolChoice.Type == "none" {
+		tools = nil // like the real API: the model may not call a tool, and the script is told there is none to call
 	}
 	if len(msgs) == 0 {
 		writeJSON(w, 400, map[string]any{"type": "error", "error": map[string]any{"type": "invalid_request_error", "message": "no messages"}})
