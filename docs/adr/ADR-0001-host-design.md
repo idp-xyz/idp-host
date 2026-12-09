@@ -2601,3 +2601,22 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | 租户策略读入运行 | 去掉 | TestTheTenantsPolicyCanTurnTheReplayOffAndTheGapIsSaidOncePerThread |
 
 **没有移除行的**：`Correction.Observe` 加上携带的思考内容（`turn.extraRaw`）——它在 `turn` 里，没有从外面能看到的量；由 D182 的预算测试间接覆盖（带与不带思考内容的请求），不是直接的红。`offRetried`（"只重试一次"）是多余的一层：重试已经是思考关，`thinkingWithTools` 为假，不会再重试；`TestA400On…` 里的"第二次 400 不再循环"断言守着它的结果。
+
+### 复核后的两项补充（D188–D189；决策人委托维护方决定，2026-12-09）
+
+| # | 决定 | 依据 |
+|---|---|---|
+| D188 | **`json_object` 加思考：强制，不再只是建议。** 文档没写它在思考模式下能不能用，负责人定为"凡文档没确认的按会被拒"。带 `output` 的发布件，只要某个候选的供应商是 `thinksByDefault`，就必须 `model.effort: off`，否则编译与批准时拒绝，出错信息指出是哪个候选（`model.CheckThinking`；声明了回传的候选仍要有显式 off 条目）。运行时作为纵深防御：结构化 agent 对 `thinksByDefault` 供应商的请求一律用 off 片段，不论发布件写了什么（`turn.callModel`）。D184 一节里"运维要写 `effort: off`"的建议因此变成规则 | 复核；负责人决定 |
+| D189 | **替身的 compose 开关。** `tests/fixtures/fakemodel/cmd` 读 `FAKEMODEL_DEEPSEEK=1`（DeepSeek 严格模式、不带 `/v1` 的 `/chat/completions`、缺省模型名 `deepseek-flash` 与 `deepseek-v4-pro`，同时服务 `/models`）与 `FAKEMODEL_DEEPSEEK_LENIENT=1`（只在前者开着时才关掉 400）；不设就是原来的替身。逻辑在 `fakemodel.FromEnv(getenv)`，有单元测试。D187 里"需要替身的环境开关"以本条为准 | 复核 |
+
+**移除行（D188–D189）——每一行都跑过：拿掉控制，指定的测试变红，再恢复。**
+
+| 行为 | 移除 | 测试（变红的） |
+|---|---|---|
+| 编译与批准时结构化发布件要 `effort: off` | 去掉 | TestAStructuredReleaseWithAThinksByDefaultCandidateNeedsEffortOff |
+| 运行时结构化请求一律思考关 | 去掉 | TestAStructuredRequestToAThinksByDefaultProviderAlwaysThinksOff |
+| `FAKEMODEL_DEEPSEEK=1` 开启模式与模型名 | 不设 | TestTheEnvironmentSetsTheDeepSeekMode |
+| 不设就是原来的替身 | 任何非空值都开 | TestTheEnvironmentSetsTheDeepSeekMode |
+| `FAKEMODEL_DEEPSEEK_LENIENT=1` | 忽略 | TestTheEnvironmentSetsTheDeepSeekMode |
+
+这三条测试先写、先跑红（模型与 harness 的断言失败，替身的测试因 `FromEnv` 不存在而编译失败），再实现。

@@ -587,6 +587,19 @@ func (s *Server) LastMaxTokens() int {
 	return s.lastMax
 }
 
+// FromEnv is New configured by the environment of the compose topology (D188): FAKEMODEL_DEEPSEEK=1 is the DeepSeek mode (strict rules, usage shape,
+// /chat/completions without /v1, the models deepseek-flash and deepseek-v4-pro), and with it FAKEMODEL_DEEPSEEK_LENIENT=1 turns the 400s off. Unset,
+// the double is the one New returns. getenv is os.Getenv in the command.
+func FromEnv(getenv func(string) string) *Server {
+	s := New()
+	if getenv("FAKEMODEL_DEEPSEEK") == "1" {
+		s.DeepSeek = true
+		s.DeepSeekLenient = getenv("FAKEMODEL_DEEPSEEK_LENIENT") == "1"
+		s.models = []string{"deepseek-flash", "deepseek-v4-pro"}
+	}
+	return s
+}
+
 // New returns a server with the default script.
 func New() *Server {
 	return &Server{Script: DefaultScript, models: []string{"fake-1"}}
@@ -749,7 +762,14 @@ func (s *Server) routes() *http.ServeMux {
 		writeJSON(w, 200, map[string]any{"object": "list", "data": data})
 	})
 	mux.HandleFunc("POST /v1/chat/completions", s.openai)
-	mux.HandleFunc("POST /chat/completions", s.openai) // DeepSeek's base URL has no /v1
+	mux.HandleFunc("POST /chat/completions", s.openai)
+	mux.HandleFunc("GET /models", func(w http.ResponseWriter, r *http.Request) { // (and /v1/models above, for DeepSeek's base URL)
+		var data []map[string]any
+		for _, m := range s.models {
+			data = append(data, map[string]any{"id": m, "object": "model"})
+		}
+		writeJSON(w, 200, map[string]any{"object": "list", "data": data})
+	}) // DeepSeek's base URL has no /v1
 	mux.HandleFunc("POST /v1/messages", s.anthropic)
 	mux.HandleFunc("POST /v1beta/models/{model}", s.gemini) // {model} is "<id>:streamGenerateContent"
 	return mux

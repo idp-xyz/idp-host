@@ -163,7 +163,7 @@ providers:
     external: true                             # 外部模型：D43/D44 的上限照样适用，机密包照旧扣留
     reasoningRoundTrip: true                   # 保存并回传 reasoning_content；启动时每个模型必须有显式的 off
     thinksByDefault: true                      # effort 留空 = 开着思考
-    structuredOutput: { mode: json_object }    # 提示词里必须有 "json"（D129 已经这样做）；DeepSeek 只有 text 与 json_object
+    structuredOutput: { mode: json_object }    # 提示词里必须有 "json"（D129 已经这样做）；DeepSeek 只有 text 与 json_object；json_object 加思考文档没确认，按会被拒处理（D188）：带 `output` 的发布件必须 `effort: off`，编译与批准时检查，运行时也一律关思考
     models:
       - name: deepseek-flash
         contextWindow: 1000000
@@ -183,7 +183,7 @@ providers:
           high:   { thinking: { type: enabled }, reasoning_effort: high }
 ```
 
-只用 `auto` 与 `none` 的 `tool_choice`（具名与 `required` 在思考模式下按"会被拒"处理）。思考模式下 `temperature`、`presence_penalty` 无效，D60 的失控重试因此改为关思考。流的字节上限按负载（文字、思考、工具调用）计，不按 SSE 行计；安全网：声明了回传的供应商对"思考加工具"的请求返回 400 时，同一候选关掉思考重试一次，记 `idp.host/reasoning.rejected`（只按结构判断，不读错误文字）。模型替身 `tests/fixtures/fakemodel` 的 `DeepSeek` 模式按上述规则严格检查（缺了或改了一个字节就 400），`DeepSeekLenient` 关掉检查；它的请求体日志（`BodyLogEnv`）里有回传的思考内容，验收的泄露扫描要排除它或关掉它。
+只用 `auto` 与 `none` 的 `tool_choice`（具名与 `required` 在思考模式下按"会被拒"处理）。思考模式下 `temperature`、`presence_penalty` 无效，D60 的失控重试因此改为关思考。流的字节上限按负载（文字、思考、工具调用）计，不按 SSE 行计；安全网：声明了回传的供应商对"思考加工具"的请求返回 400 时，同一候选关掉思考重试一次，记 `idp.host/reasoning.rejected`（只按结构判断，不读错误文字）。模型替身 `tests/fixtures/fakemodel` 的 `DeepSeek` 模式按上述规则严格检查（缺了或改了一个字节就 400），`DeepSeekLenient` 关掉检查；它的请求体日志（`BodyLogEnv`）里有回传的思考内容，验收的泄露扫描要排除它或关掉它。compose 里用环境变量 `FAKEMODEL_DEEPSEEK=1`（与 `FAKEMODEL_DEEPSEEK_LENIENT=1`）开启（D189）。
 
 ## 许可证
 

@@ -835,3 +835,27 @@ func TestACandidateWithoutAnOffEntryIsSkippedWhenThinkingMustGoOff(t *testing.T)
 		t.Fatalf("%s: %d requests were sent", m.status, len(r.srv.Bodies()))
 	}
 }
+
+// D188: json_object together with thinking is not confirmed by the provider's documents, so a structured agent's request to a provider that thinks by
+// default always uses the off fragment (defence in depth behind the compile check), whatever the release's effort says.
+func TestAStructuredRequestToAThinksByDefaultProviderAlwaysThinksOff(t *testing.T) {
+	for _, effort := range []string{"", model.EffortHigh} {
+		e := sSetup([]soReply{{text: soGoodPlan}}, nil)
+		e.h.ProviderSettings = map[string]model.ProviderSettings{"sp1": {ThinksByDefault: true}}
+		d := structuredDef(agent.DeliverMessage)
+		d.Model.Effort = effort
+		e.run(d, nil)
+		if len(e.p1.reqs) == 0 || e.p1.reqs[0].Effort != model.EffortOff {
+			t.Errorf("effort %q: the request asked for %+v", effort, e.p1.reqs)
+		}
+	}
+	// a provider that does not think by default keeps what the release says
+	e := sSetup([]soReply{{text: soGoodPlan}}, nil)
+	e.h.ProviderSettings = map[string]model.ProviderSettings{"sp1": {}}
+	d := structuredDef(agent.DeliverMessage)
+	d.Model.Effort = model.EffortLow
+	e.run(d, nil)
+	if e.p1.reqs[0].Effort != model.EffortLow {
+		t.Errorf("%q", e.p1.reqs[0].Effort)
+	}
+}

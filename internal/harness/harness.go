@@ -2158,7 +2158,8 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 				break
 			}
 			effort, sentReasoning := t.def.Model.Effort, plan.reasoning
-			if plan.off || forceOff {
+			if plan.off || forceOff || (t.def.Output != nil && ps.ThinksByDefault) {
+				// (D188: a structured answer is never asked of a provider that thinks by default with thinking on: json_object with thinking is not confirmed)
 				effort, sentReasoning = model.EffortOff, nil
 			}
 			t.extraRaw = 0

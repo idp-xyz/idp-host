@@ -60,7 +60,16 @@ func ThinkingBlocksTools(settings map[string]ProviderSettings, m agent.ModelProf
 func CheckThinking(settings map[string]ProviderSettings, doc *agent.Document) error {
 	eff := doc.Effective()
 	if doc.Definition.Output != nil {
-		return nil // a structured answer has no tools at all, whatever the effort (D132)
+		// A structured answer has no tools (D132), but json_object together with thinking is not confirmed by DeepSeek's documents, which the owner
+		// treats as rejected (D188): a candidate that thinks by default needs the release to say effort off. The off entry must exist where it is given back.
+		if doc.Definition.Model.Effort != EffortOff {
+			for _, ref := range Candidates(doc.Definition.Model) {
+				if settings[ref.Provider].ThinksByDefault {
+					return fmt.Errorf("a release with structured output needs model.effort off: candidate %s thinks by default, and json_object with thinking is not confirmed by its provider", ref.Provider+"/"+ref.Model)
+				}
+			}
+		}
+		return checkOffEntries(settings, doc)
 	}
 	if len(eff.Tools.Allow) == 0 && len(eff.Context.Tools) == 0 && len(eff.Subagents) == 0 && !hasOnDemand(doc) {
 		return nil
@@ -71,6 +80,10 @@ func CheckThinking(settings map[string]ProviderSettings, doc *agent.Document) er
 		}
 		return fmt.Errorf("model.effort %s with tools: candidate %s does not give its reasoning back (reasoningRoundTrip), so a release with tools needs effort off or candidates that all declare it", doc.Definition.Model.Effort, who)
 	}
+	return checkOffEntries(settings, doc)
+}
+
+func checkOffEntries(settings map[string]ProviderSettings, doc *agent.Document) error {
 	for _, ref := range Candidates(doc.Definition.Model) {
 		s := settings[ref.Provider]
 		if s.RoundTrip {

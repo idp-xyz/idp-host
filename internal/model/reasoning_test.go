@@ -74,3 +74,31 @@ func TestTheEffectiveModeAndTheOffFragment(t *testing.T) {
 		t.Error("the endpoint is the kind and the host with its port")
 	}
 }
+
+// D188: a release with a structured answer is refused when a candidate thinks by default, unless the release says effort off; the refusal names it.
+func TestAStructuredReleaseWithAThinksByDefaultCandidateNeedsEffortOff(t *testing.T) {
+	s := thinkers()
+	structured := func(m agent.ModelProfile) *agent.Document {
+		return &agent.Document{Definition: agent.Definition{Model: m, Output: &agent.Output{Format: "json"}}}
+	}
+	for _, c := range []struct {
+		name string
+		m    agent.ModelProfile
+		want string
+	}{
+		{"no effort", agent.ModelProfile{Provider: "ds", Model: "deepseek-flash"}, "ds/deepseek-flash"},
+		{"effort high", agent.ModelProfile{Provider: "ds", Model: "deepseek-flash", Effort: "high"}, "ds/deepseek-flash"},
+		{"effort off", agent.ModelProfile{Provider: "ds", Model: "deepseek-flash", Effort: "off"}, ""},
+		{"a fallback that thinks by default", agent.ModelProfile{Provider: "local", Model: "m", Fallbacks: []agent.ModelRef{{Provider: "bare", Model: "b"}}}, "bare/b"},
+		{"nothing thinks by default", agent.ModelProfile{Provider: "local", Model: "m", Effort: "high"}, ""},
+		{"off, but a candidate with no off entry", agent.ModelProfile{Provider: "ds-nb", Model: "deepseek-flash", Effort: "off"}, "explicit effort off"},
+	} {
+		err := CheckThinking(s, structured(c.m))
+		switch {
+		case c.want == "" && err != nil:
+			t.Errorf("%s: %v", c.name, err)
+		case c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)):
+			t.Errorf("%s: %v, want %q", c.name, err, c.want)
+		}
+	}
+}
