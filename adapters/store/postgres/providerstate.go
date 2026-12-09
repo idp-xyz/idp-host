@@ -12,8 +12,10 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"idp-host/internal/agent"
 	"idp-host/internal/agui"
 	"idp-host/internal/credential"
+	"idp-host/internal/model"
 	"idp-host/internal/run"
 )
 
@@ -102,8 +104,12 @@ func (s *Store) threadMessagesWithState(ctx context.Context, tx pgx.Tx, tenant, 
 	return out, total, rows.Err()
 }
 
-// NoteReasoningGap records that the thread was told once that its reasoning cannot be given back, and reports whether this call was the first.
-func (s *Store) NoteReasoningGap(ctx context.Context, c *run.Claim) (bool, error) {
+// ReasoningStored says whether provider state can be kept: sealing needs the credential key.
+func (s *Store) ReasoningStored() bool { return s.Box != nil }
+
+// NoteReasoningGap records that the thread was told once that its reasoning cannot be given back, and reports whether this call was the first. The flag
+// and the event that tells it are one transaction (D192): neither without the other.
+func (s *Store) NoteReasoningGap(ctx context.Context, c *run.Claim, ev agui.Event) (bool, error) {
 	var first bool
 	err := s.InTenant(ctx, c.TenantID, func(tx pgx.Tx) error {
 		r, err := s.owned(ctx, tx, c)
@@ -119,22 +125,39 @@ func (s *Store) NoteReasoningGap(ctx context.Context, c *run.Claim) (bool, error
 		case err != nil:
 			return err
 		}
+		if err := appendEvents(ctx, tx, c.TenantID, c.RunID, []agui.Event{ev}); err != nil {
+			return err
+		}
 		first = true
 		return nil
 	})
 	return first, err
 }
 
-// PurgeProviderState is the operator's purge (idp-host purge-reasoning): it clears the sealed reasoning of one tenant, of one endpoint (provider
-// kind and host, model.EndpointID), or of both, as the schema owner. At least one of them must be given. The rows and the messages stay; only the
-// state goes, and the threads that held it have a gap from then on. It returns how many messages lost their state.
-func PurgeProviderState(ctx context.Context, ownerURL, tenant, endpoint string) (int64, error) {
+// PurgeResult is what a purge cleared: messages in all, and by the endpoint their state belonged to.
+type PurgeResult struct {
+	Messages   int64
+	ByEndpoint map[string]int64
+}
+
+// PurgeProviderState is the operator's purge (idp-host purge-reasoning): it clears the sealed reasoning of one tenant, of one endpoint (model.NormalizeEndpoint
+// reads the forms an operator has; one that is not recognised is refused), or of both, as the schema owner. At least one must be given. The rows and the
+// messages stay; only the state goes, and the threads that held it have a gap from then on. Old versions of the rows in the table's pages, the WAL and the
+// backups still hold the sealed values, and they open with the key derived from the credential key (D193).
+func PurgeProviderState(ctx context.Context, ownerURL, tenant, endpoint string) (PurgeResult, error) {
+	res := PurgeResult{ByEndpoint: map[string]int64{}}
 	if tenant == "" && endpoint == "" {
-		return 0, errors.New("name a tenant, an endpoint, or both")
+		return res, errors.New("name a tenant, an endpoint, or both")
+	}
+	if endpoint != "" {
+		var err error
+		if endpoint, err = model.NormalizeEndpoint(endpoint); err != nil {
+			return res, err
+		}
 	}
 	pool, err := pgxpool.New(ctx, ownerURL)
 	if err != nil {
-		return 0, err
+		return res, err
 	}
 	defer pool.Close()
 	var tenants []string
@@ -143,39 +166,96 @@ func PurgeProviderState(ctx context.Context, ownerURL, tenant, endpoint string) 
 	} else {
 		rows, err := pool.Query(ctx, `SELECT id::text FROM tenants`)
 		if err != nil {
-			return 0, err
+			return res, err
 		}
 		for rows.Next() {
 			var id string
 			if err := rows.Scan(&id); err != nil {
 				rows.Close()
-				return 0, err
+				return res, err
 			}
 			tenants = append(tenants, id)
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
-			return 0, err
+			return res, err
 		}
 	}
-	var total int64
 	for _, id := range tenants {
 		err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
 			if _, err := tx.Exec(ctx, `SELECT set_config('app.tenant_id', $1, true)`, id); err != nil {
 				return err
 			}
 			// (the tenant is named in the statement as well as bound: the owner of a test cluster may be a role that row security does not apply to)
-			tag, err := tx.Exec(ctx, `UPDATE thread_messages SET provider_state = NULL, state_endpoint = NULL, state_bytes = 0
-				WHERE tenant_id = $2 AND provider_state IS NOT NULL AND ($1 = '' OR state_endpoint = $1)`, endpoint, id)
+			rows, err := tx.Query(ctx, `WITH old AS (SELECT tenant_id, thread_id, seq, state_endpoint FROM thread_messages WHERE tenant_id = $2 AND provider_state IS NOT NULL AND ($1 = '' OR state_endpoint = $1) FOR UPDATE),
+				done AS (UPDATE thread_messages m SET provider_state = NULL, state_endpoint = NULL, state_bytes = 0 FROM old WHERE m.tenant_id = old.tenant_id AND m.thread_id = old.thread_id AND m.seq = old.seq RETURNING old.state_endpoint)
+				SELECT coalesce(state_endpoint, ''), count(*) FROM done GROUP BY 1`, endpoint, id)
 			if err != nil {
 				return err
 			}
-			total += tag.RowsAffected()
-			return nil
+			defer rows.Close()
+			for rows.Next() {
+				var ep string
+				var n int64
+				if err := rows.Scan(&ep, &n); err != nil {
+					return err
+				}
+				res.ByEndpoint[ep] += n
+				res.Messages += n
+			}
+			return rows.Err()
 		})
 		if err != nil {
-			return total, fmt.Errorf("tenant %s: %w", id, err)
+			return res, fmt.Errorf("tenant %s: %w", id, err)
 		}
 	}
-	return total, nil
+	return res, nil
+}
+
+// ReleasesFailing is the startup's look at the current release of every agent of every tenant: those that check refuses (D192: the configuration no longer
+// lets them have their tools), as "tenant/agent vN: why". It reads as the service role, tenant by tenant.
+func (s *Store) ReleasesFailing(ctx context.Context, check func(*agent.Document) error) ([]string, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT id::text FROM tenants ORDER BY slug`)
+	if err != nil {
+		return nil, err
+	}
+	var tenants []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		tenants = append(tenants, id)
+	}
+	rows.Close()
+	var out []string
+	for _, tenant := range tenants {
+		err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+			rows, err := tx.Query(ctx, `SELECT a.name, r.version, r.document FROM agents a JOIN agent_releases r ON r.id = a.current_release_id ORDER BY a.name`)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var name, doc string
+				var version int
+				if err := rows.Scan(&name, &version, &doc); err != nil {
+					return err
+				}
+				var d agent.Document
+				if json.Unmarshal([]byte(doc), &d) != nil {
+					continue
+				}
+				if err := check(&d); err != nil {
+					out = append(out, fmt.Sprintf("%s/%s v%d: %v", tenant, name, version, err))
+				}
+			}
+			return rows.Err()
+		})
+		if err != nil {
+			return out, err
+		}
+	}
+	return out, nil
 }

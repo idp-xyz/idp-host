@@ -66,6 +66,7 @@ import (
 	"idp-host/adapters/providers/openai"
 	"idp-host/adapters/store/postgres"
 	"idp-host/internal/a2a"
+	"idp-host/internal/agent"
 	"idp-host/internal/api"
 	"idp-host/internal/cmiclient"
 	"idp-host/internal/config"
@@ -141,9 +142,12 @@ func main() {
 		if err = fs.Parse(os.Args[2:]); err != nil {
 			break
 		}
-		var n int64
-		if n, err = postgres.PurgeProviderState(context.Background(), env("IDP_MIGRATION_DATABASE_URL", ""), *tenant, *endpoint); err == nil {
-			fmt.Printf("purged %d messages\n", n)
+		var res postgres.PurgeResult
+		if res, err = postgres.PurgeProviderState(context.Background(), env("IDP_MIGRATION_DATABASE_URL", ""), *tenant, *endpoint); err == nil {
+			fmt.Printf("purged the reasoning of %d messages\n", res.Messages)
+			for ep, n := range res.ByEndpoint {
+				fmt.Printf("  %s: %d\n", ep, n)
+			}
 		}
 	case "seed-tenant":
 		if len(os.Args) < 3 {
@@ -256,6 +260,12 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 	traceProviders := map[string]bool{}       // D57
 	structout.Budget = cfg.ValidationBudget() // D136: the work budget of one validation
 	settings := cfg.ProviderSettings()        // D127, D129: the thinking effort fragments and how each provider is asked for a structured answer
+	if bad, err := store.ReleasesFailing(ctx, func(d *agent.Document) error { return model.CheckThinking(settings, d) }); err != nil {
+		log.Warn("could not check the current releases against the providers' reasoning settings", "error", err)
+	} else if len(bad) > 0 {
+		// D192: a release compiled when its candidates gave their reasoning back, and one no longer does: its runs have no tools, and each says so
+		log.Warn("current releases whose tools the configuration no longer allows (a candidate thinks and does not give its reasoning back)", "releases", bad)
+	}
 	for _, p := range cfg.Providers {
 		if p.ReasoningRoundTrip && box == nil {
 			log.Warn("provider gives its reasoning back but IDP_HOST_CREDENTIAL_KEY is not set: no reasoning is kept, and requests with tools are made with thinking off", "provider", p.Name)

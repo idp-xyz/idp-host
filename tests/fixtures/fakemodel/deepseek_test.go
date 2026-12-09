@@ -186,3 +186,73 @@ func TestTheStreamHasDeepSeeksUsageShape(t *testing.T) {
 		t.Error("no reasoning with thinking on")
 	}
 }
+
+// Review of 306b629, nit 10: the reasoning has to be the reasoning of THAT message, not any reasoning the double ever emitted.
+func TestTheStrictModeChecksThatTheReasoningBelongsToTheMessage(t *testing.T) {
+	s, url := dsServer(t)
+	ask := func(history []any) {
+		code, out := post(t, url, "/chat/completions", map[string]any{"model": "deepseek-flash", "stream": true, "tools": oneTool, "messages": history})
+		if code != 200 {
+			t.Fatalf("%d %s", code, out)
+		}
+	}
+	u := func(text string) map[string]any { return map[string]any{"role": "user", "content": text} }
+	ask([]any{u("hello")})
+	ask([]any{u("again")})
+	em := s.EmittedReasoning()
+	if len(em) != 2 {
+		t.Fatalf("%v", em)
+	}
+	a1 := map[string]any{"role": "assistant", "content": "Echo: hello", "reasoning_content": em[0]}
+	a2 := map[string]any{"role": "assistant", "content": "Echo: again", "reasoning_content": em[1]}
+	if code, out := post(t, url, "/chat/completions", map[string]any{"model": "deepseek-flash", "tools": oneTool, "messages": []any{u("hello"), a1, u("again"), a2, u("more")}}); code != 200 {
+		t.Fatalf("each message with its own: %d %s", code, out)
+	}
+	swapped := []any{u("hello"), map[string]any{"role": "assistant", "content": "Echo: hello", "reasoning_content": em[1]}, u("again"), map[string]any{"role": "assistant", "content": "Echo: again", "reasoning_content": em[0]}, u("more")}
+	if code, _ := post(t, url, "/chat/completions", map[string]any{"model": "deepseek-flash", "tools": oneTool, "messages": swapped}); code != 400 {
+		t.Errorf("the reasoning of another message was accepted: %d", code)
+	}
+	twice := []any{u("hello"), a1, u("again"), map[string]any{"role": "assistant", "content": "Echo: again", "reasoning_content": em[0]}, u("more")}
+	if code, _ := post(t, url, "/chat/completions", map[string]any{"model": "deepseek-flash", "tools": oneTool, "messages": twice}); code != 400 {
+		t.Errorf("one reasoning on two messages was accepted: %d", code)
+	}
+	// a tool-calling message is known by its calls
+	code, out := post(t, url, "/chat/completions", map[string]any{"model": "deepseek-flash", "stream": true, "tools": oneTool, "messages": []any{u("please sum")}})
+	if code != 200 || !strings.Contains(out, "tool_calls") {
+		t.Fatalf("%d %s", code, out)
+	}
+	var callID string
+	for _, l := range strings.Split(out, "\n") {
+		if i := strings.Index(l, `"id":"call_`); i >= 0 {
+			callID = l[i+6 : i+6+strings.Index(l[i+6:], `"`)]
+			break
+		}
+	}
+	em = s.EmittedReasoning()
+	call := map[string]any{"role": "assistant", "content": nil, "reasoning_content": em[len(em)-1], "tool_calls": []any{map[string]any{"id": callID, "type": "function", "function": map[string]any{"name": "sum", "arguments": `{"a":1,"b":2}`}}}}
+	tool := map[string]any{"role": "tool", "tool_call_id": callID, "content": "3"}
+	if code, o := post(t, url, "/chat/completions", map[string]any{"model": "deepseek-flash", "tools": oneTool, "messages": []any{u("please sum"), call, tool, u("go on")}}); code != 200 {
+		t.Fatalf("a call with its own reasoning: %d %s", code, o)
+	}
+	call["reasoning_content"] = em[0]
+	if code, _ := post(t, url, "/chat/completions", map[string]any{"model": "deepseek-flash", "tools": oneTool, "messages": []any{u("please sum"), call, tool, u("go on")}}); code != 400 {
+		t.Errorf("a call with the reasoning of a text answer: %d", code)
+	}
+}
+
+// The double says in its log whenever its strict mode refuses, so that an acceptance can assert there were none.
+func TestTheStrictModeLogsEveryRefusal(t *testing.T) {
+	var buf strings.Builder
+	old := LogOut
+	LogOut = &buf
+	defer func() { LogOut = old }()
+	_, url := dsServer(t)
+	missing := map[string]any{"role": "assistant", "content": "x"}
+	post(t, url, "/chat/completions", followUp(missing, nil))
+	post(t, url, "/chat/completions", followUp(missing, map[string]any{"tool_choice": "required"}))
+	post(t, url, "/chat/completions", followUp(missing, map[string]any{"thinking": map[string]any{"type": "disabled"}}))
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 2 || !strings.HasPrefix(lines[0], "strict-400 ") || !strings.HasPrefix(lines[1], "strict-400 ") || strings.Contains(buf.String(), "reasoning_content\":") {
+		t.Errorf("%q", buf.String())
+	}
+}

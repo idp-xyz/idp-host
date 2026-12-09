@@ -30,6 +30,7 @@ type ds struct {
 	*env
 	srv *fakemodel.Server
 	ps  model.ProviderSettings
+	url string
 }
 
 // rsn is the marker of the reasoning of an answer to a user message.
@@ -73,7 +74,7 @@ func newDS(t *testing.T, e *env, script fakemodel.Script) *ds {
 	srv.DeepSeek, srv.Script = true, script
 	hs := httptest.NewServer(srv.Handler())
 	t.Cleanup(hs.Close)
-	d := &ds{env: e, srv: srv}
+	d := &ds{env: e, srv: srv, url: hs.URL}
 	d.ps = model.ProviderSettings{Models: []model.ModelSettings{{Match: "deepseek-*", Effort: dsEffortTable()}}, RoundTrip: true, ThinksByDefault: true, Endpoint: model.EndpointID("openai", hs.URL)}
 	hc, _ := model.NewHTTPClient(10*time.Second, "")
 	p, err := openai.New(openai.Config{Name: "ds", BaseURL: hs.URL, HTTP: hc, UsageInStream: true, ReasoningRoundTrip: true, Settings: d.ps})
@@ -339,15 +340,21 @@ func TestThePurgeClearsTheSealedReasoningByTenantOrEndpoint(t *testing.T) {
 	if _, err := postgres.PurgeProviderState(ctx, e.ownerURL, "", ""); err == nil {
 		t.Error("a purge that names nothing was accepted")
 	}
-	if n, err := postgres.PurgeProviderState(ctx, e.ownerURL, "", "openai|elsewhere.test"); err != nil || n != 0 {
-		t.Errorf("another endpoint: %d %v", n, err)
+	for _, bad := range []string{"api.deepseek.com", "openai|api.deepseek.com", "nonsense"} {
+		if _, err := postgres.PurgeProviderState(ctx, e.ownerURL, "", bad); err == nil {
+			t.Errorf("the endpoint %q was accepted", bad)
+		}
 	}
-	if n, err := postgres.PurgeProviderState(ctx, e.ownerURL, e.tenantB, ""); err != nil || n != 0 {
-		t.Errorf("another tenant: %d %v", n, err)
+	if res, err := postgres.PurgeProviderState(ctx, e.ownerURL, "", "openai|https://elsewhere.test"); err != nil || res.Messages != 0 {
+		t.Errorf("another endpoint: %+v %v", res, err)
 	}
-	n, err := postgres.PurgeProviderState(ctx, e.ownerURL, e.tenantA, d.ps.Endpoint)
-	if err != nil || n != 2 {
-		t.Fatalf("%d %v", n, err)
+	if res, err := postgres.PurgeProviderState(ctx, e.ownerURL, e.tenantB, ""); err != nil || res.Messages != 0 {
+		t.Errorf("another tenant: %+v %v", res, err)
+	}
+	// the endpoint as the operator has it: the URL of the provider, in any case
+	res, err := postgres.PurgeProviderState(ctx, e.ownerURL, e.tenantA, strings.ToUpper(d.url)+"/")
+	if err != nil || res.Messages != 2 || res.ByEndpoint[d.ps.Endpoint] != 2 {
+		t.Fatalf("%+v %v", res, err)
 	}
 	if d.countState(`true`) != 0 || d.scalar(`SELECT count(*)::text FROM thread_messages WHERE thread_id = 'pg-1'`) != "4" {
 		t.Error("the purge removed more than the state, or less")
@@ -359,6 +366,59 @@ func TestThePurgeClearsTheSealedReasoningByTenantOrEndpoint(t *testing.T) {
 	// everything of every tenant by endpoint alone
 	if _, err := postgres.PurgeProviderState(ctx, e.ownerURL, "", d.ps.Endpoint); err != nil {
 		t.Error(err)
+	}
+}
+
+// Review nit 6: the flag that a thread was told of its gap and the event that tells it are one transaction: neither without the other.
+func TestTheGapFlagAndItsEventAreWrittenInOneTransaction(t *testing.T) {
+	e := newEnv(t)
+	d := newDS(t, e, perRun(1))
+	d.agent("thinker", model.EffortHigh)
+	e.must(202, "POST", "/v1/agents/thinker/runs", "carol", runBody("gap-1", "alpha question"), "Idempotency-Key", "gap-1")
+	cl, err := e.store.Claim(context.Background(), "w-gap", time.Minute)
+	if err != nil || cl == nil {
+		t.Fatalf("%v %v", cl, err)
+	}
+	ctx := context.Background()
+	bad := agui.Custom(agui.CustomReasoningUnavailable, map[string]any{"reason": make(chan int)}) // an event that cannot be written
+	if first, err := e.store.NoteReasoningGap(ctx, cl, bad); err == nil || first {
+		t.Fatalf("%v %v", first, err)
+	}
+	if e.scalar(`SELECT reasoning_gap_noted::text FROM threads WHERE id = 'gap-1'`) != "false" {
+		t.Error("the flag was set although its event was not written")
+	}
+	good := agui.Custom(agui.CustomReasoningUnavailable, map[string]any{"reason": "no_state"})
+	if first, err := e.store.NoteReasoningGap(ctx, cl, good); err != nil || !first {
+		t.Fatalf("%v %v", first, err)
+	}
+	if first, err := e.store.NoteReasoningGap(ctx, cl, good); err != nil || first {
+		t.Fatalf("the second time: %v %v", first, err)
+	}
+	if n := e.scalar(`SELECT count(*)::text FROM run_events WHERE payload->>'name' = 'idp.host/reasoning.unavailable'`); n != "1" {
+		t.Errorf("%s events", n)
+	}
+}
+
+// Review nit 11: the startup lists the current releases that the configuration no longer lets have their tools.
+func TestTheStartupListsTheReleasesThatLostTheirTools(t *testing.T) {
+	e := newEnv(t)
+	d := newDS(t, e, perRun(1))
+	d.agent("thinker", model.EffortHigh)
+	d.agent("quiet", model.EffortOff)
+	check := func(doc *agent.Document) error {
+		return model.CheckThinking(map[string]model.ProviderSettings{"ds": d.ps}, doc)
+	}
+	if got, err := e.store.ReleasesFailing(context.Background(), check); err != nil || len(got) != 0 {
+		t.Fatalf("%v %v", got, err)
+	}
+	moved := d.ps
+	moved.RoundTrip = false
+	check = func(doc *agent.Document) error {
+		return model.CheckThinking(map[string]model.ProviderSettings{"ds": moved}, doc)
+	}
+	got, err := e.store.ReleasesFailing(context.Background(), check)
+	if err != nil || len(got) != 1 || !strings.Contains(got[0], "thinker") || !strings.Contains(got[0], "ds/deepseek-flash") {
+		t.Fatalf("%v %v", got, err)
 	}
 }
 

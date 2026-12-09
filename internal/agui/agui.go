@@ -463,6 +463,9 @@ const (
 	// CustomReasoningRejected: a provider that gives its reasoning back answered a thinking request that carried tools with a 400; the same candidate
 	// was asked once more with thinking off (D174): {step, provider, model}.
 	CustomReasoningRejected = "idp.host/reasoning.rejected"
+	// CustomReasoningToolsWithheld: the run's tools were taken away because a candidate of the release thinks and does not give its reasoning back
+	// (the configuration changed after the release was compiled, D192): {candidate, effort}.
+	CustomReasoningToolsWithheld = "idp.host/reasoning.tools_withheld"
 )
 
 // Why a run's CMI context is screened against the sensitivity ceiling (D44); both may hold, joined by "+".

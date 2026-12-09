@@ -95,8 +95,8 @@ func (p ProviderSettings) Fragment(name, effort string) (frag map[string]any, ap
 	if f, ok := m.Effort[effort]; ok {
 		return f, effort, m.DropParams
 	}
-	if m.EffortFallback == "none" {
-		return nil, "", nil
+	if m.EffortFallback == "none" || effort == EffortOff {
+		return nil, "", nil // off is never the nearest level that thinks: without an off entry, nothing is sent for it (D190)
 	}
 	want := slices.Index(effortOrder, effort)
 	if want < 0 {

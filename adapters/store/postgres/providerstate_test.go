@@ -30,8 +30,7 @@ func TestOnlyTheRunLoaderReadsTheProviderStateColumn(t *testing.T) {
 			selects := strings.Contains(strings.ToUpper(line), "SELECT") && !strings.Contains(line, "UPDATE")
 			switch {
 			case f == "providerstate.go" && strings.Contains(line, "SELECT message, provider_state, state_bytes"): // the run loader
-			case f == "providerstate.go" && strings.Contains(line, "UPDATE thread_messages SET provider_state = NULL"): // the operator's purge
-			case f == "providerstate.go" && strings.Contains(line, "WHERE tenant_id = $2 AND provider_state IS NOT NULL"): // (its WHERE)
+			case f == "providerstate.go" && (strings.Contains(line, "WITH old AS (SELECT") || strings.Contains(line, "done AS (UPDATE thread_messages m SET provider_state = NULL")): // the operator's purge
 			case f == "threads.go" && strings.Contains(line, "INSERT INTO thread_messages"): // the write
 			default:
 				t.Errorf("%s:%d names provider_state (select %v): %s", f, i+1, selects, trim)

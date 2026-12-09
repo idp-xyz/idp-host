@@ -440,6 +440,30 @@ func TestSalvageKeepsTheWorkspaceThatRan(t *testing.T) {
 			t.Fatalf("listed the refused call's workspace: %v", c.Args["workspaceId"])
 		}
 	}
+	// D41 salvage (review of 306b629): what it called is on the thread as an assistant message with its tool call and the answer, or not at all; a tool
+	// message with no call before it makes the next request of the thread a 400 at an OpenAI-compatible API, and the double refuses it like they do
+	seen := map[string]bool{}
+	salvaged := 0
+	for _, msg := range m.rc.Messages {
+		for _, c := range msg.ToolCalls {
+			seen[c.ID] = true
+			if strings.HasPrefix(c.ID, "salvage_") {
+				salvaged++
+			}
+		}
+		if msg.Role == agui.RoleTool && !seen[msg.ToolCallID] {
+			t.Errorf("a tool message with no tool call before it: %+v", msg)
+		}
+	}
+	if salvaged == 0 {
+		t.Error("the salvage left no call on the thread")
+	}
+	next := newMem(def(), append(append([]agui.Message(nil), m.rc.Messages...), agui.Message{ID: "u-next", Role: agui.RoleUser, Content: "and now?"}), run.Input{})
+	e.h.Store = next
+	e.model.Script = fakemodel.DefaultScript
+	if err := e.h.Run(context.Background(), claim); err != nil || next.status != run.StatusCompleted {
+		t.Errorf("the run after a salvage: %v %s %s", err, next.status, next.failMessage)
+	}
 }
 
 func runError(m *memStore) string {

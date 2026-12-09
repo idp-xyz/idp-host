@@ -67,7 +67,7 @@ func TestTheEffectiveModeAndTheOffFragment(t *testing.T) {
 	if _, ok := low.OffFragment("m"); ok {
 		t.Error("an off was found where none is written")
 	}
-	if got := EndpointID("openai", "https://API.DeepSeek.com/v1"); got != "openai|api.deepseek.com" {
+	if got := EndpointID("openai", "https://API.DeepSeek.com/v1"); got != "openai|https://api.deepseek.com/v1" {
 		t.Errorf("%q", got)
 	}
 	if EndpointID("openai", "http://127.0.0.1:8080") == EndpointID("openai", "http://127.0.0.1:9090") || EndpointID("openai", "https://a.test") == EndpointID("anthropic", "https://a.test") {
@@ -99,6 +99,63 @@ func TestAStructuredReleaseWithAThinksByDefaultCandidateNeedsEffortOff(t *testin
 			t.Errorf("%s: %v", c.name, err)
 		case c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)):
 			t.Errorf("%s: %v, want %q", c.name, err, c.want)
+		}
+	}
+}
+
+// The identity of an endpoint has the path (two vendors behind one gateway differ in it), and an explicit scope replaces it.
+func TestTheEndpointIdentityHasThePathAndAnExplicitScopeReplacesIt(t *testing.T) {
+	a := EndpointIDFor("openai", "https://gw.example.test/deepseek", "")
+	b := EndpointIDFor("openai", "https://gw.example.test/other", "")
+	if a == b || a == "" {
+		t.Errorf("%q %q", a, b)
+	}
+	if EndpointIDFor("openai", "https://GW.example.test/deepseek/", "") != a {
+		t.Error("the case of the host and a trailing slash are the same endpoint")
+	}
+	if EndpointIDFor("openai", "http://gw.example.test/deepseek", "") == a || EndpointIDFor("openai", "https://gw.example.test:8443/deepseek", "") == a {
+		t.Error("scheme and port belong to it")
+	}
+	if EndpointIDFor("openai", "https://gw.example.test/deepseek?x=1", "") != a {
+		t.Error("a query is not part of it")
+	}
+	s1, s2 := EndpointIDFor("openai", "https://one.test/v1", "shared"), EndpointIDFor("openai", "https://two.test/v1", "shared")
+	if s1 != s2 || s1 == EndpointIDFor("openai", "https://one.test/v1", "") || s1 == EndpointIDFor("openai", "https://one.test/v1", "other") {
+		t.Errorf("%q %q", s1, s2)
+	}
+	if EndpointIDFor("anthropic", "https://one.test/v1", "shared") == s1 {
+		t.Error("the kind belongs to it")
+	}
+}
+
+// "off" is never resolved to the nearest level that thinks (review of 306b629): with no off entry it means send nothing.
+func TestOffIsNeverTheNearestThinkingLevel(t *testing.T) {
+	s := ProviderSettings{Models: []ModelSettings{{Match: "*", Effort: map[string]map[string]any{EffortLow: {"thinking": map[string]any{"type": "enabled"}}, EffortHigh: {"x": 1}}}}}
+	if frag, applied, _ := s.Fragment("m", EffortOff); frag != nil || applied != "" {
+		t.Errorf("off became %q: %v", applied, frag)
+	}
+	if _, applied, _ := s.Fragment("m", EffortMedium); applied == "" {
+		t.Error("the other levels still take the nearest one")
+	}
+}
+
+// Review nit 9: the operator names an endpoint in the forms they have at hand; anything else is refused, not matched against nothing.
+func TestAnOperatorsEndpointIsNormalisedOrRefused(t *testing.T) {
+	want := "openai|https://api.deepseek.com"
+	for _, in := range []string{"openai|https://api.deepseek.com", "OpenAI|HTTPS://API.DeepSeek.com/", "https://API.deepseek.com", "https://api.deepseek.com/", " https://api.deepseek.com?x=1 "} {
+		if got, err := NormalizeEndpoint(in); err != nil || got != want {
+			t.Errorf("%q: %q %v", in, got, err)
+		}
+	}
+	if got, err := NormalizeEndpoint("openai|https://gw.example.test:8443/deepseek/"); err != nil || got != "openai|https://gw.example.test:8443/deepseek" {
+		t.Errorf("%q %v", got, err)
+	}
+	if got, err := NormalizeEndpoint("OpenAI|scope:Shared-1"); err != nil || got != "openai|scope:Shared-1" {
+		t.Errorf("a scope keeps its case: %q %v", got, err)
+	}
+	for _, in := range []string{"", "api.deepseek.com", "openai|api.deepseek.com", "deepseek", "ftp://x.test", "openai|", "openai|scope:", "a|b|c", "https://"} {
+		if got, err := NormalizeEndpoint(in); err == nil {
+			t.Errorf("%q was accepted as %q", in, got)
 		}
 	}
 }

@@ -38,7 +38,7 @@ func TestADeepSeekProviderIsReadWithItsRoundTripAndItsEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := f.ProviderSettings()["deepseek"]
-	if !s.RoundTrip || !s.ThinksByDefault || s.Endpoint != "openai|api.deepseek.com" {
+	if !s.RoundTrip || !s.ThinksByDefault || s.Endpoint != "openai|https://api.deepseek.com" {
 		t.Errorf("%+v", s)
 	}
 	if _, ok := s.OffFragment("deepseek-flash"); !ok {
@@ -51,7 +51,7 @@ func TestADeepSeekProviderIsReadWithItsRoundTripAndItsEndpoint(t *testing.T) {
 
 // Startup refuses a provider that gives its reasoning back unless every model has an explicit off, and says thinking enabled where it asks for it.
 func TestStartupRefusesARoundTripProviderWithoutAnExplicitOffEntry(t *testing.T) {
-	head := "providers:\n  - name: deepseek\n    kind: openai\n    baseUrl: https://api.deepseek.com\n    reasoningRoundTrip: true\n    models:\n"
+	head := "providers:\n  - name: deepseek\n    kind: openai\n    baseUrl: https://api.deepseek.com\n    reasoningRoundTrip: true\n    thinksByDefault: true\n    models:\n"
 	for _, c := range []struct{ models, want string }{
 		{"      - name: deepseek-flash\n        effort: {high: {thinking: {type: enabled}}}\n", "explicit effort.off"},
 		{"      - name: deepseek-flash\n        effort: {off: {thinking: {type: disabled}}, high: {reasoning_effort: high}}\n", "thinking: {type: enabled}"},
@@ -102,7 +102,7 @@ func TestTheReadmesDeepSeekExampleLoads(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := f.Providers[0]
-	if p.BaseURL != "https://api.deepseek.com" || !p.ReasoningRoundTrip || !p.ThinksByDefault || p.External == nil || !*p.External || p.StructuredOutput.Mode != "json_object" {
+	if p.BaseURL != "https://api.deepseek.com" || !p.ReasoningRoundTrip || p.ThinksByDefault == nil || !*p.ThinksByDefault || p.External == nil || !*p.External || p.StructuredOutput.Mode != "json_object" {
 		t.Errorf("%+v", p)
 	}
 	s := f.ProviderSettings()["deepseek"]
@@ -116,5 +116,69 @@ func TestTheReadmesDeepSeekExampleLoads(t *testing.T) {
 	}
 	if w := f.ModelContext()["deepseek/deepseek-flash"].Window; w != 1000000 {
 		t.Errorf("window %d", w)
+	}
+}
+
+// Review of 306b629, 2: thinksByDefault says how a request thinks; getting it wrong is a 400 at the second step, so it is checked.
+func TestThinksByDefaultIsCheckedAndStatedByARoundTripProvider(t *testing.T) {
+	head := func(extra string) string {
+		return "providers:\n  - name: deepseek\n    kind: openai\n    baseUrl: https://api.deepseek.com\n" + extra + "    models:\n"
+	}
+	low := "      - name: deepseek-flash\n        effort: {low: {thinking: {type: enabled}}}\n"
+	off := "      - name: deepseek-flash\n        effort: {off: {thinking: {type: disabled}}, low: {thinking: {type: enabled}}}\n"
+	for _, c := range []struct{ name, yaml, want string }{
+		{"thinksByDefault without an off entry", head("    thinksByDefault: true\n") + low, "explicit effort.off"},
+		{"thinksByDefault with no model entry", head("    thinksByDefault: true\n"), "effort entry"},
+		{"round trip without thinksByDefault stated", head("    reasoningRoundTrip: true\n") + off, "thinksByDefault"},
+	} {
+		if _, err := load(t, c.yaml); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v, want %q", c.name, err, c.want)
+		}
+	}
+	for name, y := range map[string]string{
+		"thinksByDefault with an off entry":        head("    thinksByDefault: true\n") + off,
+		"round trip, thinksByDefault: false":       head("    reasoningRoundTrip: true\n    thinksByDefault: false\n") + off,
+		"neither declared, no off entry needed":    head("") + low,
+		"thinksByDefault false without round trip": head("    thinksByDefault: false\n") + low,
+	} {
+		if _, err := load(t, y); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// Review of 306b629, 3: two round-trip providers behind one gateway differ in the path; two that would share an identity are refused unless they say so.
+func TestRoundTripProvidersThatShareAnEndpointIdentityAreRefusedUnlessTheySaySo(t *testing.T) {
+	p := func(name, url, extra string) string {
+		return "  - name: " + name + "\n    kind: openai\n    baseUrl: " + url + "\n    reasoningRoundTrip: true\n    thinksByDefault: true\n" + extra +
+			"    models:\n      - name: m\n        effort: {off: {thinking: {type: disabled}}, low: {thinking: {type: enabled}}}\n"
+	}
+	f, err := load(t, "providers:\n"+p("a", "https://gw.example.test/deepseek", "")+p("b", "https://gw.example.test/other", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := f.ProviderSettings(); s["a"].Endpoint == s["b"].Endpoint || s["a"].Endpoint == "" {
+		t.Errorf("%q %q", s["a"].Endpoint, s["b"].Endpoint)
+	}
+	for name, y := range map[string]string{
+		"the same endpoint under two names": p("a", "https://api.example.test/v1", "") + p("b", "https://API.example.test/v1/", ""),
+		"one scope, one side only":          p("a", "https://one.example.test/v1", "    stateScope: s\n") + p("b", "https://one.example.test/v1", ""),
+	} {
+		if name == "one scope, one side only" {
+			if _, err := load(t, "providers:\n"+y); err != nil {
+				t.Errorf("%s: %v (different identities: allowed)", name, err)
+			}
+			continue
+		}
+		if _, err := load(t, "providers:\n"+y); err == nil || !strings.Contains(err.Error(), "stateScope") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	same, err := load(t, "providers:\n"+p("a", "https://one.example.test/v1", "    stateScope: s\n")+p("b", "https://two.example.test/v1", "    stateScope: s\n"))
+	if err != nil {
+		t.Fatalf("on purpose: %v", err)
+	}
+	if s := same.ProviderSettings(); s["a"].Endpoint != s["b"].Endpoint {
+		t.Error("the same scope is one identity")
 	}
 }

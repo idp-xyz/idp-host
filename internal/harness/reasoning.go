@@ -28,6 +28,7 @@ const (
 	gapGuard         = "guard"          // the input guard's detectors found an injection in it and the guard blocks
 	gapReplayOff     = "replay_off"     // the tenant turned the replay off
 	gapBudget        = "budget"         // with the reasoning the request does not fit the window
+	gapNoStore       = "no_store"       // the store cannot keep it (no IDP_HOST_CREDENTIAL_KEY)
 )
 
 // replay is what one candidate's request is built from.
@@ -52,6 +53,9 @@ func (t *turn) planReplay(ref agent.ModelRef, tools []model.ToolSpec) replay {
 			return replay{unusable: true}
 		}
 		return replay{off: true, reason: reason}
+	}
+	if !t.storeKeeps() {
+		return fail(gapNoStore)
 	}
 	if t.rc.ReasoningReplayOff {
 		return fail(gapReplayOff)
@@ -86,19 +90,14 @@ func (t *turn) noteGap(step int, ref agent.ModelRef, reason string) error {
 		return nil
 	}
 	t.gapNoted = true
-	first := true
+	ev := agui.Custom(agui.CustomReasoningUnavailable, map[string]any{"step": step, "provider": ref.Provider, "model": ref.Model, "reason": reason})
 	if n, ok := t.h.Store.(interface {
-		NoteReasoningGap(ctx context.Context, c *run.Claim) (bool, error)
+		NoteReasoningGap(ctx context.Context, c *run.Claim, ev agui.Event) (bool, error)
 	}); ok {
-		var err error
-		if first, err = n.NoteReasoningGap(t.ctx, t.claim); err != nil {
-			return err
-		}
+		_, err := n.NoteReasoningGap(t.ctx, t.claim, ev) // the flag and the event, one transaction: the store writes the event only when it was the first
+		return err
 	}
-	if !first {
-		return nil
-	}
-	return t.h.Store.AppendEvents(t.ctx, t.claim, []agui.Event{agui.Custom(agui.CustomReasoningUnavailable, map[string]any{"step": step, "provider": ref.Provider, "model": ref.Model, "reason": reason})})
+	return t.h.Store.AppendEvents(t.ctx, t.claim, []agui.Event{ev})
 }
 
 // keepReasoning attaches what the provider reasoned to the assistant message it answered with, when it may be kept: the candidate's provider declared
@@ -117,6 +116,9 @@ func (t *turn) keepReasoning(ref agent.ModelRef, resp *model.Response) error {
 		t.dropped[resp.Message.ID] = why
 	}
 	switch {
+	case !t.storeKeeps():
+		drop(gapNoStore)
+		return nil
 	case t.rc.ReasoningReplayOff:
 		drop(gapReplayOff)
 		return nil
@@ -151,4 +153,10 @@ func (t *turn) keepReasoning(ref agent.ModelRef, resp *model.Response) error {
 	t.reasoningAdded += len(data)
 	resp.Message.State = &agui.ProviderState{Kind: agui.StateReasoning, Endpoint: ps.Endpoint, Model: ref.Model, Data: data}
 	return nil
+}
+
+// storeKeeps says whether the store can keep provider state: it needs the credential key. A store that does not say can.
+func (t *turn) storeKeeps() bool {
+	k, ok := t.h.Store.(interface{ ReasoningStored() bool })
+	return !ok || k.ReasoningStored()
 }

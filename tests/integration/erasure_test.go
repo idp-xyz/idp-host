@@ -178,11 +178,11 @@ func newEraseEnv(t *testing.T) *eenv {
 	}
 	x.cmiSrv = httptest.NewServer(x.cmi)
 	t.Cleanup(x.cmiSrv.Close)
-	if err := postgres.EnsureEraserLogin(context.Background(), e.ownerURL, "idp_host_it_eraser", "it-eraser-password"); err != nil {
+	if err := postgres.EnsureEraserLogin(context.Background(), e.ownerURL, roleOf(e.ownerURL, "eraser"), "it-eraser-password"); err != nil {
 		t.Fatal(err)
 	}
 	u, _ := url.Parse(e.ownerURL)
-	u.User = url.UserPassword("idp_host_it_eraser", "it-eraser-password")
+	u.User = url.UserPassword(roleOf(e.ownerURL, "eraser"), "it-eraser-password")
 	x.eraseDB = u.String()
 	master := make([]byte, 32)
 	_, _ = rand.Read(master)
@@ -299,7 +299,7 @@ func TestH6TheServiceRoleCannotDeleteAndTheEraserCan(t *testing.T) {
 	// the eraser role is not the service role and cannot be a superuser
 	var user string
 	var super bool
-	if err := x.er.Pool.QueryRow(ctx, `SELECT current_user, (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user)`).Scan(&user, &super); err != nil || user != "idp_host_it_eraser" || super {
+	if err := x.er.Pool.QueryRow(ctx, `SELECT current_user, (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user)`).Scan(&user, &super); err != nil || user != roleOf(x.ownerURL, "eraser") || super {
 		t.Fatalf("%v %s %v", err, user, super)
 	}
 	if err := x.er.DeleteThread(ctx, x.tenantA, "carol", "ta-roles"); err != nil {

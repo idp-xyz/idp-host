@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -131,8 +132,8 @@ func TestOneOfReasoningContentAndReasoningPerDeltaAndTheUsageOfDeepSeek(t *testi
 	}
 }
 
-// The limit of a stream is counted on what it carries (text, reasoning, calls), not on the lines around it: a long think in small chunks is not
-// a runaway of its lines, and a payload over the limit is.
+// The limit of a stream is counted on what it carries (text, reasoning, calls), not on the lines around it: a long think in many small chunks is not a
+// runaway because its lines add up to more than the limit, and a payload over the limit is. What is not payload is bounded too, by the limit itself.
 func TestTheStreamLimitCountsPayloadNotSSELines(t *testing.T) {
 	serve := func(chunks int, piece string) *httptest.Server {
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -143,21 +144,86 @@ func TestTheStreamLimitCountsPayloadNotSSELines(t *testing.T) {
 			fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 		}))
 	}
-	const limit = 16 << 10
-	// 4000 chunks of 1 byte: the lines are some 250 bytes each, a megabyte in all, far over the limit; the payload is 4000 bytes
-	small := serve(4000, "x")
-	defer small.Close()
-	p := dsProvider(t, small.URL, true, limit)
-	if _, err := p.Complete(context.Background(), model.Request{Model: "m", Messages: history()}, nil); err != nil {
+	// 2000 chunks of 150 bytes: 300 KB of payload and some 500 KB of lines around it, 800 KB in all, over the limit of 600 KB, while each part is under it
+	const limit = 600 << 10
+	ok := serve(2000, strings.Repeat("x", 150))
+	defer ok.Close()
+	if _, err := dsProvider(t, ok.URL, true, limit).Complete(context.Background(), model.Request{Model: "m", Messages: history()}, nil); err != nil {
 		t.Fatalf("a long think in small chunks was a runaway: %v", err)
 	}
-	// 20 chunks of 1 KiB: 20 KiB of payload over the 16 KiB limit
-	big := serve(20, strings.Repeat("y", 1024))
+	// 1000 chunks of 1 KiB: 1 MiB of payload over the limit
+	big := serve(1000, strings.Repeat("y", 1024))
 	defer big.Close()
-	p = dsProvider(t, big.URL, true, limit)
-	_, err := p.Complete(context.Background(), model.Request{Model: "m", Messages: history()}, nil)
+	_, err := dsProvider(t, big.URL, true, limit).Complete(context.Background(), model.Request{Model: "m", Messages: history()}, nil)
 	var me *model.Error
 	if !errors.As(err, &me) || me.Code != model.CodeOutputRunaway {
 		t.Fatalf("%v", err)
 	}
+}
+
+// What is not payload is bounded by the limit too (review of 306b629): data lines of one event are held until the blank line, and padding around one
+// byte of payload is read as long as the stream goes on. Both end as before, a runaway, and the adapter stops reading.
+func TestNonPayloadBytesOfAStreamAreBoundedByTheLimit(t *testing.T) {
+	const limit = 64 << 10
+	run := func(t *testing.T, handler func(w http.ResponseWriter, sent *int64)) (error, int64) {
+		var sent atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			var n int64
+			defer func() { sent.Add(n) }()
+			handler(w, &n)
+		}))
+		_, err := dsProvider(t, srv.URL, true, limit).Complete(context.Background(), model.Request{Model: "m", Messages: history()}, nil)
+		srv.Close() // waits for the handler: what it wrote is known after this
+		return err, sent.Load()
+	}
+	write := func(w http.ResponseWriter, sent *int64, s string) bool {
+		n, err := fmt.Fprint(w, s)
+		*sent += int64(n)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		return err == nil
+	}
+	check := func(t *testing.T, err error, sent int64) {
+		var me *model.Error
+		if !errors.As(err, &me) || (me.Code != model.CodeOutputRunaway && me.Code != "decode") {
+			t.Errorf("%v", err)
+		}
+		if sent > 4*limit+(1<<20) {
+			t.Errorf("the server wrote %d bytes before the adapter stopped reading: the bound is not the limit", sent)
+		}
+	}
+	t.Run("one event of many data lines", func(t *testing.T) {
+		err, sent := run(t, func(w http.ResponseWriter, sent *int64) {
+			line := "data: " + strings.Repeat("a", 8<<10) + "\n"
+			for i := 0; i < 2000; i++ { // 16 MiB, no blank line
+				if !write(w, sent, line) {
+					return
+				}
+			}
+		})
+		check(t, err, sent)
+	})
+	t.Run("padding around one byte of payload", func(t *testing.T) {
+		err, sent := run(t, func(w http.ResponseWriter, sent *int64) {
+			pad := strings.Repeat("p", 24<<10)
+			for i := 0; i < 2000; i++ {
+				if !write(w, sent, fmt.Sprintf("data: {\"pad\":%q,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n", pad)) {
+					return
+				}
+			}
+		})
+		check(t, err, sent)
+	})
+	t.Run("comment lines", func(t *testing.T) {
+		err, sent := run(t, func(w http.ResponseWriter, sent *int64) {
+			for i := 0; i < 2000; i++ {
+				if !write(w, sent, ": "+strings.Repeat("k", 8<<10)+"\n") {
+					return
+				}
+			}
+		})
+		check(t, err, sent)
+	})
 }

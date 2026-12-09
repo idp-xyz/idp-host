@@ -386,6 +386,13 @@ func (h *Harness) Run(ctx context.Context, c *run.Claim) (err error) {
 	t = &turn{h: h, ctx: ctx, claim: c, rc: rc, def: rc.Release.Effective(), messages: rc.Messages, stop: run.StopChan(ctx), frontend: map[string]bool{}, visible: map[string]bool{}, external: map[string]bool{}, marked: map[string]bool{}, gatewayExt: map[string]bool{}, repeatable: map[string]bool{}, readOnly: map[string]bool{}, openWorld: map[string]bool{}, memberText: map[string]bool{},
 		subagents: map[string]agent.EmbeddedSubagent{}, resources: rc.Release.OnDemandResources()}
 	if t.noTools() {
+		if t.def.Output == nil && (len(t.def.Tools.Allow) > 0 || len(t.def.Context.Tools) > 0 || len(rc.Release.Subagents) > 0 || len(rc.Run.Input.Tools) > 0 || len(t.resources) > 0) {
+			// D192: the release was compiled when its candidates gave their reasoning back, and one no longer does: its tools are withheld, and the run says so
+			cand := model.ThinkingBlocksTools(h.ProviderSettings, t.def.Model)
+			if err := h.Store.AppendEvents(ctx, c, []agui.Event{agui.Custom(agui.CustomReasoningToolsWithheld, map[string]any{"candidate": cand, "effort": t.def.Model.Effort})}); err != nil {
+				return err
+			}
+		}
 		// D132: an agent whose answer is structured output, or that thinks (an effort other than off), gets no tool by any path: no gateway tool, no frontend tool, no knowledge tool, no
 		// sub-agent, no skill resource, and one model step (the attempts at a valid answer are within the step)
 		t.def.Tools = agent.ToolPolicy{Allow: []string{}}
@@ -1985,6 +1992,9 @@ func (t *turn) exchange() (cmiclient.Exchange, bool) {
 		return cmiclient.Exchange{}, false
 	}
 	last := t.messages[len(t.messages)-1]
+	if t.endText != "" { // a run that ended in the dead end of D171/D173 has a tool message last and its words in an earlier assistant message (D192)
+		last = agui.Message{Role: agui.RoleAssistant, Content: t.endText}
+	}
 	if last.Role != agui.RoleAssistant || len(last.ToolCalls) > 0 || strings.TrimSpace(last.Content) == "" {
 		return cmiclient.Exchange{}, false
 	}
@@ -2171,7 +2181,9 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 					return nil, st, nerr
 				}
 			}
-			thinkingWithTools := ps.RoundTrip && len(tools) > 0 && ps.Thinks(effort)
+			// the safety net's condition (D190): a provider that gives its reasoning back, a request with tools whose effort was not explicitly off, and an
+			// assistant message in it (the first request of a thread has none, and a 400 there is not about reasoning that was never given)
+			thinkingWithTools := ps.RoundTrip && len(tools) > 0 && effort != model.EffortOff && t.hasAssistantMessage()
 			lim := t.outputLimit(ref) // D60: an output limit is always sent
 			t.attempts++
 			msgID := h.NewMessageID()
@@ -2240,11 +2252,11 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 			endSpan(t.logAttempt(ref, st.Latency, timing, err, s.blocked != "", resp), resp, timing)
 			cut := t.callCtx.Err() != nil // the deadline, a cancel or a stopped worker ended the call (D46)
 			if cut && err != nil {
-				t.estimateAttempt(s, &st, spent, needs.EstimatedInput) // H6: a call cut short reports no usage, and it is still spent
+				t.estimateAttempt(s, &st, spent, needs.EstimatedInput+int(t.extraRaw)) // H6: a call cut short reports no usage, and it is still spent
 			}
 			h.Router.Observe(ref, st.Latency, err != nil && s.blocked == "" && !cut) // (an answer that did not hold never gets here, D131)
 			if ferr := s.finish(); ferr != nil {
-				t.estimateAttempt(s, &st, spent, needs.EstimatedInput) // fenced while streaming (the conversation was deleted): the call is spent all the same
+				t.estimateAttempt(s, &st, spent, needs.EstimatedInput+int(t.extraRaw)) // fenced while streaming (the conversation was deleted): the call is spent all the same
 				return nil, st, ferr
 			}
 			if s.blocked != "" {
@@ -2320,7 +2332,12 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 				// was sent (its rules may have moved, or a gap went unseen). The same candidate is asked once more with thinking off. The status and
 				// the shape of the request decide; the provider's words are not read.
 				offRetried, forceOff = true, true
-				if aerr := h.Store.AppendEvents(t.ctx, t.claim, []agui.Event{agui.Custom(agui.CustomReasoningRejected, map[string]any{"step": step, "provider": ref.Provider, "model": ref.Model})}); aerr != nil {
+				if me.Detail != "" { // the first 400 stays on record, as for any other error (D50, H6): the size of what was said, never what
+					h.Log.Warn("model call failed", "run", t.claim.RunID, "step", step, "attempt", attempt, "provider", ref.Provider, "model", ref.Model, "code", st.ErrorCode, "detail_bytes", len(me.Detail))
+				}
+				if aerr := h.Store.AppendEvents(t.ctx, t.claim, []agui.Event{
+					agui.Custom(agui.CustomModelError, map[string]any{"step": step, "provider": ref.Provider, "model": ref.Model, "attempt": attempt, "code": st.ErrorCode, "outcome": "retry_thinking_off"}),
+					agui.Custom(agui.CustomReasoningRejected, map[string]any{"step": step, "provider": ref.Provider, "model": ref.Model})}); aerr != nil {
 					return nil, st, aerr
 				}
 				continue
@@ -2395,7 +2412,9 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 					temperature, presence = &temp, &pres
 					retryEvent["temperature"], retryEvent["presencePenalty"] = temp, pres
 				}
-				if ps.Thinks(effort) { // D174: temperature and the penalty do nothing in thinking mode; the retry thinks less instead
+				if _, hasOff := ps.OffFragment(ref.Model); ps.Thinks(effort) && hasOff {
+					// D174: temperature and the penalty do nothing in thinking mode; the retry thinks less instead. The event says what the retry is made
+					// with: off only where the model has an off entry to send (D192)
 					forceOff = true
 					retryEvent["effort"] = model.EffortOff
 				}
@@ -3247,4 +3266,14 @@ func (t *turn) resumeExecuting(tc run.ToolCall) error {
 	}
 	return t.answerWith(tc, run.CallFailed, "", "interrupted: the turn that was running this call ended while it was running (its worker stopped, died or lost the database); the tool may or may not have completed it, "+
 		"so its outcome is unknown. Check whether it was done before doing it again", ev)
+}
+
+// hasAssistantMessage says whether the thread so far has a message of the model's.
+func (t *turn) hasAssistantMessage() bool {
+	for _, m := range t.messages {
+		if m.Role == agui.RoleAssistant {
+			return true
+		}
+	}
+	return false
 }

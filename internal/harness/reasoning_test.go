@@ -859,3 +859,183 @@ func TestAStructuredRequestToAThinksByDefaultProviderAlwaysThinksOff(t *testing.
 		t.Errorf("%q", e.p1.reqs[0].Effort)
 	}
 }
+
+// Review of 306b629, 2 and nit 4: the safety net fires whenever the request's effort was not explicitly off (so a provider whose thinksByDefault was
+// left out of the configuration is still caught), only when the request carries an assistant message, and the first 400 stays on record.
+func TestTheSafetyNetFiresForAnEffortThatWasNotExplicitlyOffAndOnlyWithAnAssistantMessage(t *testing.T) {
+	r := newDS(t, steps(2, "r"))
+	ps := r.ps
+	ps.ThinksByDefault = false // a misconfiguration: the HOST does not know that the provider thinks, and so sends no reasoning
+	r.e.h.ProviderSettings = map[string]model.ProviderSettings{"ds": ps}
+	m := r.run(t, r.def(""), user("please sum"))
+	mustComplete(t, m)
+	bs := bodies(t, r.srv)
+	if r.srv.Strict400s() == 0 || len(bs) < 3 || !bs[len(bs)-2].off() && !bs[len(bs)-1].off() {
+		t.Fatalf("no retry with thinking off: %d refusals, %d requests", r.srv.Strict400s(), len(bs))
+	}
+	if got := customEvents(m, agui.CustomReasoningRejected); len(got) == 0 {
+		t.Error("no rejected event")
+	}
+	var seen400 bool
+	for _, v := range customEvents(m, agui.CustomModelError) {
+		seen400 = seen400 || v["code"] == "status_400"
+	}
+	if !seen400 {
+		t.Error("the first 400 left no model.error event")
+	}
+	// the first request of a thread has no assistant message: a 400 there is not about the reasoning, and it is not retried
+	r2 := newDS(t, steps(1, "r"))
+	r2.srv.StatusFor = func(string, bool, int) int { return 400 }
+	m2 := r2.run(t, r2.def(model.EffortHigh), user("please sum"))
+	if m2.status != run.StatusFailed || len(r2.srv.Bodies()) != 1 {
+		t.Errorf("%s, %d requests", m2.status, len(r2.srv.Bodies()))
+	}
+}
+
+// noKeyStore is a store that cannot keep provider state (no IDP_HOST_CREDENTIAL_KEY).
+type noKeyStore struct{ *memStore }
+
+func (noKeyStore) ReasoningStored() bool { return false }
+
+// Nit 12: without the key nothing is kept, so a request with tools goes out with thinking off from the start, with the documented reason.
+func TestWithoutAKeyTheReasonIsNoStoreAndNothingIsKept(t *testing.T) {
+	r := newDS(t, steps(2, "r"))
+	m := newMem(r.def(model.EffortHigh), user("please sum"), run.Input{})
+	r.e.h.Store = noKeyStore{m}
+	if err := r.e.h.Run(context.Background(), claim); err != nil {
+		t.Fatal(err)
+	}
+	mustComplete(t, m)
+	for i, b := range bodies(t, r.srv) {
+		if !b.off() {
+			t.Errorf("request %d was not made with thinking off", i+1)
+		}
+	}
+	if got := customEvents(m, agui.CustomReasoningUnavailable); len(got) != 1 || got[0]["reason"] != "no_store" {
+		t.Errorf("%v", got)
+	}
+	for _, msg := range m.rc.Messages {
+		if msg.State != nil {
+			t.Error("reasoning was kept without a store for it")
+		}
+	}
+	if r.srv.Strict400s() != 0 {
+		t.Errorf("%d refused", r.srv.Strict400s())
+	}
+}
+
+// Nit 11: a release that was compiled when its provider gave the reasoning back, and no longer does: its tools are withheld with an event that says why
+// (and the startup says which releases it is).
+func TestWhenAProviderNoLongerGivesItsReasoningBackTheToolsAreWithheldWithAnEvent(t *testing.T) {
+	r := newDS(t, steps(1, "r"))
+	ps := r.ps
+	ps.RoundTrip = false
+	r.e.h.ProviderSettings = map[string]model.ProviderSettings{"ds": ps}
+	m := r.run(t, r.def(model.EffortHigh), user("please sum"))
+	mustComplete(t, m)
+	if len(r.srv.LastTools()) != 0 {
+		t.Errorf("tools were offered: %v", r.srv.LastTools())
+	}
+	got := customEvents(m, agui.CustomReasoningToolsWithheld)
+	if len(got) != 1 || got[0]["candidate"] != "ds/deepseek-flash" {
+		t.Errorf("%v", got)
+	}
+	// a release that never had tools has nothing withheld
+	r2 := newDS(t, steps(0, "r"))
+	ps2 := r2.ps
+	ps2.RoundTrip = false
+	r2.e.h.ProviderSettings = map[string]model.ProviderSettings{"ds": ps2}
+	d := r2.def(model.EffortHigh)
+	d.Tools = agent.ToolPolicy{Allow: []string{}}
+	m2 := r2.run(t, d, user("hello"))
+	if got := customEvents(m2, agui.CustomReasoningToolsWithheld); len(got) != 0 {
+		t.Errorf("%v", got)
+	}
+}
+
+// Nit 7: the estimate of a call that was cut includes the reasoning the request carried.
+func TestTheEstimateOfACutCallIncludesTheReasoningThatWasSent(t *testing.T) {
+	r := newDS(t, steps(1, strings.Repeat("z", 60000)))
+	r.srv.StatusFor = func(_ string, _ bool, n int) int {
+		if n == 2 {
+			time.Sleep(2500 * time.Millisecond) // the deadline passes while the call is out
+		}
+		return 0
+	}
+	m := newMem(r.def(model.EffortHigh), user("please sum"), run.Input{})
+	m.rc.Run.DeadlineAt = time.Now().Add(1500 * time.Millisecond)
+	r.e.h.Store = m
+	_ = r.e.h.Run(context.Background(), claim)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	last := m.steps[len(m.steps)-1]
+	if !last.UsageEstimated || last.PromptTokens < 14000 {
+		t.Errorf("the cut step is %d prompt tokens (estimated %v): 60000 bytes of reasoning were in the request", last.PromptTokens, last.UsageEstimated)
+	}
+}
+
+// Nit 8: the retry event says which effort the retry is made with: off where an off entry exists, and nothing claimed where it does not.
+func TestTheRunawayRetryEventReportsTheEffortActuallyApplied(t *testing.T) {
+	for _, withOff := range []bool{true, false} {
+		r := newDS(t, nil)
+		var n atomic.Int32
+		r.srv.Script = func(msgs []fakemodel.Message, tools []string) fakemodel.Turn {
+			if n.Add(1) == 1 {
+				return fakemodel.Turn{CutOff: true, Completion: 32768, ToolCalls: []fakemodel.Call{{Name: "sum", Args: `{"a":1,"b":`}}}
+			}
+			return fakemodel.Turn{Text: "ok"}
+		}
+		if !withOff {
+			eff := dsEffort()
+			delete(eff, model.EffortOff)
+			ps := r.ps
+			ps.Models = []model.ModelSettings{{Match: "deepseek-*", Effort: eff}}
+			r.ps = ps
+			r.e.h.ProviderSettings = map[string]model.ProviderSettings{"ds": ps}
+			r.e.h.Providers = withProvider(t, r.e.h.Providers, r.provider(t, "ds", r.url, true))
+		}
+		r.e.h.ModelContext = map[string]ctxwin.Settings{"ds/deepseek-flash": {Window: 1 << 20}}
+		m := r.run(t, r.def(model.EffortHigh), user("hello"))
+		evs := customEvents(m, agui.CustomModelRetry)
+		if len(evs) == 0 {
+			t.Fatalf("withOff=%v: no retry event (%s %s)", withOff, m.status, m.failMessage)
+		}
+		_, has := evs[0]["effort"]
+		if withOff && evs[0]["effort"] != "off" || !withOff && has {
+			t.Errorf("withOff=%v: %v", withOff, evs[0])
+		}
+		if bs := bodies(t, r.srv); len(bs) >= 2 && withOff != bs[1].off() {
+			t.Errorf("withOff=%v: the retry's request off=%v", withOff, bs[1].off())
+		}
+	}
+}
+
+// Nit 5 (D33): a run that ended in the dead end of D171/D173 has the words of its last assistant text for the memory, though a tool message is last.
+func TestADeadEndedRunIsRememberedWithItsLastWords(t *testing.T) {
+	e := setup(t)
+	loopTools(e, new(atomic.Int64))
+	var n atomic.Int64
+	e.model.Script = func(msgs []fakemodel.Message, tools []string) fakemodel.Turn {
+		return fakemodel.Turn{Text: map[bool]string{true: "Partial answer so far."}[n.Add(1) == 1], ToolCalls: []fakemodel.Call{{Name: "flaky", Args: `{"n":1}`}}}
+	}
+	spy, client := newCMISpy(t, 201)
+	e.h.Remember = rememberer(client)
+	d := loopDef("flaky")
+	d.Context = agent.ContextPolicy{CMI: true}
+	d.Limits.MaxSteps = 25
+	m := newMem(d, user("go"), run.Input{})
+	m.rc.Release.AgentName = "support"
+	e.h.Store = m
+	if err := e.h.Run(context.Background(), claim); err != nil {
+		t.Fatal(err)
+	}
+	e.h.WaitMemory()
+	if m.status != run.StatusCompleted {
+		t.Fatalf("%s", m.status)
+	}
+	spy.mu.Lock()
+	defer spy.mu.Unlock()
+	if len(spy.bodies) != 1 || !strings.Contains(spy.bodies[0], "The assistant answered: Partial answer so far.") {
+		t.Errorf("the memory write: %v", spy.bodies)
+	}
+}

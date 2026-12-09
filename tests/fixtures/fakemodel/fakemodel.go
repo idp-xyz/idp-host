@@ -501,6 +501,7 @@ type Server struct {
 	StatusFor  func(model string, thinkingWithTools bool, n int) int
 	reqN       int
 	emitted    map[string]string // marker -> the reasoning emitted for it
+	owner      map[string]string // marker -> the message it was emitted for: its tool calls, or its text
 	rsnSeq     int
 	strict400s int
 }
@@ -521,6 +522,26 @@ func (s *Server) EmittedReasoning() []string {
 		out = append(out, s.emitted[fmt.Sprintf("r%d", i)])
 	}
 	return out
+}
+
+// ownerOf names the message a reasoning was emitted for: its tool calls when it has any, else its text.
+func ownerOf(calls []struct {
+	ID       string `json:"id"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}, content json.RawMessage) string {
+	if len(calls) > 0 {
+		var ids []string
+		for _, c := range calls {
+			ids = append(ids, c.ID)
+		}
+		return "calls:" + strings.Join(ids, ",")
+	}
+	var text string
+	_ = json.Unmarshal(content, &text)
+	return "text:" + text
 }
 
 var rsnMarkerRE = regexp.MustCompile(`\[rsn:(r[0-9]+)\]`)
@@ -551,7 +572,7 @@ func (s *Server) deepSeekCheck(req *oaiRequest) string {
 			have = *m.ReasoningContent
 		}
 		match := rsnMarkerRE.FindStringSubmatch(have)
-		if have == "" || match == nil || s.emitted[match[1]] != have {
+		if have == "" || match == nil || s.emitted[match[1]] != have || s.owner[match[1]] != ownerOf(m.ToolCalls, m.Content) {
 			return "The reasoning_content in the thinking mode must be passed back to the API."
 		}
 	}
@@ -1085,10 +1106,23 @@ func (s *Server) openai(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.strict400s++
 		s.mu.Unlock()
+		fmt.Fprintf(LogOut, "strict-400 %s\n", why) // one line per refusal: an acceptance asserts there were none
 		writeJSON(w, 400, map[string]any{"error": map[string]any{"message": why, "type": "invalid_request_error", "code": "invalid_request_error"}})
 		return
 	}
+	// like the real API: a tool message answers a tool call of an assistant message before it (D174 review: a salvage once left tool messages without it)
+	seenCalls := map[string]bool{}
+	for _, m := range req.Messages {
+		for _, c := range m.ToolCalls {
+			seenCalls[c.ID] = true
+		}
+		if m.Role == "tool" && !seenCalls[m.ToolCallID] {
+			writeJSON(w, 400, map[string]any{"error": map[string]any{"type": "invalid_request_error", "message": "Invalid parameter: messages with role 'tool' must be a response to a preceeding message with 'tool_calls'."}})
+			return
+		}
+	}
 	turn := s.decide(msgs, tools)
+	emitID := ""
 	if s.DeepSeek && turn.Status == 0 && !req.thinking() {
 		turn.Reasoning = "" // a non-thinking answer has no reasoning_content
 	}
@@ -1106,6 +1140,7 @@ func (s *Server) openai(w http.ResponseWriter, r *http.Request) {
 			s.emitted = map[string]string{}
 		}
 		s.emitted[id] = turn.Reasoning
+		emitID = id
 		s.mu.Unlock()
 	}
 	if turn.Status != 0 {
@@ -1124,6 +1159,22 @@ func (s *Server) openai(w http.ResponseWriter, r *http.Request) {
 	for i, c := range turn.ToolCalls {
 		toolCalls = append(toolCalls, map[string]any{"index": i, "id": fmt.Sprintf("call_%d_%d", s.calls.Load(), i), "type": "function",
 			"function": map[string]any{"name": c.Name, "arguments": c.Args}})
+	}
+	if emitID != "" { // the reasoning belongs to this message: its calls, or its text
+		var ids []string
+		for _, c := range toolCalls {
+			ids = append(ids, c["id"].(string))
+		}
+		own := "text:" + turn.Text
+		if len(ids) > 0 {
+			own = "calls:" + strings.Join(ids, ",")
+		}
+		s.mu.Lock()
+		if s.owner == nil {
+			s.owner = map[string]string{}
+		}
+		s.owner[emitID] = own
+		s.mu.Unlock()
 	}
 	if len(toolCalls) > 0 && !turn.CutOff { // a cut-off answer keeps "length" whatever it carries (D55)
 		finish = "tool_calls"

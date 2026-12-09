@@ -3,6 +3,7 @@ package model
 // Reasoning that is given back (ADR-0001 D174): which endpoint a provider's state belongs to, and when a request thinks.
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -10,14 +11,47 @@ import (
 	"idp-host/internal/agent"
 )
 
-// EndpointID is the identity of an endpoint for provider state: the provider kind and the host (with its port) of the base URL. The configured
-// name does not decide (two names for one endpoint share state; a name moved to another host does not), and neither does the model.
-func EndpointID(kind, baseURL string) string {
+// EndpointID is EndpointIDFor without a scope.
+func EndpointID(kind, baseURL string) string { return EndpointIDFor(kind, baseURL, "") }
+
+// EndpointIDFor is the identity of an endpoint for provider state: the provider kind and the scheme, host, port and path of the base URL (two vendors behind
+// one gateway differ in the path; query and a trailing slash do not count; scheme and host are lower case). The configured name and the model do not
+// decide. An explicit scope (stateScope) replaces the address: providers that say the same scope share their state on purpose, and only they.
+func EndpointIDFor(kind, baseURL, scope string) string {
+	kind = strings.ToLower(kind)
+	if scope != "" {
+		return kind + "|scope:" + scope
+	}
 	u, err := url.Parse(baseURL)
 	if err != nil || u.Host == "" {
 		return ""
 	}
-	return strings.ToLower(kind) + "|" + strings.ToLower(u.Host)
+	return kind + "|" + strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + strings.TrimRight(u.EscapedPath(), "/")
+}
+
+// NormalizeEndpoint reads the endpoint an operator names (purge-reasoning -endpoint) into the identity that is stored: an identity (kind|address or
+// kind|scope:name, in any case but the scope's), or the URL of the provider (kind openai). Anything else is refused, so that a purge never silently
+// matches nothing for want of a normal form.
+func NormalizeEndpoint(in string) (string, error) {
+	in = strings.TrimSpace(in)
+	kind, rest := "openai", in
+	if i := strings.Index(in, "|"); i >= 0 {
+		kind, rest = strings.ToLower(strings.TrimSpace(in[:i])), strings.TrimSpace(in[i+1:])
+		if kind == "" || strings.Contains(rest, "|") {
+			return "", errors.New("an endpoint is kind|address, kind|scope:name, or the URL of the provider")
+		}
+	}
+	if name, ok := strings.CutPrefix(rest, "scope:"); ok && strings.Contains(in, "|") {
+		if name == "" {
+			return "", errors.New("an endpoint scope needs a name")
+		}
+		return EndpointIDFor(kind, "", name), nil
+	}
+	u, err := url.Parse(rest)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("endpoint %q is not an identity (openai|https://host/path) or an http(s) URL", in)
+	}
+	return EndpointIDFor(kind, rest, ""), nil
 }
 
 // Thinks says whether a request to the model with this effort asks it to think: a level above off, or no effort at a provider whose models think

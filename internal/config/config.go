@@ -174,7 +174,12 @@ type Provider struct {
 	// for a request that cannot give the reasoning back, and nothing else does.
 	ReasoningRoundTrip bool `yaml:"reasoningRoundTrip"`
 	// ThinksByDefault says that a request without an effort makes the provider's models think (DeepSeek): an effort left empty then means on (D174).
-	ThinksByDefault bool `yaml:"thinksByDefault"`
+	// A provider that gives its reasoning back must state it, true or false (an unset value is refused at startup, D190): the HOST sends the reasoning
+	// back and turns thinking off by it. true also needs an explicit effort off for every model.
+	ThinksByDefault *bool `yaml:"thinksByDefault"`
+	// StateScope, when set, is the identity of this provider's endpoint for provider state in place of its address (D191): providers that say the same
+	// scope share the reasoning they keep, on purpose, and only they. Without it the identity is the kind and the scheme, host, port and path of baseUrl.
+	StateScope string `yaml:"stateScope"`
 	// Models says what the host knows about the models this provider serves (D52): their context window and, if the
 	// defaults derived from it do not suit, the thresholds. A model not listed keeps the behaviour of D40.
 	Models []Model `yaml:"models"`
@@ -231,7 +236,7 @@ func (o StructuredOutput) validate(kind string) error {
 func (f *File) ProviderSettings() map[string]model.ProviderSettings {
 	out := map[string]model.ProviderSettings{}
 	for _, p := range f.Providers {
-		ps := model.ProviderSettings{Structured: p.StructuredOutput.policy(), RoundTrip: p.ReasoningRoundTrip, ThinksByDefault: p.ThinksByDefault, Endpoint: model.EndpointID(p.Kind, p.BaseURL)}
+		ps := model.ProviderSettings{Structured: p.StructuredOutput.policy(), RoundTrip: p.ReasoningRoundTrip, ThinksByDefault: p.thinks(), Endpoint: model.EndpointIDFor(p.Kind, p.BaseURL, p.StateScope)}
 		for _, m := range p.Models {
 			if len(m.Effort) == 0 && m.StructuredOutput == nil {
 				continue
@@ -573,6 +578,9 @@ func Load(path string) (*File, error) {
 			return nil, fmt.Errorf("provider %s: %w", p.Name, err)
 		}
 	}
+	if err := f.checkStateIdentities(); err != nil {
+		return nil, err
+	}
 	for i := range f.A2APeers {
 		p := &f.A2APeers[i]
 		if !nameRE.MatchString(p.Name) || seen["a:"+p.Name] {
@@ -822,18 +830,26 @@ func secret(inline, file string) (string, error) {
 // has an explicit off entry (the nearest-level rule must never choose a level for off), and its low, medium and high entries say thinking enabled so that
 // a provider whose default is off is not left thinking-less by the very entry that asks for thinking. A model no entry names has no way to be turned off
 // and is refused at the compile and at the call.
+func (p Provider) thinks() bool { return p.ThinksByDefault != nil && *p.ThinksByDefault }
+
 func (p Provider) validateReasoning() error {
-	if !p.ReasoningRoundTrip && !p.ThinksByDefault {
+	if !p.ReasoningRoundTrip && p.ThinksByDefault == nil && p.StateScope == "" {
 		return nil
 	}
 	if p.Kind != "openai" {
-		return errors.New("reasoningRoundTrip and thinksByDefault are for kind openai")
+		return errors.New("reasoningRoundTrip, thinksByDefault and stateScope are for kind openai")
 	}
-	if !p.ReasoningRoundTrip {
+	if p.StateScope != "" && !p.ReasoningRoundTrip {
+		return errors.New("stateScope is for a provider with reasoningRoundTrip")
+	}
+	if p.ReasoningRoundTrip && p.ThinksByDefault == nil {
+		return errors.New("reasoningRoundTrip needs thinksByDefault stated, true or false: the HOST turns thinking off by it")
+	}
+	if !p.ReasoningRoundTrip && !p.thinks() {
 		return nil
 	}
 	if p.ReasoningEffort {
-		return errors.New("reasoningRoundTrip needs per-model effort entries; reasoningEffort: true cannot say how thinking is turned off for it")
+		return errors.New("reasoningRoundTrip and thinksByDefault need per-model effort entries; reasoningEffort: true cannot say how thinking is turned off for them")
 	}
 	var entries []Model // the entries that say how to ask for an effort, in the order they match
 	for _, m := range p.Models {
@@ -841,7 +857,7 @@ func (p Provider) validateReasoning() error {
 			continue // a window or a limit only
 		}
 		if _, ok := m.Effort[model.EffortOff]; !ok {
-			return fmt.Errorf("models[%q]: reasoningRoundTrip needs an explicit effort.off (the fragment that turns thinking off); the nearest other level is never used for it", m.pattern())
+			return fmt.Errorf("models[%q]: reasoningRoundTrip and thinksByDefault need an explicit effort.off (the fragment that turns thinking off); the nearest other level is never used for it", m.pattern())
 		}
 		for _, level := range []string{model.EffortLow, model.EffortMedium, model.EffortHigh} {
 			frag, ok := m.Effort[level]
@@ -855,7 +871,7 @@ func (p Provider) validateReasoning() error {
 		entries = append(entries, m)
 	}
 	if len(entries) == 0 {
-		return errors.New("reasoningRoundTrip needs models with an effort entry (an explicit off at least)")
+		return errors.New("reasoningRoundTrip and thinksByDefault need models with an effort entry (an explicit off at least)")
 	}
 	for _, m := range p.Models { // every model that is named has an entry that says how to turn it off
 		if m.Name == "" {
@@ -869,7 +885,26 @@ func (p Provider) validateReasoning() error {
 			}
 		}
 		if !found {
-			return fmt.Errorf("models[%q]: reasoningRoundTrip needs an effort entry with an explicit off for every model", m.Name)
+			return fmt.Errorf("models[%q]: reasoningRoundTrip and thinksByDefault need an effort entry with an explicit off for every model", m.Name)
+		}
+	}
+	return nil
+}
+
+// checkStateIdentities refuses two round-trip providers that would share the reasoning they keep without having said so (D191): the same identity (kind and
+// address, so the same endpoint under two names) when no stateScope names it on purpose. Providers with different paths on one gateway have different
+// identities, and providers that say the same stateScope share it by their own word.
+func (f *File) checkStateIdentities() error {
+	byID := map[string]string{}
+	for _, p := range f.Providers {
+		if !p.ReasoningRoundTrip {
+			continue
+		}
+		id := model.EndpointIDFor(p.Kind, p.BaseURL, p.StateScope)
+		if other, ok := byID[id]; ok && p.StateScope == "" {
+			return fmt.Errorf("providers %s and %s are the same endpoint for provider state (%s): say stateScope on both if they are to share it, or give them different addresses", other, p.Name, id)
+		} else if !ok {
+			byID[id] = p.Name
 		}
 	}
 	return nil

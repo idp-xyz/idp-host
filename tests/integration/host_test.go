@@ -72,14 +72,48 @@ func scratchDB(t *testing.T) (ownerURL, serviceURL string) {
 	u, _ := url.Parse(base)
 	u.Path = "/" + name
 	ownerURL = u.String()
-	if _, err := postgres.Migrate(ctx, ownerURL); err != nil {
+	// the migrations create the group roles of the cluster (IF NOT EXISTS is not atomic): test processes running side by side take turns
+	lock, err := pgx.Connect(ctx, base)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := postgres.EnsureLogin(ctx, ownerURL, "idp_host_it_svc", "it-service-password"); err != nil {
+	if _, err := lock.Exec(ctx, `SELECT pg_advisory_lock(7420)`); err != nil {
 		t.Fatal(err)
 	}
-	u.User = url.UserPassword("idp_host_it_svc", "it-service-password")
+	_, merr := postgres.Migrate(ctx, ownerURL)
+	_, _ = lock.Exec(ctx, `SELECT pg_advisory_unlock(7420)`)
+	lock.Close(ctx)
+	if merr != nil {
+		t.Fatal(merr)
+	}
+	// the login roles are the cluster's, not the database's: one of its own per scratch database, so that test processes can run side by side
+	svc := roleOf(ownerURL, "svc")
+	if err := postgres.EnsureLogin(ctx, ownerURL, svc, "it-service-password"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { dropRoles(base, svc, roleOf(ownerURL, "eraser")) })
+	u.User = url.UserPassword(svc, "it-service-password")
+	q := u.Query()
+	q.Set("pool_max_conns", "12") // a pool of the size of the machine, times the test processes that run side by side, is more than a cluster of 100 connections has
+	u.RawQuery = q.Encode()
 	return ownerURL, u.String()
+}
+
+// roleOf is the name of a login role of this scratch database ("idp_host_it_<hex>" is the database).
+func roleOf(ownerURL, kind string) string {
+	u, _ := url.Parse(ownerURL)
+	return "it_" + kind + "_" + strings.TrimPrefix(strings.TrimPrefix(u.Path, "/"), "idp_host_it_")
+}
+
+func dropRoles(base string, roles ...string) {
+	c, err := pgx.Connect(context.Background(), base)
+	if err != nil {
+		return
+	}
+	defer c.Close(context.Background())
+	for _, r := range roles {
+		_, _ = c.Exec(context.Background(), "DROP ROLE IF EXISTS "+r)
+	}
 }
 
 type env struct {
@@ -216,6 +250,25 @@ func newEnv(t *testing.T) *env {
 	h := &harness.Harness{Store: store, Providers: model.NewRegistry(prov), Gateways: map[string]*harness.Gateway{"edge": edge, "delegated": deleg, "session": sess}, Log: log, DeltaFlush: time.Millisecond}
 	w := &worker.Worker{ID: "it-worker", Store: store, Harness: h, Lease: 30 * time.Second, Log: log}
 	return &env{t: t, store: store, host: a, harness: h, api: srv, worker: w, model: fm, mcp: fx, mcpDeleg: fx2, mcpSession: fx3, tokens: tokens, tenantA: tenantA, tenantB: tenantB, ownerURL: ownerURL}
+}
+
+// alongside runs a worker in the background, as a server would, until stop is called; stop waits for the run it may be serving.
+func (e *env) alongside() (stop func()) {
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-done:
+				return
+			case <-time.After(100 * time.Millisecond):
+				_, _ = e.worker.Once(context.Background())
+			}
+		}
+	}()
+	return func() { close(done); wg.Wait() }
 }
 
 // drive lets the worker serve every claimable run.
@@ -1516,25 +1569,17 @@ func TestHostEndToEnd(t *testing.T) {
 			t.Fatalf("%v", got)
 		}
 		// blocking send with a worker running alongside
-		go func() {
-			for i := 0; i < 20; i++ {
-				time.Sleep(100 * time.Millisecond)
-				_, _ = e.worker.Once(context.Background())
-			}
-		}()
+		stop := e.alongside()
 		res = rpc("carol", "assistant", "message/send", map[string]any{"message": msg("second", "a2a-ctx-1"), "configuration": map[string]any{"blocking": true, "historyLength": 1}}, "3")
+		stop() // (a worker that was left running claims the next run before the test's own drive does)
 		task = res["result"].(map[string]any)
 		if task["status"].(map[string]any)["state"] != "completed" || len(task["history"].([]any)) != 1 || task["artifacts"].([]any)[0].(map[string]any)["parts"].([]any)[0].(map[string]any)["text"] != "Echo: second" {
 			t.Fatalf("%v", res)
 		}
 		// message/stream: a task, then artifact chunks, then a final status
-		go func() {
-			for i := 0; i < 20; i++ {
-				time.Sleep(100 * time.Millisecond)
-				_, _ = e.worker.Once(context.Background())
-			}
-		}()
+		stop = e.alongside()
 		_, events, _ := e.sse("POST", "/a2a/agents/assistant", "carol", map[string]any{"jsonrpc": "2.0", "id": "4", "method": "message/stream", "params": map[string]any{"message": msg("stream me", "a2a-ctx-2")}})
+		stop()
 		kinds := []string{}
 		for _, ev := range events {
 			kinds = append(kinds, fmt.Sprint(ev["result"].(map[string]any)["kind"]))
@@ -1544,8 +1589,16 @@ func TestHostEndToEnd(t *testing.T) {
 			t.Fatalf("%v %v", kinds, last)
 		}
 		// a task waiting for the owner is input-required; cancel ends it; a second cancel is refused
+		// the model is slow and a tick of a worker comes in before the test's own drive: the run must be served by one of them, and found "input-required"
+		slow := e.model.Script
+		defer func() { e.model.Script = slow }()
+		e.model.Script = func(m []fakemodel.Message, tl []string) fakemodel.Turn {
+			time.Sleep(400 * time.Millisecond)
+			return slow(m, tl)
+		}
 		res = rpc("carol", "assistant", "message/send", map[string]any{"message": msg("echo this", "a2a-ctx-3")}, "5")
 		waiting := res["result"].(map[string]any)["id"].(string)
+		time.Sleep(110 * time.Millisecond)
 		e.drive()
 		if st := rpc("carol", "assistant", "tasks/get", map[string]any{"id": waiting}, "6")["result"].(map[string]any)["status"].(map[string]any)["state"]; st != "input-required" {
 			t.Fatalf("%v", st)

@@ -485,14 +485,14 @@ func (p *Provider) Complete(ctx context.Context, req model.Request, onDelta func
 	sc := bufio.NewScanner(stream)
 	sc.Buffer(make([]byte, 64<<10), 4<<20)
 	var data []string
-	total := 0
+	total, event := 0, 0 // all the bytes read; the bytes of the event being held until its blank line
 	limit := model.StreamLimit(p.cfg.MaxStreamBytes)
 	flush := func() error {
 		if len(data) == 0 {
 			return nil
 		}
 		payload := strings.Join(data, "\n")
-		data = nil
+		data, event = nil, 0
 		if strings.TrimSpace(payload) == "[DONE]" {
 			return nil
 		}
@@ -512,7 +512,12 @@ func (p *Provider) Complete(ctx context.Context, req model.Request, onDelta func
 	for sc.Scan() {
 		line := strings.TrimSuffix(sc.Text(), "\r")
 		total += len(line)
-		if total > 100*limit { // not an answer but an endless stream of lines: the lines around the payload are bounded too, far looser
+		// what is not payload is bounded by the limit itself, as the lines were before D174: the bytes one event holds until its blank line, and all
+		// the bytes around the payload (the payload has its own bound, in flush). A long think in many chunks is payload; padding is not.
+		if line != "" {
+			event += len(line)
+		}
+		if event > limit || total-acc.payload > limit {
 			return nil, model.RunawayError("the stream is longer than the limit") // D60: an answer that does not end, not an unreadable chunk
 		}
 		switch {
