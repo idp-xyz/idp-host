@@ -673,6 +673,12 @@ func (a *API) createRun(r *http.Request, p authorization.Principal, ref, key str
 	} else {
 		return nil, false, transport.Fail(http.StatusConflict, "CONFLICT", "agent has no published release")
 	}
+	// D202: the view tickets of the images are looked at before anything else is paid for: kind view, this tenant, this run, this file. The level
+	// each claims is raised into the descriptor after the request's digest is taken (the digest is of the request as it was sent).
+	viewLevels, err := opts.PeekViewTickets(p.Tenant, in.RunID)
+	if err != nil {
+		return nil, false, transport.Fail(http.StatusUnprocessableEntity, "INVALID", err.Error())
+	}
 	// An idempotent replay is answered, and a request the thread would refuse is refused, before anything is exchanged, listed,
 	// rewritten or retrieved (D69): the digest is of the request as the caller sent it, which the gateway's catalogue and the CMI do not
 	// change.
@@ -738,6 +744,7 @@ func (a *API) createRun(r *http.Request, p authorization.Principal, ref, key str
 		look = a.catalogue(r.Context(), doc.Effective().Tools.Gateway, cred)
 	}
 	outw := files.outward(r.Context(), p.Tenant, doc, look)
+	opts.RaiseSensitivity(viewLevels) // D202: the level that is screened and stored is the higher of the descriptor's and the ticket's
 	opts.Attachments, withheld, ceiling = files.screen(p.Tenant, outw, opts.Attachments)
 	// D44: the same trigger (a model outside the enterprise, or a tool that sends content out) screens the CMI context
 	// entries; the ceiling is recorded in the run's input so that a refresh applies the rule the run was created under.
@@ -757,9 +764,12 @@ func (a *API) createRun(r *http.Request, p authorization.Principal, ref, key str
 	if trigger != "" {
 		input.ContextCeiling, input.ContextTrigger, input.ContextVia = ceiling, trigger, outw.Via
 	}
-	for _, at := range opts.Attachments {
-		at.Ticket = ""
+	viewed := viewedRefs(opts.Attachments)
+	for _, at := range opts.StoredAttachments() { // neither ticket is stored with the run (D37, D202)
 		input.Attachments = append(input.Attachments, at)
+		if _, ok := viewed[at.Ref]; ok {
+			input.ImageRefs = append(input.ImageRefs, at.Ref)
+		}
 	}
 	if input.Tools == nil {
 		input.Tools = []agui.Tool{}
@@ -1128,11 +1138,7 @@ func newUUID() string { return postgres.NewUUID() }
 // run is for, without the tickets of attachments (they are signed afresh for each request). What the HOST derives from the gateway's
 // catalogue and the CMI is not in it.
 func rawRequestHash(agentID, releaseID string, in agui.RunAgentInput, opts run.Options) (string, error) {
-	atts := make([]run.Attachment, 0, len(opts.Attachments))
-	for _, at := range opts.Attachments {
-		at.Ticket = ""
-		atts = append(atts, at)
-	}
+	atts := opts.StoredAttachments() // without either ticket: they are signed afresh for each request (D37, D202)
 	return canonical.Digest(map[string]any{"agent": agentID, "release": releaseID, "messages": in.Messages, "tools": in.Tools, "context": in.Context,
 		"props": run.WithoutFileOptions(in.ForwardedProps), "attachments": atts, "delivery": opts.Delivery != nil, "toolExecution": opts.ToolExecution,
 		"maxOutputTokens": opts.MaxOutputTokens, "executionRef": opts.ExecutionRef})
@@ -1144,4 +1150,15 @@ func routePattern(r *http.Request) string {
 		return r.Pattern
 	}
 	return "(unmatched)"
+}
+
+// viewedRefs are the refs of the attachments that came with a view ticket.
+func viewedRefs(atts []run.Attachment) map[string]struct{} {
+	out := map[string]struct{}{}
+	for _, a := range atts {
+		if a.ViewTicket != "" {
+			out[a.Ref] = struct{}{}
+		}
+	}
+	return out
 }

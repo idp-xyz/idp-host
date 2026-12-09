@@ -68,6 +68,21 @@ type HostMeta struct {
 	Run    string `json:"run,omitempty"`    // the run that wrote the message
 	Signal string `json:"signal,omitempty"` // class[:code] of a failure; empty for a call that did not fail in a way the loop guard counts
 	Advice string `json:"advice,omitempty"` // read by the model after the (untrusted) result, never inside it
+	// AdviceKind is AdviceProgress for the progress check's advice (D211): it is read only in the run that wrote it. The advice of a failure
+	// (D157) has none and stays in every later run's view.
+	AdviceKind string `json:"adviceKind,omitempty"`
+	// Images (on a user message): the images the member attached to the run that wrote it, by name and type only, never bytes (D202). A later
+	// run reads a placeholder in their place.
+	Images []HostImage `json:"images,omitempty"`
+}
+
+// AdviceProgress is the HostMeta.AdviceKind of the progress check.
+const AdviceProgress = "progress"
+
+// HostImage is what the thread keeps of an image attached to a run.
+type HostImage struct {
+	Name      string `json:"name"`
+	MediaType string `json:"mediaType"`
 }
 
 // WithoutHost returns the messages as the API shows them: without the HOST's notes.
@@ -428,6 +443,12 @@ const (
 	// CustomAttachmentWithheld: a file the member attached was not given to the run, because it is classified above
 	// what may reach an external model and the release may use one (D43).
 	CustomAttachmentWithheld = "idp.host/attachment.withheld"
+	// CustomImageShown: an image was given to a model that can see it (D202): {ref, mediaType, origWidth, origHeight, width, height, bytes, removed[], resumed}.
+	// CustomImageRefused: an image was not shown: {ref, reason[, provider, model]}. CustomImageUnsupported: a candidate that cannot see was asked
+	// while the run has images: {step, provider, model, images}. None of them carries any content of an image.
+	CustomImageShown       = "idp.host/image.shown"
+	CustomImageRefused     = "idp.host/image.refused"
+	CustomImageUnsupported = "idp.host/image.unsupported"
 	// CustomContextWithheld: CMI context entries classified above the ceiling were not given to the run (D44):
 	// {count, byLevel, ceiling, trigger, via?}.
 	CustomContextWithheld = "idp.host/context.withheld"

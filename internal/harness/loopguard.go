@@ -22,6 +22,9 @@ import (
 )
 
 const (
+	// progressAdviseAt: the steps in which one tool succeeded that get the progress advice, once (D211). A constant like the numbers below.
+	progressAdviseAt = 15
+
 	loopAdviseAt   = 3  // the failure of one key that gets the advice
 	loopWithdrawAt = 5  // ... and the one that withdraws the tool
 	loopToolCap    = 8  // failures of any key that withdraw a tool that is not open-world
@@ -63,11 +66,12 @@ type loopGuard struct {
 	withdrawn map[string]bool // the tools the run no longer offers
 	seen      map[string]bool // what was already counted in a step (step id + key)
 	streak    map[string]int  // transient outcomes of a tool in a row (D164)
+	progress  map[string]int  // the steps in which a tool succeeded; never cleared (D211)
 	denied    int             // calls of withdrawn tools refused in a row (D165)
 }
 
 func newLoopGuard() *loopGuard {
-	return &loopGuard{counts: map[string]int{}, total: map[string]int{}, types: map[string]int{}, withdrawn: map[string]bool{}, seen: map[string]bool{}, streak: map[string]int{}}
+	return &loopGuard{counts: map[string]int{}, total: map[string]int{}, types: map[string]int{}, withdrawn: map[string]bool{}, seen: map[string]bool{}, streak: map[string]int{}, progress: map[string]int{}}
 }
 
 const (
@@ -283,6 +287,15 @@ func (g *loopGuard) observe(stepID string, kind int, tool string, f loopFail) (a
 			}
 		}
 		delete(g.total, tool)
+		sk := stepID + "\x04" + tool // D211: a step counts once, as a parallel group of failures does (D152)
+		if g.seen[sk] {
+			return "", 0
+		}
+		g.seen[sk] = true
+		g.progress[tool]++
+		if g.progress[tool] == progressAdviseAt { // (==, so once; a rebuilt guard counts the same steps and does not say it again)
+			return "progress", g.progress[tool]
+		}
 		return "", 0
 	case loopFailure:
 		if g.withdrawn[tool] {
@@ -345,6 +358,24 @@ func loopAdvice(subagent bool, action string, n int, class string) string {
 	return b.String()
 }
 
+// progressAdvice is what the model reads, after the result and outside what is untrusted, when one tool has succeeded in 15 steps of a run (D211).
+func progressAdvice(subagent bool, n int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "[HOST] 这个工具在本次运行里已经成功用了 %d 步。如果离目标没有更近，就停下来，", n)
+	if subagent {
+		b.WriteString("在回答里说明没能做到的部分，交给调用你的一方。")
+	} else {
+		b.WriteString("告诉成员你没能做到什么。")
+	}
+	fmt.Fprintf(&b, " (You have used this tool successfully in %d steps of this run. If this is not converging, stop and ", n)
+	if subagent {
+		b.WriteString("state in your answer what you could not do, for the party that called you.)")
+	} else {
+		b.WriteString("tell the member what you could not do.)")
+	}
+	return b.String()
+}
+
 func (t *turn) subagentRun() bool { return t.rc.Run.ParentRunID != "" }
 
 // withdrawnText is what a call of a withdrawn tool is refused with.
@@ -400,6 +431,10 @@ func (t *turn) loopObserve(tc run.ToolCall, o *callOutcome) []agui.Event {
 	action, n := t.lg.observe(tc.MessageID, kind, tc.Tool, f)
 	if action == "" {
 		return nil
+	}
+	if action == "progress" {
+		o.advice, o.adviceKind = progressAdvice(t.subagentRun(), n), agui.AdviceProgress
+		return []agui.Event{agui.Custom(agui.CustomToolLoop, map[string]any{"tool": tc.Tool, "class": "progress", "code": "steps", "count": n, "action": "advise"})}
 	}
 	o.advice = loopAdvice(t.subagentRun(), action, n, f.class)
 	return []agui.Event{agui.Custom(agui.CustomToolLoop, map[string]any{"tool": tc.Tool, "class": f.class, "code": f.code, "count": n, "action": action})}

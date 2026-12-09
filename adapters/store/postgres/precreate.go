@@ -225,3 +225,32 @@ func (s *Store) Preflight(ctx context.Context, tenant, threadID, owner, agentRef
 		return nil
 	})
 }
+
+// attachImages marks the run's user message, the last new one the thread took, as the one the run's images belong to (D202): its id goes to
+// in.ImageMessage and the message gets a note with the name and type of each image (never a byte), which a later run reads as a placeholder.
+// The messages the caller gave are not changed. "" when the run has no image or no new user message.
+func attachImages(runID string, in *run.Input, fresh []agui.Message) (string, []agui.Message) {
+	if len(in.ImageRefs) == 0 {
+		return "", fresh
+	}
+	var notes []agui.HostImage
+	viewed := map[string]bool{}
+	for _, ref := range in.ImageRefs {
+		viewed[ref] = true
+	}
+	for _, a := range in.Attachments {
+		if viewed[a.Ref] {
+			notes = append(notes, agui.HostImage{Name: a.Name, MediaType: a.MediaType})
+		}
+	}
+	for i := len(fresh) - 1; i >= 0; i-- {
+		if fresh[i].Role != agui.RoleUser {
+			continue
+		}
+		out := append([]agui.Message(nil), fresh...)
+		out[i].Host = &agui.HostMeta{Run: runID, Images: notes}
+		in.ImageMessage = out[i].ID
+		return out[i].ID, out
+	}
+	return "", fresh
+}

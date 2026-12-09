@@ -109,10 +109,55 @@ func (p *Provider) Name() string { return p.cfg.Name }
 
 type wireMessage struct {
 	Role             string         `json:"role"`
-	Content          *string        `json:"content"`
+	Content          any            `json:"content"` // *string, or the parts of a user message that carries images (D202)
 	ReasoningContent *string        `json:"reasoning_content,omitempty"`
 	ToolCalls        []wireToolCall `json:"tool_calls,omitempty"`
 	ToolCallID       string         `json:"tool_call_id,omitempty"`
+}
+
+type wirePart struct {
+	Type     string        `json:"type"`
+	Text     string        `json:"text,omitempty"`
+	ImageURL *wireImageURL `json:"image_url,omitempty"`
+}
+
+type wireImageURL struct {
+	URL string `json:"url"`
+}
+
+// base64RE: what the HOST encodes an image with; a value that is not that is not put in a data URL.
+var base64Safe = func(s string) bool {
+	if s == "" || len(s)%4 != 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '+', c == '/':
+		case c == '=' && i >= len(s)-2:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// userContent is the content of a user message: its text, and the images given for it (D202) after the text, as image_url parts with data URLs.
+// An image of any type but png and jpeg, or whose encoding is not base64, is left out.
+func userContent(text string, images []model.Image) any {
+	var parts []wirePart
+	for _, im := range images {
+		if (im.MediaType != "image/png" && im.MediaType != "image/jpeg") || !base64Safe(im.Base64) {
+			continue
+		}
+		parts = append(parts, wirePart{Type: "image_url", ImageURL: &wireImageURL{URL: "data:" + im.MediaType + ";base64," + im.Base64}})
+	}
+	if len(parts) == 0 {
+		return str(text)
+	}
+	if text != "" {
+		parts = append([]wirePart{{Type: "text", Text: text}}, parts...)
+	}
+	return parts
 }
 
 type wireToolCall struct {
@@ -172,7 +217,7 @@ func (p *Provider) build(req model.Request, stream bool) (map[string]any, string
 		case agui.RoleDeveloper, agui.RoleSystem:
 			msgs = append(msgs, wireMessage{Role: "system", Content: str(m.Content)})
 		case agui.RoleUser:
-			msgs = append(msgs, wireMessage{Role: "user", Content: str(m.Content)})
+			msgs = append(msgs, wireMessage{Role: "user", Content: userContent(m.Content, req.Images[m.ID])})
 		case agui.RoleAssistant:
 			w := wireMessage{Role: "assistant"}
 			if m.Content != "" || len(m.ToolCalls) == 0 {

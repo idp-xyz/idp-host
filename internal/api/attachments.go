@@ -227,3 +227,29 @@ func withheldNote(withheld []run.Attachment, ceiling string) string {
 	}
 	return strings.TrimSpace(b.String())
 }
+
+// ScreenImages says which of a run's attachments (by ref) may be shown to a model now (D202, design 15.7). A worker that fetches the images
+// screens them again, because the configuration may have changed since the run was created: the model side (which providers are the
+// enterprise's own, the ceiling, the sub-agents) is judged as of now, and the stricter of that and what the run was created under holds. The tool
+// side is what the run recorded when it was created (Input.ExternalTools): the gateway's catalogue cannot be read again without the caller's
+// credential. The sensitivity compared is the one stored with the attachment, the higher of the descriptor's and the view ticket's claim.
+func (p FilePolicy) ScreenImages(ctx context.Context, tenant string, doc *agent.Document, in run.Input) map[string]bool {
+	out := make(map[string]bool, len(in.Attachments))
+	now := p.outward(ctx, tenant, doc, nil)
+	screened := now.Trigger != "" || in.ExternalTools || in.ContextTrigger != ""
+	ceiling := "internal"
+	if p.Ceiling != nil {
+		ceiling = p.Ceiling(tenant)
+	}
+	limit, _ := run.SensitivityRank(ceiling)
+	if in.ContextCeiling != "" {
+		if recorded, ok := run.SensitivityRank(in.ContextCeiling); ok && recorded < limit {
+			limit = recorded
+		}
+	}
+	for _, a := range in.Attachments {
+		rank, ok := run.SensitivityRank(a.Sensitivity)
+		out[a.Ref] = !screened || (ok && rank <= limit)
+	}
+	return out
+}

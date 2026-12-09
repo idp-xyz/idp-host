@@ -473,12 +473,29 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 	if !apiEnabled && workers <= 0 {
 		return errors.New("idp-host worker needs IDP_HOST_WORKERS >= 1")
 	}
+	// D43: the providers the operator declared to be the enterprise's own; files above the ceiling go to no other
+	externalTools := map[string][]string{} // D44: tools that send content outside the enterprise, by gateway
+	for _, g := range cfg.Gateways {
+		if len(g.ExternalTools) > 0 {
+			externalTools[g.Name] = g.ExternalTools
+		}
+	}
+	localProviders := map[string]bool{}
+	for _, p := range cfg.Providers {
+		if !p.IsExternal() {
+			localProviders[p.Name] = true
+		}
+	}
+	filePolicy := api.FilePolicy{Local: localProviders, Ceiling: cfg.Files.Ceiling, ExternalTools: externalTools, Release: store.GetReleaseByDigest}
 	hostname, _ := os.Hostname()
 	var wg sync.WaitGroup
 	wctx, cancelWorkers := context.WithCancel(ctx)
 	defer cancelWorkers()
 	if workers > 0 {
-		h := &harness.Harness{Store: store, Providers: registry, Gateways: gateways, Classifiers: classifiers, A2A: a2aClient, CMI: cmiClient, CMIKey: cmiKey, CMIToken: cmiToken, CMIRefresh: cmiRefresh, Router: router, Remember: remember, Retry: retry, ModelContext: cfg.ModelContext(), ModelOutput: cfg.ModelOutput(), ProviderSettings: settings, Metrics: worker.NewMetrics(metrics), Log: log}
+		h := &harness.Harness{Store: store, Providers: registry, Gateways: gateways, Classifiers: classifiers, A2A: a2aClient, CMI: cmiClient, CMIKey: cmiKey, CMIToken: cmiToken, CMIRefresh: cmiRefresh, Router: router, Remember: remember, Retry: retry, ModelContext: cfg.ModelContext(), ModelOutput: cfg.ModelOutput(), ProviderSettings: settings, Metrics: worker.NewMetrics(metrics), Log: log, ModelImages: cfg.ModelImages()}
+		if h.Images, err = imageConfig(cfg, filePolicy); err != nil { // D202: how the images are fetched and prepared; without files.viewUrl none is shown
+			return err
+		}
 		if observability.Exporting() { // D57: the worker's spans are made when a collector is configured, and only then
 			h.Tracer, h.TraceProviders = tp.Tracer("idp-host/worker"), traceProviders
 		}
@@ -496,20 +513,7 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 		wg.Wait()
 		return nil
 	}
-	// D43: the providers the operator declared to be the enterprise's own; files above the ceiling go to no other
-	externalTools := map[string][]string{} // D44: tools that send content outside the enterprise, by gateway
-	for _, g := range cfg.Gateways {
-		if len(g.ExternalTools) > 0 {
-			externalTools[g.Name] = g.ExternalTools
-		}
-	}
-	localProviders := map[string]bool{}
-	for _, p := range cfg.Providers {
-		if !p.IsExternal() {
-			localProviders[p.Name] = true
-		}
-	}
-	srvAPI := &api.API{OutputSettings: settings, Files: api.FilePolicy{Local: localProviders, Ceiling: cfg.Files.Ceiling, ExternalTools: externalTools}, Store: store, Auth: verifier, Gateways: gatewayAuth, Providers: registry.Names(), Log: log, Metrics: metrics, Version: version, CMI: cmiClient, CMIKey: cmiKey, CMIToken: cmiToken, CMIAuth: cmiAuth}
+	srvAPI := &api.API{OutputSettings: settings, Files: filePolicy, Store: store, Auth: verifier, Gateways: gatewayAuth, Providers: registry.Names(), Log: log, Metrics: metrics, Version: version, CMI: cmiClient, CMIKey: cmiKey, CMIToken: cmiToken, CMIAuth: cmiAuth}
 	for _, role := range strings.Split(env("IDP_HOST_MEMBER_ROLES", ""), ",") { // D68: who may have the knowledge tools; none configured: nobody
 		if role = strings.TrimSpace(role); role != "" {
 			srvAPI.MemberRoles = append(srvAPI.MemberRoles, role)

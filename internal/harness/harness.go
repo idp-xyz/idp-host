@@ -199,6 +199,10 @@ type Harness struct {
 	// its reasoning back (reasoningRoundTrip), whether it thinks by default, and the identity of its endpoint. A provider without an entry
 	// keeps no reasoning, sends none, and does not think by default.
 	ProviderSettings map[string]model.ProviderSettings
+	// ModelImages says which models can see images and what an image costs them (D203, D205), by "provider/model". A model that is not in it
+	// cannot see. Images is how the images are fetched and prepared (D202); the zero value shows none.
+	ModelImages map[string]model.ImagePolicy
+	Images      ImageConfig
 }
 
 // The caps of provider state (D174): one message's reasoning, and all of a thread's. Variables so that tests measure them in kilobytes.
@@ -312,7 +316,14 @@ type turn struct {
 	learnedThinks  map[string]bool                      // candidates that refused a request as one that thinks (D198)
 	endText        string                               // the words a dead-ended run ends with, said in an earlier message (D174)
 	extraRaw       float64                              // the raw estimate of the reasoning the request in flight carries (D174)
+	img            *imageRun                            // the images of this claim (D202)
+	resumed        bool                                 // the run had taken steps before this claim: image.shown says so
+	lastImages     *imageUsage                          // what the request that was answered carried of images, for the usage event
 }
+
+// imageUsage is what is recorded of a request with images in place of the correction of D52 (D206): the estimate of the images and what the
+// provider's count leaves over once the text's estimate and the images' are taken from it.
+type imageUsage struct{ tokens, residual int }
 
 // ctxLock is a mutex whose wait ends with a context: a call that is cancelled or past its deadline does not stay queued behind a renewal that
 // may take half a minute. The zero value is ready.
@@ -386,6 +397,7 @@ func (h *Harness) Run(ctx context.Context, c *run.Claim) (err error) {
 	}
 	t = &turn{h: h, ctx: ctx, claim: c, rc: rc, def: rc.Release.Effective(), messages: rc.Messages, stop: run.StopChan(ctx), frontend: map[string]bool{}, visible: map[string]bool{}, external: map[string]bool{}, marked: map[string]bool{}, gatewayExt: map[string]bool{}, repeatable: map[string]bool{}, readOnly: map[string]bool{}, openWorld: map[string]bool{}, memberText: map[string]bool{},
 		subagents: map[string]agent.EmbeddedSubagent{}, resources: rc.Release.OnDemandResources()}
+	t.resumed = rc.Run.StepCount > 0
 	if t.noTools() {
 		if t.def.Output == nil && (len(t.def.Tools.Allow) > 0 || len(t.def.Context.Tools) > 0 || len(rc.Release.Subagents) > 0 || len(rc.Run.Input.Tools) > 0 || len(t.resources) > 0) {
 			// D192: the release was compiled when its candidates gave their reasoning back, and one no longer does: its tools are withheld, and the run says so
@@ -1118,7 +1130,7 @@ func (t *turn) redactTickets(s string) string {
 	if t.tickets == nil {
 		return s
 	}
-	for _, tk := range append(append([]string(nil), t.tickets.Read...), t.tickets.Write) {
+	for _, tk := range append(append(append([]string(nil), t.tickets.Read...), t.tickets.View...), t.tickets.Write) {
 		if tk != "" {
 			s = strings.ReplaceAll(s, tk, "[file ticket]")
 		}
@@ -1324,12 +1336,12 @@ func (t *turn) answerSourced(tc run.ToolCall, state, result, errText string, src
 }
 
 // hostNote is what the HOST writes on a tool message besides the result (D156).
-type hostNote struct{ signal, advice string }
+type hostNote struct{ signal, advice, kind string }
 
 // toolMessage is the thread's message of a call's answer, stamped with the run that wrote it.
 func (t *turn) toolMessage(tc run.ToolCall, result, errText string, n hostNote) agui.Message {
 	return agui.Message{ID: "tool_" + tc.ID, Role: agui.RoleTool, ToolCallID: tc.ID, Content: result, Error: errText,
-		Host: &agui.HostMeta{Run: t.rc.Run.ID, Signal: n.signal, Advice: n.advice}}
+		Host: &agui.HostMeta{Run: t.rc.Run.ID, Signal: n.signal, Advice: n.advice, AdviceKind: n.kind}}
 }
 
 // answerNote is answerSourced with the HOST's note on the message.
@@ -1351,7 +1363,12 @@ func (t *turn) answerNote(tc run.ToolCall, state, result, errText string, n host
 
 // buildAnswer is the answer of a call as the store writes it (see answerSourced).
 func (t *turn) buildAnswer(tc run.ToolCall, state, result, errText string, src *run.SourceBatch, used int, events ...agui.Event) run.Answer {
-	msg := t.toolMessage(tc, result, errText, hostNote{})
+	return t.buildAnswerNote(tc, state, result, errText, hostNote{}, src, used, events...)
+}
+
+// buildAnswerNote is buildAnswer with the HOST's note on the message (the progress advice of a successful web call is one).
+func (t *turn) buildAnswerNote(tc run.ToolCall, state, result, errText string, n hostNote, src *run.SourceBatch, used int, events ...agui.Event) run.Answer {
+	msg := t.toolMessage(tc, result, errText, n)
 	content := result
 	if errText != "" && content == "" {
 		content = "error: " + errText
@@ -1379,6 +1396,7 @@ func (t *turn) answerCited(tc run.ToolCall, build func(first int, tree *run.Tree
 // and the result is recorded as having no numbers; otherwise the text is made by run.RenderWeb with the HOST's numbers.
 func (t *turn) answerWeb(tc run.ToolCall, o callOutcome, events []agui.Event) error {
 	wc := *o.web
+	note := hostNote{advice: o.advice, kind: o.adviceKind} // (a success has no failure signal; the progress advice, when it is due, is written)
 	limit := t.limits.ToolResultBytes
 	// the text is written from the structure when it is valid against the schema the tool listed; idp-web's own text is then not read
 	st, reason := run.ParseStructured(t.callCtx, o.schema, o.structured)
@@ -1388,10 +1406,10 @@ func (t *turn) answerWeb(tc run.ToolCall, o callOutcome, events []agui.Event) er
 			result = run.NeutraliseText(result, limit) // D72: it has no number of its own to keep, and nothing in it may look like one
 		}
 		if wc.Present { // an empty list of citations: a search that found nothing, not a result without numbers
-			return t.answerSourced(tc, o.state, result, o.errText, nil, events...)
+			return t.answerNote(tc, o.state, result, o.errText, note, nil, events...)
 		}
 		ev := agui.Custom(agui.CustomCitationsUnnumbered, map[string]any{"toolCallId": tc.ID, "tool": tc.Tool, "reason": "no_structured_citations", "structure": reason})
-		return t.answerSourced(tc, o.state, result, o.errText, &run.SourceBatch{Unnumbered: 1}, append(events, ev)...)
+		return t.answerNote(tc, o.state, result, o.errText, note, &run.SourceBatch{Unnumbered: 1}, append(events, ev)...)
 	}
 	return t.answerCited(tc, func(first int, tree *run.TreeNumbers) run.Answer {
 		var r run.WebRendered
@@ -1414,7 +1432,7 @@ func (t *turn) answerWeb(tc run.ToolCall, o callOutcome, events []agui.Event) er
 		if st != nil {
 			src.Invalid = 0
 		}
-		return t.buildAnswer(tc, o.state, r.Text, o.errText, src, r.Used, append(append([]agui.Event(nil), events...), ev)...)
+		return t.buildAnswerNote(tc, o.state, r.Text, o.errText, note, src, r.Used, append(append([]agui.Event(nil), events...), ev)...)
 	})
 }
 
@@ -1430,6 +1448,7 @@ type callOutcome struct {
 	res                    *mcpclient.CallResult
 	signal                 string // D156: how the call failed, as the loop guard reads it (class[:code], or "ignored"); the HOST's note on the message
 	advice                 string // the loop guard's advice, which the model reads after the result
+	adviceKind             string // agui.AdviceProgress for the progress check's advice (D211); "" for a failure's
 	ok                     bool   // the call went through and the tool did not report an error
 	interrupted            bool   // the deadline or a cancel reached the call (D46)
 	failure                error  // the credential cannot be used (D38), or a store error from asking for it: the run ends with it
@@ -1504,7 +1523,7 @@ func (t *turn) settleOutcome(tc run.ToolCall, o callOutcome) (bool, error) {
 	if o.web != nil && o.ok {
 		err = t.answerWeb(tc, o, events)
 	} else {
-		err = t.answerNote(tc, o.state, o.result, o.errText, hostNote{signal: o.signal, advice: o.advice}, nil, events...)
+		err = t.answerNote(tc, o.state, o.result, o.errText, hostNote{signal: o.signal, advice: o.advice, kind: o.adviceKind}, nil, events...)
 	}
 	if err != nil {
 		return o.ok, err
@@ -2108,6 +2127,10 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 		parts = append(parts, tool.Description, string(tool.Parameters))
 	}
 	needs := model.Needs{Tools: len(tools) > 0, EstimatedInput: model.EstimateTokens(parts...), MaxOutputTokens: t.def.Model.MaxOutputTokens}
+	if err := t.ensureImages(); err != nil { // D202: once per claim, before the first candidate that can see is asked, and only if one can
+		return nil, st, err
+	}
+	t.imageRouting(&needs) // D206: images count for a candidate that can see them, and only for it
 	refs, decisions := h.Router.Order(t.def.Model, needs)
 	if len(refs) == 0 {
 		st.ErrorCode = "no_candidate"
@@ -2187,6 +2210,10 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 			// assistant message in it (the first request of a thread has none, and a 400 there is not about reasoning that was never given)
 			thinkingWithTools := ps.RoundTrip && len(tools) > 0 && effort != model.EffortOff && t.hasAssistantMessage()
 			lim := t.outputLimit(ref) // D60: an output limit is always sent
+			ci, ierr := t.candidateImages(step, ref, msgs)
+			if ierr != nil {
+				return nil, st, ierr
+			}
 			t.attempts++
 			msgID := h.NewMessageID()
 			mctx, cancel := context.WithCancel(t.callCtx)
@@ -2194,7 +2221,7 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 			s := &streamer{t: t, msgID: msgID, last: h.Now(), cancel: cancel, out: t.output, strict: t.def.Guards.Output.Strict || t.def.Output != nil, structured: t.def.Output != nil}
 			start := h.Now()
 			watch := model.NewStopwatch(h.Now) // D54: the adapter says when the request was sent and when the first output came
-			resp, err := p.Complete(mctx, model.Request{Model: ref.Model, Instructions: t.def.Instructions, Messages: msgs, Tools: tools, ToolChoiceNone: t.forbidAll(),
+			resp, err := p.Complete(mctx, model.Request{Model: ref.Model, Instructions: t.def.Instructions, Messages: ci.msgs, Images: ci.images, Tools: tools, ToolChoiceNone: t.forbidAll(),
 				Temperature: temperature, PresencePenalty: presence, MaxOutputTokens: lim.tokens, Effort: effort, Reasoning: sentReasoning, Output: t.structuredRequest(), Watch: watch}, s.delta)
 			cancel()
 			h.hook("model-call")
@@ -2254,11 +2281,18 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 			endSpan(t.logAttempt(ref, st.Latency, timing, err, s.blocked != "", resp), resp, timing)
 			cut := t.callCtx.Err() != nil // the deadline, a cancel or a stopped worker ended the call (D46)
 			if cut && err != nil {
-				t.estimateAttempt(s, &st, spent, needs.EstimatedInput+int(t.extraRaw)) // H6: a call cut short reports no usage, and it is still spent
+				t.estimateAttempt(s, &st, spent, needs.EstimatedInput+int(t.extraRaw+ci.noteTokens)+ci.tokens) // H6: a call cut short reports no usage, and it is still spent
 			}
-			h.Router.Observe(ref, st.Latency, err != nil && s.blocked == "" && !cut) // (an answer that did not hold never gets here, D131)
+			var meErr *model.Error
+			errors.As(err, &meErr)
+			// D209: a refusal of a request that carried images, from a candidate that has not answered one in this claim, is taken to be about the
+			// images: it is not the candidate's failure, and is not told to the router
+			imageRefusal := err != nil && len(ci.sent) > 0 && !cut && s.blocked == "" && !s.streamed() && !t.imgs().answered[candKey(ref)] && imageFault(meErr)
+			if !imageRefusal {
+				h.Router.Observe(ref, st.Latency, err != nil && s.blocked == "" && !cut) // (an answer that did not hold never gets here, D131)
+			}
 			if ferr := s.finish(); ferr != nil {
-				t.estimateAttempt(s, &st, spent, needs.EstimatedInput+int(t.extraRaw)) // fenced while streaming (the conversation was deleted): the call is spent all the same
+				t.estimateAttempt(s, &st, spent, needs.EstimatedInput+int(t.extraRaw+ci.noteTokens)+ci.tokens) // fenced while streaming (the conversation was deleted): the call is spent all the same
 				return nil, st, ferr
 			}
 			if s.blocked != "" {
@@ -2266,6 +2300,12 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 				return nil, st, &guardBlock{rule: s.blocked, detail: "the output matched a blocked pattern while streaming"}
 			}
 			if err == nil {
+				if learn, probing := t.imgs().probe[candKey(ref)]; probing && len(ci.sent) == 0 {
+					delete(t.imgs().probe, candKey(ref))
+					if learn { // D215: the same request without the images was answered: it was them
+						learnNoVision(candKey(ref))
+					}
+				}
 				resp.Message.ID = msgID
 				st.ErrorCode = "" // an earlier attempt or candidate failed (D45); the step did not
 				st.Failed = failed
@@ -2276,7 +2316,15 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 				if t.def.Output != nil {
 					prompt = t.lastPrompt // the last attempt's own, not the sum of the attempts
 				}
-				t.corr.Observe(t.viewRaw+t.extraRaw, prompt) // D52: PromptTokens is the whole prompt, the cached part included (D54); the reasoning counts where the request carried it (D174)
+				t.lastImages = nil
+				if len(ci.sent) > 0 {
+					// D206: the images are a term of their own that is not corrected, and a request that carries them says nothing about the text's
+					// estimate: the correction is left alone, and what the provider's count leaves over is recorded to calibrate imagePixelsPerToken
+					t.imgs().answered[candKey(ref)] = true
+					t.lastImages = &imageUsage{tokens: ci.tokens, residual: prompt - int((t.viewRaw+t.extraRaw+ci.noteTokens)*t.corr.Factor()+0.5) - ci.tokens}
+				} else {
+					t.corr.Observe(t.viewRaw+t.extraRaw+ci.noteTokens, prompt) // D52 (D217: the images note is in the request, so it is in the estimate): PromptTokens is the whole prompt, the cached part included (D54); the reasoning counts where the request carried it (D174)
+				}
 				if gerr := t.guardOutput(resp); gerr != nil {
 					st.ErrorCode = "guard_blocked"
 					if errors.Is(gerr, errInterrupted) {
@@ -2328,6 +2376,34 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 			st.ErrorCode = errorCode(me)
 			if me.Code == "canceled" {
 				return nil, st, err
+			}
+			if _, probing := t.imgs().probe[candKey(ref)]; probing && len(ci.sent) == 0 {
+				// D215: the image-free retry failed as well: the images were not what was refused. They go back to being sent in this claim, and the
+				// error is the D56/D183 machinery's, as before
+				delete(t.imgs().probe, candKey(ref))
+				t.imgs().off[candKey(ref)] = false
+			}
+			if len(ci.sent) > 0 && !cut && !s.streamed() && !t.imgs().answered[candKey(ref)] && (imageFault(me) || (me.Code == "status" && (me.Status == 500 || me.Status == 501) && (!me.Retryable || attempt >= policy.Attempts))) {
+				// D209, the safety net for images: a candidate that has not answered a request with these images in this claim refused one (a 400, a
+				// 413, a context-length refusal, or a 500 or 501 that outlasted the retries). It is asked once more without them, told they could not
+				// be received, and not asked with them again in this claim, nor, for ten minutes, by any run of this process. The status and the shape
+				// of the request decide; the provider's words are not read. It goes before the thinking net (D183): that one sees the next 400.
+				// Nothing is learned yet (D215): the process is taught only when the image-free retry works, and never from a refusal that may be about
+				// the size of the text (context length) or about an outage (5xx).
+				k := candKey(ref)
+				t.imgs().off[k] = true
+				t.imgs().probe[k] = me.Code == "status" && (me.Status == http.StatusBadRequest || me.Status == http.StatusRequestEntityTooLarge)
+				if me.Detail != "" {
+					h.Log.Warn("model call failed", "run", t.claim.RunID, "step", step, "attempt", attempt, "provider", ref.Provider, "model", ref.Model, "code", st.ErrorCode, "detail_bytes", len(me.Detail))
+				}
+				evs := []agui.Event{agui.Custom(agui.CustomModelError, map[string]any{"step": step, "provider": ref.Provider, "model": ref.Model, "attempt": attempt, "code": st.ErrorCode, "outcome": "retry_images_off"})}
+				for _, it := range ci.sent {
+					evs = append(evs, agui.Custom(agui.CustomImageRefused, map[string]any{"ref": it.img.Ref, "reason": "provider", "provider": ref.Provider, "model": ref.Model}))
+				}
+				if aerr := h.Store.AppendEvents(t.ctx, t.claim, evs); aerr != nil {
+					return nil, st, aerr
+				}
+				continue
 			}
 			if thinkingWithTools && !offRetried && me.Code == "status" && me.Status == http.StatusBadRequest {
 				// D174, the safety net: a provider that gives its reasoning back refused a thinking request with tools although everything it asked for
@@ -2555,6 +2631,9 @@ func (t *turn) usageEvent(step int, st run.Step, u model.Usage) map[string]any {
 			sv["predictedMs"] = *s.PredictedMs
 		}
 		m["server"] = sv
+	}
+	if t.lastImages != nil { // D206: the images' estimate and what the provider's count leaves over, for the calibration of imagePixelsPerToken
+		m["imageTokens"], m["imageResidualTokens"] = t.lastImages.tokens, t.lastImages.residual
 	}
 	if len(t.attemptLog) > 1 {
 		m["attemptTimings"] = t.attemptLog
@@ -2943,7 +3022,7 @@ func (t *turn) guardedMessages() ([]agui.Message, error) {
 			}
 			m.Content = "error: " + wrapped
 		}
-		if m.Role == agui.RoleTool && m.Host != nil && m.Host.Advice != "" {
+		if m.Role == agui.RoleTool && m.Host != nil && m.Host.Advice != "" && (m.Host.AdviceKind != agui.AdviceProgress || m.Host.Run == t.rc.Run.ID) { // D211: the progress advice is for the run that earned it
 			// D157: the HOST's advice is read after the result and outside what is untrusted, so that no result can write it
 			if m.Content == "" && m.Error != "" {
 				m.Content = "error: " + m.Error
@@ -2951,6 +3030,9 @@ func (t *turn) guardedMessages() ([]agui.Message, error) {
 			m.Content += "\n\n" + m.Host.Advice
 		}
 		msgs = append(msgs, m)
+		if ph, ok := imagePlaceholder(m); ok && m.Host.Run != t.rc.Run.ID { // D202: an earlier run's images are a few words in place of the pictures
+			msgs = append(msgs, ph)
+		}
 	}
 	for ; nextNote < len(t.notes); nextNote++ {
 		msgs = append(msgs, t.notes[nextNote].msg)

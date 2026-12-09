@@ -2,6 +2,7 @@ package run
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -37,7 +38,16 @@ type Attachment struct {
 	// internal). A file above the tenant's ceiling is not given to a run whose release may use an external model (D43).
 	Sensitivity string `json:"sensitivity,omitempty"`
 	Ticket      string `json:"ticket,omitempty"`
+	// ViewTicket (contract 1.17.0, D202) lets the HOST fetch the image to show it to a model that can see. Only for image/png and
+	// image/jpeg. Like Ticket it is sealed apart from the run's input and never stored with the description.
+	ViewTicket string `json:"viewTicket,omitempty"`
 }
+
+// ViewableTypes are the media types a view ticket may be given for, and the only ones an image is shown for (D202).
+var ViewableTypes = map[string]bool{"image/png": true, "image/jpeg": true}
+
+// Viewable reports whether a file of this media type may be shown to a model as an image.
+func Viewable(mediaType string) bool { return ViewableTypes[mediaType] }
 
 // Sensitivity levels, lowest first (the CMI's, idp-cmi ADR-0001 D29).
 var sensitivityRank = map[string]int{"public": 0, "internal": 1, "confidential": 2, "restricted": 3}
@@ -149,7 +159,12 @@ func ParseOptions(raw json.RawMessage) (Options, error) {
 				var a Attachment
 				if err := strict(item, &a); err != nil || !fileRef.MatchString(a.Ref) || !validName(a.Name) || !mediaRE.MatchString(a.MediaType) ||
 					a.Size < 0 || a.Size > 1<<31 || !sha256RE.MatchString(a.SHA256) || !validTicket(a.Ticket) || seen[a.Ref] {
-					return o, fmt.Errorf("%s[%d] must be {ref, name, mediaType, size, sha256, ticket} with a distinct ref, a one-line name and a signed ticket", key, i)
+					return o, fmt.Errorf("%s[%d] must be {ref, name, mediaType, size, sha256, ticket[, sensitivity, viewTicket]} with a distinct ref, a one-line name and a signed ticket", key, i)
+				}
+				var rawItem map[string]json.RawMessage
+				_ = json.Unmarshal(item, &rawItem)
+				if _, present := rawItem["viewTicket"]; present && (!validTicket(a.ViewTicket) || !Viewable(a.MediaType)) { // present, and not a ticket (null and "" included), or not for an image
+					return o, fmt.Errorf("%s[%d].viewTicket must be a signed ticket, and only for image/png or image/jpeg", key, i)
 				}
 				var given map[string]json.RawMessage
 				_ = json.Unmarshal(item, &given)
@@ -194,6 +209,17 @@ func WithoutFileOptions(raw json.RawMessage) json.RawMessage {
 type FileTickets struct {
 	Read  []string `json:"read,omitempty"`
 	Write string   `json:"write,omitempty"`
+	// View[i] is the view ticket of attachment:i+1 ("" when it has none); absent when no attachment has one (D202). Only the HOST itself reads
+	// it, to fetch an image: it is never put in a tool's arguments (fileArguments substitutes Read only).
+	View []string `json:"view,omitempty"`
+}
+
+// ViewTicket returns the view ticket of attachment:n (1-based), "" when there is none.
+func (t *FileTickets) ViewTicket(n int) string {
+	if t == nil || n < 1 || n > len(t.View) {
+		return ""
+	}
+	return t.View[n-1]
 }
 
 // Tickets returns the options' tickets (nil when there are none).
@@ -202,11 +228,98 @@ func (o Options) Tickets() *FileTickets {
 		return nil
 	}
 	t := &FileTickets{}
+	viewed := false
 	for _, a := range o.Attachments {
 		t.Read = append(t.Read, a.Ticket)
+		t.View = append(t.View, a.ViewTicket)
+		viewed = viewed || a.ViewTicket != ""
+	}
+	if !viewed {
+		t.View = nil
 	}
 	if o.Delivery != nil {
 		t.Write = o.Delivery.Ticket
 	}
 	return t
+}
+
+// StoredAttachments is the description of the options' attachments as it is stored with the run and hashed for idempotency: without
+// either ticket (D37, D202).
+func (o Options) StoredAttachments() []Attachment {
+	out := make([]Attachment, 0, len(o.Attachments))
+	for _, a := range o.Attachments {
+		a.Ticket, a.ViewTicket = "", ""
+		out = append(out, a)
+	}
+	return out
+}
+
+// ViewClaims are what the HOST reads of a view ticket without verifying it (the Workspace verifies the signature, the audience and the
+// expiry): whom it is for, which run and which file.
+type ViewClaims struct {
+	Tenant      string `json:"tenant_id"`
+	Kind        string `json:"kind"`
+	File        string `json:"file"`
+	Run         string `json:"run"`
+	Sensitivity string `json:"sensitivity"`
+}
+
+// errViewTicket is every refusal of a view ticket: it names the attachment and never echoes the ticket.
+func errViewTicket(i int, why string) error {
+	return fmt.Errorf("%s[%d].viewTicket %s", OptAttachments, i, why)
+}
+
+// PeekViewTickets checks the view tickets of the options without verifying them (D202): kind view, the caller's tenant, this run, this very
+// file, and a sensitivity that is a level or absent. It returns the sensitivity each ticket claims ("" for an attachment without a view
+// ticket, or a ticket that claims none). The error never contains the ticket.
+func (o Options) PeekViewTickets(tenant, runID string) ([]string, error) {
+	claimed := make([]string, len(o.Attachments))
+	for i, a := range o.Attachments {
+		if a.ViewTicket == "" {
+			continue
+		}
+		parts := strings.Split(a.ViewTicket, ".")
+		if len(parts) != 3 || len(a.ViewTicket) > 8192 {
+			return nil, errViewTicket(i, "is not a ticket")
+		}
+		raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+		if err != nil {
+			return nil, errViewTicket(i, "is not a ticket")
+		}
+		var c ViewClaims
+		if json.Unmarshal(raw, &c) != nil {
+			return nil, errViewTicket(i, "is not a ticket")
+		}
+		switch {
+		case c.Kind != "view":
+			return nil, errViewTicket(i, "is not a view ticket")
+		case tenant == "" || c.Tenant != tenant:
+			return nil, errViewTicket(i, "is not for this tenant")
+		case runID == "" || c.Run != runID:
+			return nil, errViewTicket(i, "is not for this run (the request needs the runId the ticket was signed for)")
+		case c.File == "" || c.File != a.Ref:
+			return nil, errViewTicket(i, "is not for this file")
+		}
+		if c.Sensitivity != "" {
+			if _, ok := sensitivityRank[c.Sensitivity]; !ok {
+				return nil, errViewTicket(i, "claims a sensitivity that is not a level")
+			}
+		}
+		claimed[i] = c.Sensitivity
+	}
+	return claimed, nil
+}
+
+// RaiseSensitivity sets each attachment's sensitivity to the higher of its description's and the level its view ticket claims (D202): that is
+// the level that is screened and stored. A claim that is not higher changes nothing.
+func (o *Options) RaiseSensitivity(claimed []string) {
+	for i := range o.Attachments {
+		if i >= len(claimed) || claimed[i] == "" {
+			continue
+		}
+		have, _ := SensitivityRank(o.Attachments[i].Sensitivity)
+		if want, _ := SensitivityRank(claimed[i]); want > have {
+			o.Attachments[i].Sensitivity = claimed[i]
+		}
+	}
 }

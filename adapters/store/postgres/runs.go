@@ -300,7 +300,9 @@ func (s *Store) CreateRun(ctx context.Context, tenant string, in CreateRunInput)
 					return err
 				}
 			}
-			inputRaw, _ := json.Marshal(in.Input)
+			input := in.Input // (a copy: the idempotency hash above was taken of the request without the image message)
+			_, fresh = attachImages(runID, &input, fresh)
+			inputRaw, _ := json.Marshal(input)
 			deadline := s.now().Add(time.Duration(doc.Definition.Limits.RunTimeoutSeconds) * time.Second)
 			var trace, execRef, ctxPkg, traceparent any
 			if in.TraceID != "" {

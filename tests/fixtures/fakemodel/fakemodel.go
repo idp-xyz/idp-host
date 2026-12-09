@@ -1056,7 +1056,7 @@ type oaiRequest struct {
 
 func (s *Server) openai(w http.ResponseWriter, r *http.Request) {
 	var req oaiRequest
-	raw, rerr := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
+	raw, rerr := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxRequestBody))
 	if rerr != nil || json.Unmarshal(raw, &req) != nil {
 		writeJSON(w, 400, map[string]any{"error": map[string]any{"message": "bad json"}})
 		return
@@ -1064,7 +1064,7 @@ func (s *Server) openai(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.bodies = append(s.bodies, string(raw))
 	s.mu.Unlock()
-	logRequestBody(raw)
+	logRequestBody(RedactDataURLs(raw))
 	s.recordMax(req.MaxTokens)
 	s.mu.Lock()
 	s.efforts = append(s.efforts, req.ReasoningEffort)
@@ -1072,7 +1072,9 @@ func (s *Server) openai(w http.ResponseWriter, r *http.Request) {
 	var msgs []Message
 	for _, m := range req.Messages {
 		var content string
-		_ = json.Unmarshal(m.Content, &content)
+		if json.Unmarshal(m.Content, &content) != nil {
+			content = textOfParts(m.Content) // parts: the text of them (the images are the vision mode's)
+		}
 		msg := Message{Role: m.Role, Content: content, ToolCallID: m.ToolCallID}
 		for _, c := range m.ToolCalls {
 			msg.ToolCalls = append(msg.ToolCalls, Call{Name: c.Function.Name, Args: c.Function.Arguments})
@@ -1113,6 +1115,11 @@ func (s *Server) openai(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	visionReply, visionStatus, visionBody := s.vision(&req)
+	if visionStatus != 0 {
+		writeJSON(w, visionStatus, visionBody)
+		return
+	}
 	if why := s.deepSeekCheck(&req); why != "" {
 		s.mu.Lock()
 		s.strict400s++
@@ -1133,6 +1140,9 @@ func (s *Server) openai(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	turn := s.decide(msgs, tools)
+	if visionReply != "" {
+		turn = Turn{Text: visionReply}
+	}
 	emitID := ""
 	if s.DeepSeek && turn.Status == 0 && !req.thinking() {
 		turn.Reasoning = "" // a non-thinking answer has no reasoning_content
@@ -1447,7 +1457,7 @@ func logRequestBody(raw []byte) {
 	if os.Getenv(BodyLogEnv) != "1" {
 		return
 	}
-	if len(raw) > MaxLoggedBody {
+	if len(raw) > MaxLoggedBody { // (the body of a request with images is redacted before it is measured)
 		fmt.Fprintf(LogOut, "request-body-truncated %d bytes\n", len(raw))
 		return
 	}

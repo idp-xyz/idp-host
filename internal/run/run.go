@@ -252,6 +252,10 @@ type Input struct {
 	// The member's files for this run, without their tickets (D37), and whether the run may deliver files.
 	Attachments []Attachment `json:"attachments,omitempty"`
 	Delivery    bool         `json:"delivery,omitempty"`
+	// ImageRefs are the refs of the attachments that came with a view ticket (D202); ImageMessage is the id of the run's user message, the last new
+	// one the thread took, which the images belong to ("" when there is none). Neither holds a ticket or a byte.
+	ImageRefs    []string `json:"imageRefs,omitempty"`
+	ImageMessage string   `json:"imageMessage,omitempty"`
 	// What the HOST decided when the run was created about content leaving the enterprise (D44). Not part of the
 	// contract: the worker reads it so that a refresh of the context applies the rule the run was created under, even if
 	// the configuration changed since.

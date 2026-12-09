@@ -1,6 +1,7 @@
 package model
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -63,5 +64,47 @@ func TestRouterOrdersByStrategy(t *testing.T) {
 	}
 	if EstimateTokens("abcd", "efgh") != 2 || StrategyName(cost) != "cost" || StrategyName(plain) != "ordered" {
 		t.Fatal("helpers")
+	}
+}
+
+// D203, D206: with images, the strategies that choose put the candidates that can see first, in the strategy's own order within each group;
+// ordered keeps the operator's order; nobody is dropped for not seeing; the images are charged to a candidate that sees, and only to it (cost).
+func TestImagesPutVisionCandidatesFirstAndAreChargedToThem(t *testing.T) {
+	cands := []agent.Candidate{
+		{Provider: "p", Model: "text-cheap", CostPer1kInput: 0.1},
+		{Provider: "p", Model: "see-dear", CostPer1kInput: 5},
+		{Provider: "p", Model: "see-cheap", CostPer1kInput: 1},
+	}
+	order := func(strategy string, needs Needs) string {
+		r := NewRouter()
+		refs, _ := r.Order(agent.ModelProfile{Provider: "p", Model: "text-cheap", Routing: &agent.Routing{Strategy: strategy, Candidates: cands}}, needs)
+		var out []string
+		for _, ref := range refs {
+			out = append(out, ref.Model)
+		}
+		return strings.Join(out, ",")
+	}
+	see := map[string]bool{"p/see-dear": true, "p/see-cheap": true}
+	with := Needs{EstimatedInput: 1000, MaxOutputTokens: 256, Images: true, Vision: see, ImageTokens: map[string]int{"p/see-dear": 2000, "p/see-cheap": 2000}}
+	without := Needs{EstimatedInput: 1000, MaxOutputTokens: 256}
+	if got := order(agent.RouteCost, without); got != "text-cheap,see-cheap,see-dear" {
+		t.Fatalf("the control: %s", got)
+	}
+	if got := order(agent.RouteCost, with); got != "see-cheap,see-dear,text-cheap" {
+		t.Fatalf("cost with images: %s", got)
+	}
+	if got := order(agent.RouteCapability, with); got != "see-dear,see-cheap,text-cheap" && got != "see-cheap,see-dear,text-cheap" {
+		t.Fatalf("capability with images: %s", got)
+	}
+	if got := order(agent.RouteOrdered, with); got != "text-cheap,see-dear,see-cheap" {
+		t.Fatalf("ordered keeps the operator's order: %s", got)
+	}
+	// the images never drop a candidate: they are dropped from its request when they do not fit (D216); the text alone decides the window check
+	small := []agent.Candidate{{Provider: "p", Model: "see", MaxContextTokens: 2500}, {Provider: "p", Model: "text", MaxContextTokens: 2500}}
+	r := NewRouter()
+	refs, ds := r.Order(agent.ModelProfile{Provider: "p", Model: "text", Routing: &agent.Routing{Strategy: agent.RouteCost, Candidates: small}},
+		Needs{EstimatedInput: 1000, MaxOutputTokens: 256, Images: true, Vision: map[string]bool{"p/see": true}, ImageTokens: map[string]int{"p/see": 2000}})
+	if len(refs) != 2 || refs[0].Model != "see" {
+		t.Fatalf("%v %v", refs, ds)
 	}
 }

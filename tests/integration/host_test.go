@@ -1085,6 +1085,8 @@ func TestHostEndToEnd(t *testing.T) {
 		e.must(422, "POST", "/v1/agents/filer/runs", "carol", bad, "Idempotency-Key", "f2")
 	})
 
+	t.Run("images-never-stored", func(t *testing.T) { e.imagesNeverStored(t) })
+
 	t.Run("attachments-above-the-ceiling", func(t *testing.T) {
 		// D43: a file classified above the tenant's ceiling does not go to a run whose release may use an external model.
 		// The environment declares no provider local, so "fake" counts as external; the ceiling defaults to internal.

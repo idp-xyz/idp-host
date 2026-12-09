@@ -67,9 +67,24 @@ type Request struct {
 	// endpoint. The adapter of a provider that declared reasoningRoundTrip sends it as reasoning_content, and only when the request carries tools;
 	// every other adapter ignores it. Never shortened, never invented, never an empty string.
 	Reasoning map[string]string
+	// Images are the images of the run's user message, by the id of that message (D202): the adapter sends them after the message's text, as
+	// image parts, to a provider that can take them. Only a candidate that can see is given any (D203); every adapter but the OpenAI-compatible one
+	// ignores them. They are never part of agui.Message: nothing that stores a message can hold their bytes.
+	Images map[string][]Image
 	// Watch, when set, is told by the adapter when the request was sent and when the answer first produced output (D54).
 	// An adapter that streams calls it; one that does not leaves the timing absent. Never nil-checked by the caller.
 	Watch *Stopwatch
+}
+
+// Image is one prepared image of a request (D202): already decoded, scaled and re-encoded by the HOST, in memory only. Base64 is the standard
+// encoding of the bytes, made once per claim.
+type Image struct {
+	Ref       string // attachment:N
+	Name      string
+	MediaType string // image/png | image/jpeg
+	Base64    string
+	Width     int // of what is sent
+	Height    int
 }
 
 // Thinking efforts of Request.Effort.

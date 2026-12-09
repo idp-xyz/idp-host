@@ -6,6 +6,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	pathpkg "path"
 	"regexp"
@@ -28,6 +29,68 @@ type File struct {
 	CMI         *CMI         `yaml:"cmi"`         // the context infrastructure runs may draw context from (ADR-0001 D32)
 	Files       *Files       `yaml:"files"`       // which of a member's files may reach an external model (ADR-0001 D43)
 	Structured  *Structured  `yaml:"structured"`  // the HOST's own limits for structured answers (ADR-0001 D136)
+	Images      *Images      `yaml:"images"`      // what an image may be before it is shown to a model, and how many a run may have (D203)
+}
+
+// Images are the limits of the images a member attaches (D203, D204). The defaults need no configuration.
+type Images struct {
+	MaxBytes       int64 `yaml:"maxBytes"`       // one image as stored by the Workspace; default 5 MiB, 1 KiB to 64 MiB. Keep it equal to IDP_WORKSPACE_FILE_VIEW_MB
+	MaxPixels      int64 `yaml:"maxPixels"`      // width x height read from the header; default 25,000,000
+	MaxSide        int   `yaml:"maxSide"`        // the longest side; default 8192
+	MaxDecodeBytes int64 `yaml:"maxDecodeBytes"` // the estimated memory of the whole decode, scale and encode pipeline; default 192 MiB
+	MaxOutputBytes int64 `yaml:"maxOutputBytes"` // one image as it is sent; default 2 MiB
+	MaxPerRun      int   `yaml:"maxPerRun"`      // default 4, 1 to 10
+	MaxRunBytes    int64 `yaml:"maxRunBytes"`    // the images of a run, as fetched and as sent; default 20 MiB
+}
+
+// ImageLimits are the configured limits with their defaults.
+func (f *File) ImageLimits() Images {
+	var im Images
+	if f.Images != nil {
+		im = *f.Images
+	}
+	def := func(v *int64, d int64) {
+		if *v == 0 {
+			*v = d
+		}
+	}
+	def(&im.MaxBytes, 5<<20)
+	def(&im.MaxPixels, 25_000_000)
+	def(&im.MaxDecodeBytes, 192<<20)
+	def(&im.MaxOutputBytes, 2<<20)
+	def(&im.MaxRunBytes, 20<<20)
+	if im.MaxSide == 0 {
+		im.MaxSide = 8192
+	}
+	if im.MaxPerRun == 0 {
+		im.MaxPerRun = 4
+	}
+	return im
+}
+
+func (im Images) validate() error {
+	in := func(v, lo, hi int64) bool { return v == 0 || (v >= lo && v <= hi) }
+	switch {
+	case !in(im.MaxBytes, 1<<10, 64<<20):
+		return errors.New("images.maxBytes must be within [1024, 67108864]")
+	case !in(im.MaxPixels, 1<<10, 1<<30):
+		return errors.New("images.maxPixels must be within [1024, 1073741824]")
+	case !in(int64(im.MaxSide), 16, 65535):
+		return errors.New("images.maxSide must be within [16, 65535]")
+	case !in(im.MaxDecodeBytes, 16<<20, 2<<30):
+		return errors.New("images.maxDecodeBytes must be within [16777216, 2147483648]")
+	case !in(im.MaxOutputBytes, 16<<10, 32<<20):
+		return errors.New("images.maxOutputBytes must be within [16384, 33554432]")
+	case !in(int64(im.MaxPerRun), 1, 10):
+		return errors.New("images.maxPerRun must be within [1, 10]")
+	case !in(im.MaxRunBytes, 1<<20, 256<<20):
+		return errors.New("images.maxRunBytes must be within [1048576, 268435456]")
+	}
+	l := (&File{Images: &im}).ImageLimits()
+	if l.MaxBytes > l.MaxRunBytes || l.MaxOutputBytes > l.MaxRunBytes {
+		return errors.New("images.maxBytes and images.maxOutputBytes must not exceed images.maxRunBytes")
+	}
+	return nil
 }
 
 // Structured is the HOST's own validator's setting: ValidationBudget is the most (schema node, instance node) visits one validation may make
@@ -50,6 +113,12 @@ func (f *File) ValidationBudget() int {
 type Files struct {
 	ExternalModelCeiling string            `yaml:"externalModelCeiling"` // public | internal | confidential | restricted; default internal
 	Tenants              map[string]string `yaml:"tenants"`
+	// ViewURL is the base of the Workspace's internal file endpoints the HOST fetches an image from with its view ticket (D202): the image is
+	// read from {viewUrl}/view. Absent: nothing is fetched and images are never shown (image.refused unavailable). https unless ViewInsecure;
+	// no redirect is followed and no proxy is used.
+	ViewURL      string `yaml:"viewUrl"`
+	ViewCAFile   string `yaml:"viewCaFile"`
+	ViewInsecure bool   `yaml:"viewInsecure"` // plain http to the Workspace; development and a private network that is trusted only
 }
 
 // Ceiling is the level that applies to a tenant.
@@ -271,6 +340,14 @@ type Model struct {
 	EffortFallback   string                    `yaml:"effortFallback"`
 	DropParams       []string                  `yaml:"dropParams"`
 	StructuredOutput *StructuredOutput         `yaml:"structuredOutput"` // overrides the provider's
+	// Vision says the model can see images (D203): the HOST gives it the member's images, in the user message of the run. Kind openai only. The
+	// numbers that follow say what an image costs it (D205): ImagePixelsPerToken (default 784), ImageMaxTokens (16,384), ImageMinTokens (256), and
+	// ImageMaxPixels the most pixels of an image sent to it (2,000,000). They are valid with vision: true only.
+	Vision              bool `yaml:"vision"`
+	ImagePixelsPerToken int  `yaml:"imagePixelsPerToken"`
+	ImageMaxTokens      int  `yaml:"imageMaxTokens"`
+	ImageMinTokens      int  `yaml:"imageMinTokens"`
+	ImageMaxPixels      int  `yaml:"imageMaxPixels"`
 	// (the settings of D52 and D60 follow)
 	ContextWindow int `yaml:"contextWindow"` // tokens, the most one request and its answer may hold
 	// MaxOutputTokens is the most the model may write in one answer (D60): sent as the output limit of every request to it,
@@ -341,6 +418,9 @@ func (m Model) validate(kind string) error {
 			return err
 		}
 	}
+	if err := m.validateImages(kind); err != nil {
+		return err
+	}
 	c := m.Context
 	inRange := func(v, lo, hi int) bool { return v == 0 || (v >= lo && v <= hi) }
 	shareOK := func(v, lo, hi float64) bool { return v == 0 || (v > lo && v <= hi) }
@@ -377,6 +457,58 @@ func (m Model) validate(kind string) error {
 		return errors.New("context.argumentBytes must be within [200, 1048576]")
 	}
 	return nil
+}
+
+func (m Model) validateImages(kind string) error {
+	set := m.ImagePixelsPerToken != 0 || m.ImageMaxTokens != 0 || m.ImageMinTokens != 0 || m.ImageMaxPixels != 0
+	if !m.Vision {
+		if set {
+			return errors.New("imagePixelsPerToken, imageMaxTokens, imageMinTokens and imageMaxPixels need vision: true")
+		}
+		return nil
+	}
+	if kind != "openai" {
+		return errors.New("vision: true is for kind openai only: no other adapter sends images (the model would be asked without them)")
+	}
+	if m.Name == "" || m.Match != "" {
+		return errors.New("vision: true belongs to a model that is named (name), not to a match pattern")
+	}
+	in := func(v, lo, hi int) bool { return v == 0 || (v >= lo && v <= hi) }
+	switch {
+	case !in(m.ImagePixelsPerToken, 16, 65536):
+		return errors.New("imagePixelsPerToken must be within [16, 65536]")
+	case !in(m.ImageMaxTokens, 32, 1<<20):
+		return errors.New("imageMaxTokens must be within [32, 1048576]")
+	case !in(m.ImageMinTokens, 1, 1<<20):
+		return errors.New("imageMinTokens must be within [1, 1048576]")
+	case !in(m.ImageMaxPixels, 10_000, 100_000_000):
+		return errors.New("imageMaxPixels must be within [10000, 100000000]")
+	case m.ImageMinTokens != 0 && m.ImageMaxTokens != 0 && m.ImageMinTokens > m.ImageMaxTokens:
+		return errors.New("imageMinTokens must not exceed imageMaxTokens")
+	}
+	p := m.imagePolicy()
+	if p.MinTokens > p.MaxTokens {
+		return errors.New("imageMinTokens must not exceed imageMaxTokens")
+	}
+	return nil
+}
+
+func (m Model) imagePolicy() model.ImagePolicy {
+	return model.ImagePolicy{Vision: m.Vision, PixelsPerToken: m.ImagePixelsPerToken, MaxTokens: m.ImageMaxTokens, MinTokens: m.ImageMinTokens, MaxPixels: m.ImageMaxPixels}.WithDefaults()
+}
+
+// ModelImages is what the configuration says about the images of every named model that can see, by "provider/model" (D203). A model that is
+// not in it cannot see.
+func (f *File) ModelImages() map[string]model.ImagePolicy {
+	out := map[string]model.ImagePolicy{}
+	for _, p := range f.Providers {
+		for _, m := range p.Models {
+			if m.Vision && m.Name != "" {
+				out[p.Name+"/"+m.Name] = m.imagePolicy()
+			}
+		}
+	}
+	return out
 }
 
 // ModelContext is the context settings of every model that has an entry, by "provider/model" (D52).
@@ -628,6 +760,20 @@ func Load(path string) (*File, error) {
 	for tenant, level := range f.Files.Tenants {
 		if tenant == "" || !validSensitivity(level) {
 			return nil, fmt.Errorf("files: tenants[%q] must be public, internal, confidential or restricted", tenant)
+		}
+	}
+	if f.Images != nil {
+		if err := f.Images.validate(); err != nil {
+			return nil, err
+		}
+	}
+	if u := f.Files.ViewURL; u != "" {
+		pu, perr := url.Parse(u)
+		switch {
+		case perr != nil || pu.Host == "" || pu.User != nil || pu.RawQuery != "" || pu.Fragment != "" || (pu.Scheme != "https" && pu.Scheme != "http"):
+			return nil, errors.New("files.viewUrl must be an http(s) URL without credentials, query or fragment")
+		case pu.Scheme == "http" && !f.Files.ViewInsecure:
+			return nil, errors.New("files.viewUrl is plain http: set files.viewInsecure: true to say that the network to the Workspace is trusted")
 		}
 	}
 	if c := f.CMI; c != nil {

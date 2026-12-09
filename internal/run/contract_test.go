@@ -32,7 +32,7 @@ var update = flag.Bool("update", false, "regenerate api/contracts/examples.json 
 
 const (
 	contractDir = "../../api/contracts"
-	contractID  = "urn:idp:telos:host:1.16.0"
+	contractID  = "urn:idp:telos:host:1.17.0"
 )
 
 type noLoader struct{}
@@ -206,6 +206,9 @@ func exampleOptions(digest string) []run.Options {
 				Size: 91822, SHA256: strings.Repeat("7c", 32), Sensitivity: "confidential", Ticket: exampleTicket},
 			{Ref: "a41f6b20-7e9c-4d18-b5a3-9f2c8e6d1b77", Name: "公开年报.pdf", MediaType: "application/pdf", Size: 204811, SHA256: strings.Repeat("9d", 32),
 				Sensitivity: "public", Ticket: exampleTicket}}},
+		// 1.17.0: an image with the view ticket the HOST uses to show it to a model that can see (D202)
+		{Attachments: []run.Attachment{{Ref: "e17b3c58-2a40-4d9f-b6c1-7a05d8f2c394", Name: "现场照片.png", MediaType: "image/png", Size: 214011, SHA256: strings.Repeat("5e", 32),
+			Ticket: exampleTicket, ViewTicket: exampleTicket}}},
 	}
 }
 
@@ -266,7 +269,7 @@ func buildExamples(t *testing.T) []byte {
 	add("Erasure", postgres.Erasure{ID: "0f9a6c2e-5a3b-4f0e-9a52-2f6f7f0a1c11", Status: "pending", RequestedBy: "eraser-1", ApprovedBy: "eraser-2", ReasonDigest: strings.Repeat("ab", 32), Attempts: 1, CreatedAt: at, UpdatedAt: at,
 		Domains: map[string]postgres.Domain{"conversations": {Status: "done", Rows: 14, At: at}, "credentials": {Status: "pending"}}})
 	b, err := json.MarshalIndent(examplesFile{
-		Description: "idp.telos.host 1.16.0 的示例：每一个都是 idp-host 实际产出或原样接受的文档（AgentRelease 经 agent.Seal 密封，AgentRun 是 API 返回的运行记录，RunOptions 经 run.ParseOptions 解析后原样往返）。",
+		Description: "idp.telos.host 1.17.0 的示例：每一个都是 idp-host 实际产出或原样接受的文档（AgentRelease 经 agent.Seal 密封，AgentRun 是 API 返回的运行记录，RunOptions 经 run.ParseOptions 解析后原样往返）。",
 		GeneratedBy: "go test ./internal/run -run TestContract -update",
 		Examples:    out,
 	}, "", "  ")

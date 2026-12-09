@@ -32,6 +32,11 @@ type Needs struct {
 	Tools           bool // tools are offered, so the model must support tool calls
 	EstimatedInput  int  // estimated prompt tokens
 	MaxOutputTokens int
+	// Images says the run's user message carries images (D203). Vision names the candidates ("provider/model") that can see, which the strategies
+	// other than ordered put first; ImageTokens is what the images add to a candidate's estimate, only for a candidate that can see (D52).
+	Images      bool
+	Vision      map[string]bool
+	ImageTokens map[string]int
 }
 
 // Decision is one ordered candidate with the reason for its position.
@@ -149,7 +154,7 @@ func (r *Router) Order(p agent.ModelProfile, needs Needs) ([]agent.ModelRef, []D
 				dropped = append(dropped, Decision{Provider: ref.Provider, Model: ref.Model, Score: -1, Reason: "dropped: no tools capability"})
 				continue
 			}
-			if c.MaxContextTokens > 0 && needs.EstimatedInput+needs.MaxOutputTokens > c.MaxContextTokens {
+			if c.MaxContextTokens > 0 && needs.EstimatedInput+needs.MaxOutputTokens > c.MaxContextTokens { // (the images never drop a candidate: they are dropped from its request, D216)
 				dropped = append(dropped, Decision{Provider: ref.Provider, Model: ref.Model, Score: -1, Reason: "dropped: context window too small"})
 				continue
 			}
@@ -157,7 +162,7 @@ func (r *Router) Order(p agent.ModelProfile, needs Needs) ([]agent.ModelRef, []D
 		s := scored{ref: ref, index: i}
 		switch p.Routing.Strategy {
 		case agent.RouteCost:
-			in := float64(needs.EstimatedInput) / 1000 * c.CostPer1kInput
+			in := float64(needs.EstimatedInput+needs.ImageTokens[key(ref)]) / 1000 * c.CostPer1kInput
 			out := float64(max(needs.MaxOutputTokens, 256)) / 1000 * c.CostPer1kOutput
 			s.score = in + out
 			s.why = "cost"
@@ -180,7 +185,15 @@ func (r *Router) Order(p agent.ModelProfile, needs Needs) ([]agent.ModelRef, []D
 		}
 		kept = append(kept, s)
 	}
+	// D203: with images, the strategies that choose (all but ordered) put the candidates that can see first; the order within each group is the
+	// strategy's. Nobody is dropped for not seeing: availability comes first.
+	preferVision := needs.Images && p.Routing.Strategy != agent.RouteOrdered && p.Routing.Strategy != ""
 	sort.SliceStable(kept, func(a, b int) bool {
+		if preferVision {
+			if va, vb := needs.Vision[key(kept[a].ref)], needs.Vision[key(kept[b].ref)]; va != vb {
+				return va
+			}
+		}
 		if kept[a].score != kept[b].score {
 			return kept[a].score < kept[b].score
 		}
