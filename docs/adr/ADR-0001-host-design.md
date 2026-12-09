@@ -2510,3 +2510,94 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | 网关的 message 限长 | 去掉 | TestAnUpstreamErrorIsScannedAndCapped |
 | 只用本运行答过的助手消息 | 任何助手消息 | TestADeadEndedRunDoesNotReuseAnEarlierRunsText、TestTheLastTextOfARunSkipsActivitiesAndOtherRuns |
 | 不用活动消息 | 去掉 | TestTheLastTextOfARunSkipsActivitiesAndOtherRuns |
+
+## DeepSeek 与思考状态的原样回传（D174–D187；设计见 docs/adr/deepseek-adapter-design.md §7，第二版）
+
+决策人委托维护方决定，2026-12-09。负责人选择**不用真实 API 探测**：文档没写清的地方一律按"会被拒"处理，以后有密钥再用合成数据核实。设计的第二版（§7）取代 §0–§6 中与之冲突的部分。迁移 0020。契约不变（见 D186）。
+
+### DeepSeek 文档的事实（2026-12-09 重新读了 api-docs.deepseek.com，下面的引文是原话）
+
+| 事实 | 出处 |
+|---|---|
+| "the `reasoning_content` must be fully passed back to the API in all subsequent requests"：请求**带 `tools`** 时适用，**没有调用工具的那几轮也一样**；缺了，"the API will return a 400 error"。**不带 `tools`** 时不必传回，传了"it will be ignored and will not be concatenated into the context" | https://api-docs.deepseek.com/guides/thinking_mode |
+| 思考缺省开启，缺省强度 high；开关 `{"thinking": {"type": "enabled/disabled"}}`；`reasoning_effort` 取 `low`、`high`、`max`，`minimal`/`low` 映射为 low，`medium`/`high`/`xhigh` 映射为 high，`max`/`ultra` 映射为 max | 同上 |
+| 思考模式"does not support the `temperature`, `presence_penalty`, or `frequency_penalty` parameters"（设了不报错，也不起作用）；`top_p`：flash 仅思考模式起作用（小于 0.95 按 0.95），pro 思考模式下忽略 | 同上 |
+| "Setting `tool_choice` to `none` disables tool calling even when `tools` is provided"。**具名与 `required` 的 `tool_choice` 在思考模式下是否被接受，文档没写**（审查报告说被拒）；按"会被拒"处理：HOST 只发 `auto` 与 `none`，替身对 `required` 与具名返回 400 | 同上；https://api-docs.deepseek.com/guides/tool_calls（"From DeepSeek-V3.2, the API supports tool use in the thinking mode"，其余未写）；https://api-docs.deepseek.com/api/create-chat-completion |
+| 助手消息的 `reasoning_content`："The reasoning contents of the assistant message, before the final answer."；用量有 `prompt_cache_hit_tokens`（"Number of tokens in the prompt that hits the context cache."）、`prompt_cache_miss_tokens`、`prompt_tokens_details`、`completion_tokens_details` | https://api-docs.deepseek.com/api/create-chat-completion |
+| 缓存：开启并写磁盘，"The hard disk cache only matches the prefix part of the user's input."，只有与某个前缀单元完全匹配的后续请求才命中；尽力而为 | https://api-docs.deepseek.com/guides/kv_cache |
+| 模型名 `deepseek-flash`、`deepseek-v4-pro`；上下文 1M；输出"MAXIMUM: 384K"；"Supports both non-thinking and thinking (default) modes"；旧名 `deepseek-v4-flash`、`deepseek-v4-flash-vision-exp` "are still accepted, but the corresponding models have been retired"；缓存命中的价格（每百万 token）：flash 0.003/0.006 美元（谷/峰），pro 0.022/0.044 美元 | https://api-docs.deepseek.com/quick_start/pricing |
+| `response_format` `json_object`：提示词里要有 "json"，`max_tokens` 要设得合理，免得 JSON 被截断；**思考模式下能不能用，文档没写**——按"可能被拒"处理：D129 的结构化发布件没有工具，运维要给 DeepSeek 的结构化发布件写 `effort: off`，被拒时运行以模型错误失败，不重试 | https://api-docs.deepseek.com/guides/json_mode |
+| 严格工具调用（`strict`）在 `/beta` 上；HOST 不用 | https://api-docs.deepseek.com/guides/tool_calls |
+
+### 决定
+
+| # | 决定 | 依据 |
+|---|---|---|
+| D174 | **HOST 保存供应商的思考内容，并原样回传。** `agui.Message.State`（`{kind: reasoning_content, endpoint, model, data}`，Go 字段 `json:"-"`，永不序列化；调用方传来的消息按结构就没有它，`agui.WithoutHost` 也清掉）附在 HOST 自己写的那条助手消息上。只为声明了 `reasoningRoundTrip: true` 的供应商保存，也只对它们发 `reasoning_content`（计划与适配器各检查一次）；本机的 llama.cpp、vLLM 一律不发，因为它们的聊天模板可能把这些内容渲染进提示词。请求**带 `tools`**（`tool_choice: none` 也算）且思考生效时，**之前每一条**助手消息都带它，没有调用工具的那几轮也一样；不带 `tools` 的请求从不发，省钱。`model.Request.Reasoning`（消息 id → 文本）是唯一的通道，其余适配器忽略它 | 文档：thinking_mode |
+| D175 | **端点身份，不是配置名也不是模型名。** `model.EndpointID(kind, baseURL)` = 供应商类型加 base URL 的主机（含端口，小写）。状态只给与它的端点一致的候选；flash 与 pro 在同一端点上互相回退不算断档（模型名只是记下，留给以后要签名的种类：Anthropic、Gemini）。换了端点、配置名改指别处，状态不再匹配 | 设计 §7.3 |
+| D176 | **思考状态断档与"用思考关"（由消息推出，不另存标记）。** 只要带工具的思考请求里有一条助手消息没有"这个端点的状态"，**这次请求**（不是永久）就改用该模型显式的 `effort.off` 片段、不带任何思考内容，并在每条会话上只记一次 `idp.host/reasoning.unavailable {step, provider, model, reason}`（`threads.reasoning_gap_noted`，跨运行也只记一次）。原因码：`no_state`（回退到别的供应商作答、调用方自带的助手历史、上一步本来就是思考关）、`other_endpoint`、`too_large`、`thread_cap`、`guard`、`replay_off`、`budget`。**从不发空串或占位文字**，因为文档没说可以。模型没有显式的 off 条目时，这个候选被跳过（`no_thinking_off`），编译也拒绝 | 设计 §7.1 |
+| D177 | **可以避免的断档要避免。** D171/D173 的死路结束不再写新的助手消息（`endToolLoop` 直接结束，答案指向已有的那条，`finalAnswer` 读它）；调用方把 HOST 写过的纯文字助手消息换个 id 再传回来的，在创建运行时按内容匹配跳过，每条 HOST 消息只用一次（回显原 id 的也算用掉一次），不当作调用方的新消息（审查 S7） | 设计 §7.1 |
+| D178 | **实际生效的思考模式。** 供应商声明 `thinksByDefault: true`：`effort` 为空就等于开着。`ProviderSettings.Thinks(effort)` 是唯一的判断；编译（`model.CheckThinking`：创建发布件时由 API 传给存储，看到的是解析过技能与子 agent 的整份文件；批准时再查一次，因为配置可能变了）、运行时（`turn.noTools`，含前端工具与 `toolExecution: caller` 的 422）与 D137 的 `NoTools()` 一律按它。带工具的发布件：要么 `effort: off`，要么每个**生效思考**的候选都声明了 `reasoningRoundTrip`（出错信息指出是哪个候选）；声明了回传的候选还必须有显式 off 条目。`agent` 包的静态校验不再拒绝"effort 加工具"（它不知道供应商）；结构化输出仍没有任何工具（D132）；`Definition.NoTools()` 现在只表示结构化输出 | 审查 M2；设计 §7.2 |
+| D179 | **启动检查。** 声明了 `reasoningRoundTrip` 的供应商：只能是 kind openai；不能同时写 `reasoningEffort: true`；每个有 `effort` 的条目都要有显式的 `off`（`Fragment` 的"最近一档"规则从不用来选 off）；其 `low`、`medium`、`high` 条目必须写 `thinking: {type: enabled}`；每个点名的模型都要被某个这样的条目匹配；至少有一个条目。没有 `IDP_HOST_CREDENTIAL_KEY` 时记一条警告：什么也不保存，带工具的请求都用思考关 | 设计 §7.2 |
+| D180 | **存储。** 迁移 0020：`thread_messages.provider_state`（单独一列）、`state_endpoint`（类型与主机，不是秘密，运维按它清理）、`state_bytes`（明文大小，给会话上限用）；`threads.reasoning_gap_noted`；`tenant_policies.reasoning_replay`。封存：HOST 的凭据密钥经 HMAC 派生每个租户自己的密钥，AES-256-GCM，租户、会话、消息 id 作附加数据（与 Workspace 封存令牌同一做法），换了行、换了租户都打不开；打不开等于没有（断档，不是错误）。**只有运行加载器读这一列**（`Store.Context`）；`ListMessages`、A2A、`rewriteHistory`、建运行时的去重、评估读的都是 `message`，从结构上拿不到；`TestOnlyTheRunLoaderReadsTheProviderStateColumn` 守着这一点 | 审查 M3、M4、S3、S6；设计 §7.3 |
+| D181 | **删除、擦除与运维清理。** 删除会话与擦除主体删的是行，这一列随之消失（`TestR6…`）。运维清理：`idp-host purge-reasoning [-tenant ID] [-endpoint openai\|api.deepseek.com]`（owner 连接 `IDP_MIGRATION_DATABASE_URL`，至少给一个；语句里同时写明租户，因为 owner 可能是不受行级安全约束的角色），只清状态，消息留着，该会话此后断档。**主体访问导出不包含思考内容**：它是供应商为 HOST 自己的运行产生的内部状态，不是主体提交的数据，也不是 HOST 对主体的记录；本仓库目前没有这样的导出，将来的导出走 `ListMessages` 同一读法，不读这一列 | 设计 §7.3 |
+| D182 | **上限与预算。** 单条 256 KiB、每条会话累计 4 MiB（`reasoningMessageCap`、`reasoningThreadCap`）：超出整条丢弃，不截断（截断后的内容供应商不认），算断档。流的字节上限按负载计（文字、思考、工具调用的字节），不按 SSE 行，免得把长时间思考误判成 D60 的失控；行本身另有 100 倍的宽限，防的是无限的空行。思考内容只在携带它的请求里计入上下文预算（`turn.extraRaw`：输出上限、`Correction.Observe` 都加上它，丢掉它的请求不加），从不缩短；放不下（含思考内容超过 D52 的"放不下"线）时先试"思考关、不带思考内容"，仍放不下才走 `refuseUnfit`；调用被截断时，估算的用量把已收到的思考字节也算进去 | 审查 S1、S2、S4、S5；设计 §7.4 |
+| D183 | **重试。** D60 的失控重试遇到思考请求时改为降到思考关（思考模式下 `temperature`、`presence_penalty` 不起作用）。**安全网：**声明了回传的供应商，对"思考加工具"的请求返回 400 时，同一候选关思考重试一次，记 `idp.host/reasoning.rejected {step, provider, model}`；只按结构判断（状态码、请求带不带工具、是否声明、思考是否生效），**不读错误文字**；重试已经是思考关，所以再来一个 400 是请求自己的问题，按原规则处理 | 设计 §7.4 |
+| D184 | **经由思考内容洗白的注入。** 保存之前，用工具结果输入护栏的检测器（`guard.ScanInput`）扫思考内容：发现项记 `idp.host/guard.flagged {source: reasoning}`（只有规则名，匹配到的片段就是思考内容本身，任何事件都不带）；`toolResults: block` 时不保存，算断档（`guard`）。租户策略 `reasoningReplay: off`（`PUT /api/v1/policy`）关掉回传，等于每条会话一直断档，状态也不保存。**剩下的风险：**思考内容回传时在不可信包装之外，模型会把它当作自己的想法；检测器只认已知的句式，被改写过的注入、或拆在多条思考里的，会过。因此对读取不可信内容（外部网页、文件）的 DeepSeek 运行，租户可以关回传，代价是断档后思考关 | 审查 M5；设计 §7.5 |
+| D185 | **模型替身的 DeepSeek 严格模式**（`fakemodel.Server.DeepSeek`）。思考生效（没有 `thinking` 字段就是开；`thinking: disabled` 或 `reasoning_effort: none` 是关）且请求带 `tools`（`tool_choice: none` 也算）时：每条之前的助手消息都必须带替身当初为它发出的 `reasoning_content`，字节完全一致（用 `[rsn:rN]` 标记对应），缺了、空串、差一个字节、截短、杜撰，一律 400 `invalid_request_error`；不带 tools 时忽略；思考模式下 `required` 或具名 `tool_choice` 返回 400；用量照文档：除最后一块外 `usage` 都是 `null`，最后一块带 `prompt_cache_hit_tokens`、`prompt_cache_miss_tokens`、`prompt_tokens_details.cached_tokens`、`completion_tokens_details.reasoning_tokens`；`/chat/completions` 不带 `/v1`；`DeepSeekLenient` 关掉 400；`StatusFor` 让测试指定某个请求的状态；非思考的回答没有 `reasoning_content` | 审查 S8；设计 §7.6 |
+| D186 | **用量不新增映射；契约不变。** `prompt_tokens_details.cached_tokens` 就是缓存命中，不要与 `prompt_cache_hit_tokens` 相加；`completion_tokens` 已经包含思考 token，不要重复计算；每个增量只取 `reasoning_content` 与 `reasoning` 之一。**契约保持 1.16.0：**发布件的 schema 没有变（`reasoningReplay` 只在租户策略里，策略不在契约里；发布件级的开关没有加，因为那要改契约的 schema 并升到 1.17.0，租户级已够用，需要时再加）；事件名是自由的 CUSTOM 名。模型名写全（`deepseek-flash`、`deepseek-v4-pro`，不用通配符），base URL 是 `https://api.deepseek.com` | 设计 §7.7 |
+| D187 | **平台验收 S2 对替身的要求。** 替身以 `DeepSeek` 模式运行并提供 `/chat/completions`（不带 `/v1`）；它的请求体日志（`BodyLogEnv`）里有回传的思考内容，泄露扫描要排除它，或这条路径上关掉它；(a) 多步带工具的 `effort: high` 在替身上无 400（`Strict400s` 为 0，请求体里有回传的状态）；(b) 事件、API、A2A、收件箱里找不到思考标记（`[rsn:rN]` 与脚本给的思考文字）；(c) 删除会话后库里没有这一列的值；(d) 编译被拒并指出候选；(e) 回退时请求不带状态，回到 DeepSeek 时思考关、无 400；(f) 用量里有缓存命中与思考 token。要让某个请求失败（安全网、回退）需要替身的环境开关，现在只有 Go 的 `StatusFor` | 设计 §5、§7.6 |
+
+### 测试与移除行（D174–D187）
+
+**先写、先跑红的测试**（对着没有 `reasoning.go` 的 harness，替身已是严格模式时）：TestAMultiStepToolsRunWithEffortHighCompletesOnTheStrictDoubleWithNo400（第 2 步 400）、TestR1ReasoningNeverAppearsInEventsMessagesOrLogs、TestR2CallerSuppliedAssistantHistory…、TestStateOfAnotherEndpointIsNotSent、TestR4FallbackToAnotherProvider…、TestR4FlashAndProOnOneEndpointKeepThinking、TestAnEmptyEffortOnAThinksByDefaultProviderCountsAsOn、TestR5CapsPerMessageAndPerThread、TestA400OnAThinkingToolsRequestIsRetriedOnceWithThinkingOff、TestTheRunawayRetryOfAThinkingRequestDropsToOff、TestInjectionInReasoningIsReportedOrNotKept、TestReasoningReplayOffMakesEveryThreadAGap、TestEndToolLoopDoesNotAppendAnAssistantMessage（先改写了旧的两条 D171/D173 测试）、TestRequestThatDoesNotFitWithReasoning…、TestACutCallsEstimateIncludesTheReasoningReceived；适配器的三条（回传、每个增量取其一、流限按负载）在第一版适配器上也是红的。**没有先跑红的**：配置启动检查、模型层的 R10 与生效模式、凭据封存的附加数据、`agui` 的状态不序列化、替身自己的测试、全部 PostgreSQL 集成测试（R2 经 API、R3、R6、清理、租户策略、编译与批准、R7、A2A）与 R8——它们在实现之后写，靠下面的移除行证明会变红；R7 与 R8 防的是已有的控制（外部模型的上限、密钥不进日志），这次只是补上 DeepSeek 路径的测试，没有可移除的新控制。
+
+**移除行——每一行都跑过：拿掉控制，指定的测试变红，再恢复。**
+
+| 行为 | 移除 | 测试（变红的） |
+|---|---|---|
+| 适配器回传思考内容 | 不发 | TestReasoningContentIsSentOnEveryEarlierAssistantMessageOfARequestWithTools |
+| 不带工具不发 | 无工具也发 | TestReasoningContentIsNeverSentWithoutToolsOrToAProviderThatDidNotDeclareIt |
+| 没声明的供应商不发（适配器） | 不看声明 | 同上 |
+| 没声明的供应商不发（计划与适配器两层） | 两层都去掉 | TestAProviderThatDidNotDeclareRoundTripKeepsNothingAndGetsNothing |
+| 每个增量只取一个 | 两个拼起来 | TestOneOfReasoningContentAndReasoningPerDeltaAndTheUsageOfDeepSeek |
+| 流限按负载 | 按 SSE 行 | TestTheStreamLimitCountsPayloadNotSSELines |
+| 断档规则 | 没有状态的消息直接跳过 | TestR2CallerSuppliedAssistantHistory…、TestR4FallbackToAnotherProvider… |
+| 按端点回传 | 不比端点 | TestStateOfAnotherEndpointIsNotSent |
+| 单条上限 | 去掉 | TestR5CapsPerMessageAndPerThread |
+| 会话上限 | 去掉 | TestR5CapsPerMessageAndPerThread |
+| 洗白扫描 | 不扫 | TestInjectionInReasoningIsReportedOrNotKept |
+| block 模式不保存 | 恒为 false | TestInjectionInReasoningIsReportedOrNotKept |
+| 事件里只有规则名 | 带上匹配的片段 | TestInjectionInReasoningIsReportedOrNotKept |
+| 租户关回传（发送） | 去掉 | TestReasoningReplayOffMakesEveryThreadAGap |
+| 租户关回传（保存） | 去掉 | TestReasoningReplayOffKeepsNothingEvenWithoutTools |
+| 只为声明的供应商保存 | 不看声明 | TestAProviderThatDidNotDeclareRoundTripKeepsNothingAndGetsNothing |
+| 放不下先试思考关 | 去掉 | TestRequestThatDoesNotFitWithReasoning… |
+| 每条会话只说一次（运行内） | 去掉 | TestR2CallerSuppliedAssistantHistory… |
+| 每条会话只说一次（读标记与库里的 `NOT reasoning_gap_noted` 两层） | 两层都去掉 | TestTheTenantsPolicyCanTurnTheReplayOffAndTheGapIsSaidOncePerThread |
+| 400 的安全网 | 去掉 | TestA400OnAThinkingToolsRequestIsRetriedOnceWithThinkingOff |
+| D60 重试降到思考关 | 去掉 | TestTheRunawayRetryOfAThinkingRequestDropsToOff |
+| 被截断的调用估算含思考字节 | 不计 | TestACutCallsEstimateIncludesTheReasoningReceived |
+| 没有 off 条目的候选被跳过 | 去掉 | TestACandidateWithoutAnOffEntryIsSkippedWhenThinkingMustGoOff |
+| 死路结束不写新消息 | 写一条 | TestEndToolLoopDoesNotAppendAnAssistantMessage、TestAServerThatIgnoresToolChoiceNoneStillEndsTheRun |
+| 运行时按生效模式去掉工具 | 只看 D132 | TestAnEmptyEffortOnAThinksByDefaultProviderCountsAsOn |
+| `thinksByDefault` | 恒为 false | TestR10AToolsReleaseWithANonRoundTripCandidateIsRefusedAtCompile、TestTheEffectiveModeAndTheOffFragment |
+| 编译检查指出候选 | 反过来 | TestR10AToolsReleaseWithANonRoundTripCandidateIsRefusedAtCompile |
+| 声明了回传的候选要有显式 off（编译） | 去掉 | TestR10AToolsReleaseWithANonRoundTripCandidateIsRefusedAtCompile |
+| off 必须显式 | 取最近一档 | TestTheEffectiveModeAndTheOffFragment |
+| 编译时检查（API） | 去掉 | TestR10AToolsReleaseWithANonRoundTripCandidateIsRefusedAtCompileAndActivation |
+| 批准时再查 | 去掉 | 同上 |
+| 运行时前端工具 | 只看 D132 | 同上 |
+| 启动：显式 off | 去掉 | TestStartupRefusesARoundTripProviderWithoutAnExplicitOffEntry |
+| 启动：low/medium/high 写 thinking enabled | 去掉 | 同上 |
+| 启动：每个点名的模型有条目 | 去掉 | 同上 |
+| 状态不序列化 | `json:"state"` | TestProviderStateIsNeverSerialisedAndLeavesNoMessage、TestR1ReasoningNeverAppearsInEventsMessagesOrLogs |
+| `WithoutHost` 清状态 | 去掉 | TestProviderStateIsNeverSerialisedAndLeavesNoMessage |
+| 封存绑定租户、会话、消息 | 附加数据为空 | TestR3TwoThreadsNeverSeeEachOthersReasoningAndASealedValueDoesNotMove |
+| 运行加载器读这一列 | 不打开 | TestDeepSeekReasoningIsKeptSealedAndGivenBackAcrossRunsAndNeverShown |
+| 清理按租户 | 不按租户 | TestThePurgeClearsTheSealedReasoningByTenantOrEndpoint |
+| 删除会话带走这一列 | 不删行 | TestR6DeletionAndErasureRemoveTheReasoning |
+| 换了 id 的回显不是新消息 | 去掉 | TestR2ACallerCannotSupplyReasoningAndRelabelledAnswersAreNotNewMessages |
+| 租户策略读入运行 | 去掉 | TestTheTenantsPolicyCanTurnTheReplayOffAndTheGapIsSaidOncePerThread |
+
+**没有移除行的**：`Correction.Observe` 加上携带的思考内容（`turn.extraRaw`）——它在 `turn` 里，没有从外面能看到的量；由 D182 的预算测试间接覆盖（带与不带思考内容的请求），不是直接的红。`offRetried`（"只重试一次"）是多余的一层：重试已经是思考关，`thinkingWithTools` 为假，不会再重试；`TestA400On…` 里的"第二次 400 不再循环"断言守着它的结果。
