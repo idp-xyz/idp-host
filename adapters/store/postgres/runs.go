@@ -224,9 +224,37 @@ func (s *Store) CreateRun(ctx context.Context, tenant string, in CreateRunInput)
 					knownResults[m.ToolCallID] = true
 				}
 			}
+			// D174 (review S7): a client that re-labels what the HOST wrote (a new id on an answer it was sent) must not turn it into a message of
+			// the caller's: the HOST's own copy has the provider's reasoning, the new one never would. A text answer of the HOST is matched by what
+			// it says, once each.
+			hostSaid := map[string]int{}
+			if rows, err := tx.Query(ctx, `SELECT message->>'content' FROM thread_messages WHERE thread_id = $1 AND run_id IS NOT NULL AND message->>'role' = 'assistant'
+				AND jsonb_array_length(coalesce(message->'toolCalls', '[]'::jsonb)) = 0 AND coalesce(message->>'content', '') <> ''`, threadID); err != nil {
+				return err
+			} else {
+				for rows.Next() {
+					var said string
+					if err := rows.Scan(&said); err != nil {
+						rows.Close()
+						return err
+					}
+					hostSaid[said]++
+				}
+				rows.Close()
+				if err := rows.Err(); err != nil {
+					return err
+				}
+			}
 			var fresh []agui.Message
 			for _, m := range in.Messages {
 				if known[m.ID] || (m.Role == agui.RoleTool && knownResults[m.ToolCallID]) {
+					if known[m.ID] && m.Role == agui.RoleAssistant && len(m.ToolCalls) == 0 && hostSaid[m.Content] > 0 {
+						hostSaid[m.Content]-- // the echo of the HOST's own message with its own id uses that message up
+					}
+					continue
+				}
+				if m.Role == agui.RoleAssistant && len(m.ToolCalls) == 0 && m.Content != "" && hostSaid[m.Content] > 0 {
+					hostSaid[m.Content]--
 					continue
 				}
 				if strings.HasPrefix(m.ID, "act_") { // D140: the id of an activity is the HOST's; echoed history (known above) is not refused
@@ -758,7 +786,10 @@ func (s *Store) Context(ctx context.Context, c *run.Claim) (*run.Context, error)
 		if out.Release.ReleaseID != r.ReleaseID || env.Digest != r.ReleaseDigest {
 			return fail("GONE", "release digest changed")
 		}
-		if out.Messages, err = threadMessages(ctx, tx, r.ThreadID); err != nil {
+		if out.Messages, out.ReasoningBytes, err = s.threadMessagesWithState(ctx, tx, c.TenantID, r.ThreadID); err != nil { // D174: the only reader of the sealed column
+			return err
+		}
+		if err := tx.QueryRow(ctx, `SELECT reasoning_gap_noted FROM threads WHERE id = $1`, r.ThreadID).Scan(&out.ReasoningNoted); err != nil {
 			return err
 		}
 		policy, err := policyOf(ctx, tx, c.TenantID)
@@ -766,6 +797,7 @@ func (s *Store) Context(ctx context.Context, c *run.Claim) (*run.Context, error)
 			return err
 		}
 		out.BlockedPatterns = policy.BlockedPatterns
+		out.ReasoningReplayOff = policy.ReasoningReplay == "off"
 		// D77: a thread that has given numbers says so to every run of it
 		if given, err := citationsGiven(ctx, tx, c.TenantID, c.RunID); err != nil {
 			return err
@@ -819,7 +851,7 @@ func (s *Store) AppendMessages(ctx context.Context, c *run.Claim, msgs []agui.Me
 		if err != nil {
 			return err
 		}
-		if _, err := appendMessages(ctx, tx, c.TenantID, r.ThreadID, c.RunID, msgs); err != nil {
+		if _, err := insertMessages(ctx, tx, newStateSealer(s.Box), c.TenantID, r.ThreadID, c.RunID, msgs); err != nil { // D174: the model's own messages keep their state
 			return err
 		}
 		return appendEvents(ctx, tx, c.TenantID, c.RunID, events)
@@ -835,7 +867,7 @@ func (s *Store) AppendAssistantTurn(ctx context.Context, c *run.Claim, msg agui.
 		if err != nil {
 			return err
 		}
-		if _, err := appendMessages(ctx, tx, c.TenantID, r.ThreadID, c.RunID, []agui.Message{msg}); err != nil {
+		if _, err := insertMessages(ctx, tx, newStateSealer(s.Box), c.TenantID, r.ThreadID, c.RunID, []agui.Message{msg}); err != nil { // D174
 			return err
 		}
 		if err := insertToolCalls(ctx, tx, c, calls); err != nil {

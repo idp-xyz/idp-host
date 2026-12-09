@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"regexp"
 	"runtime/debug"
 	"sort"
@@ -194,6 +195,22 @@ type Harness struct {
 	// answer (D60), by "provider/model". A model without an entry gets the defaults.
 	ModelOutput  map[string]model.OutputPolicy
 	NewMessageID func() string
+	// ProviderSettings is what the configuration says about each provider's models (D127, D174): the effort fragments, whether the provider gives
+	// its reasoning back (reasoningRoundTrip), whether it thinks by default, and the identity of its endpoint. A provider without an entry
+	// keeps no reasoning, sends none, and does not think by default.
+	ProviderSettings map[string]model.ProviderSettings
+}
+
+// The caps of provider state (D174): one message's reasoning, and all of a thread's. Variables so that tests measure them in kilobytes.
+var (
+	reasoningMessageCap = 256 << 10
+	reasoningThreadCap  = 4 << 20
+)
+
+// noTools reports whether the run offers no tool by any path: a structured answer (D132), or a thinking effort that a candidate cannot give back
+// the reasoning of (D137, D174).
+func (t *turn) noTools() bool {
+	return t.def.NoTools() || model.ThinkingBlocksTools(t.h.ProviderSettings, t.def.Model) != ""
 }
 
 func (h *Harness) defaults() {
@@ -227,68 +244,73 @@ type turn struct {
 	// does and also at the run's deadline and when the owner cancels (D46): every call to the model, a gateway, a remote
 	// agent or the CMI uses it, so that none of them outlives the run, and what must still be written when it ends (the
 	// step, the tool call, the end of the run) can be.
-	ctx          context.Context
-	callCtx      context.Context
-	stopCalls    context.CancelCauseFunc
-	attempts     int              // model requests made in the step in progress, retries and fallbacks included (D45)
-	attemptLog   []map[string]any // what each of those requests took and how it ended (D54)
-	runaway      runawayNote      // the last attempt of the step that did not end (D60), for the failure message
-	askedWait    time.Duration    // the longest Retry-After that was refused in the step in progress (D45)
-	askedCap     time.Duration    // what the provider that asked it is waited for, at most
-	claim        *run.Claim
-	rc           *run.Context
-	def          agent.Definition
-	messages     []agui.Message
-	gateway      *Gateway
-	tools        []model.ToolSpec
-	frontend     map[string]bool
-	visible      map[string]bool
-	stop         <-chan struct{}                      // closed when the worker was told to stop (D47); nil when there is no worker
-	external     map[string]bool                      // gateway tool -> it sends content outside the enterprise, by the operator's patterns or the gateway's marker, as listed now (D44, D51)
-	gatewayExt   map[string]bool                      // the tools the gateway itself marks external, whatever the operator's patterns say (D61)
-	marked       map[string]bool                      // the part of external that is only the gateway's marker (D51): no pattern of the operator names it
-	repeatable   map[string]bool                      // gateway tool -> its annotations as listed now say that calling it again does no harm (D47)
-	readOnly     map[string]bool                      // gateway tool -> the gateway lists it with readOnlyHint true: it may run beside other calls (D53)
-	credMu       ctxLock                              // guards cred and credErr: the calls of a group ask for the bearer at once (D53); a wait for it ends with the call
-	shownMu      sync.Mutex                           // guards shown
-	shown        map[string]string                    // the headings and sheets shown neutralised, by what the model reads, to what the document wrote (D82)
-	cmiMu        ctxLock                              // guards cmiCred and cmiFailed, apart from the gateway credential: neither waits for the other
-	credErr      error                                // a renewal that failed for good: asked again, the answer is the same (D53)
-	subagents    map[string]agent.EmbeddedSubagent    // by tool name (D22)
-	resources    map[string]map[string]agent.Resource // on-demand skill resources by skill and name (D23)
-	waiting      bool                                 // a delegated call's child run has not ended yet
-	output       *guard.Output                        // the tenant's and the release's output filter (D28)
-	flagged      map[string]bool                      // untrusted content already reported in this turn (D27)
-	fileProps    map[string]map[string]string         // gateway tool -> property -> fileAttachment | fileDelivery (D37)
-	cred         *credential.Token                    // the run's delegated gateway credential, as last loaded or renewed (D38)
-	tickets      *run.FileTickets                     // loaded at the first file-taking call
-	step         int                                  // the model step in progress (D41)
-	salvageN     int                                  // host-initiated calls made while salvaging a file at the step limit
-	lastResult   *mcpclient.CallResult                // the gateway result of the call execute just finished
-	limits       ctxwin.Limits                        // the thresholds of the model this run asks, from its window (D52)
-	corr         ctxwin.Correction                    // the estimate's correction by the provider's usage reports (D52)
-	lastView     string                               // the items shortened at the previous step, to record only a change
-	sticky       map[string]int                       // the limit each item was cut to at an earlier step of this run (D52)
-	batch        batchState                           // where the run is in D58's batches of shortening
-	notes        []keptNote                           // D59: the budget notes of earlier steps that stay in the view
-	viewRaw      float64                              // the raw estimate of the request now being sent
-	viewFixed    float64                              // ... and corrected
-	hint         string                               // what the budget note adds about the context this step
-	cmiCred      *credential.Token                    // the member's credential for the CMI, as last loaded or renewed (D68)
-	cmiLoaded    bool                                 // cmiCred was asked of the store
-	cmiFailed    bool                                 // the member's CMI credential could not be renewed: no more calls this turn (D68)
-	kTools       []string                             // the knowledge tools this turn offers (setupKnowledge)
-	structDoc    *structout.Document                  // the structured answer of the attempt being judged (D130)
-	openStep     *run.Step                            // the step of a call that returned, until FinishStep: a panic in between records its real usage
-	inCall       bool                                 // a model call is in progress (the open step's usage is not recorded yet)
-	callPrompt   int                                  // its estimated prompt tokens
-	callSpent    *spentUsage                          // what the attempts of it that did not hold used
-	attemptUsage *model.Usage                         // the usage of the attempt that held, apart from the attempts before it (metrics are per attempt)
-	lastPrompt   int                                  // the prompt tokens of the last attempt, for the estimate's correction
-	outSchema    map[string]json.RawMessage           // the outputSchema each outward tool listed, pinned for the turn (D71)
-	lg           *loopGuard                           // the failures of the run's tools, rebuilt from the stored thread (D152)
-	openWorld    map[string]bool                      // gateway tool -> the gateway lists it with openWorldHint true
-	memberText   map[string]bool                      // gateway tool -> its input schema names idp-member-text somewhere: every string of a call of it is checked (D150, D170)
+	ctx            context.Context
+	callCtx        context.Context
+	stopCalls      context.CancelCauseFunc
+	attempts       int              // model requests made in the step in progress, retries and fallbacks included (D45)
+	attemptLog     []map[string]any // what each of those requests took and how it ended (D54)
+	runaway        runawayNote      // the last attempt of the step that did not end (D60), for the failure message
+	askedWait      time.Duration    // the longest Retry-After that was refused in the step in progress (D45)
+	askedCap       time.Duration    // what the provider that asked it is waited for, at most
+	claim          *run.Claim
+	rc             *run.Context
+	def            agent.Definition
+	messages       []agui.Message
+	gateway        *Gateway
+	tools          []model.ToolSpec
+	frontend       map[string]bool
+	visible        map[string]bool
+	stop           <-chan struct{}                      // closed when the worker was told to stop (D47); nil when there is no worker
+	external       map[string]bool                      // gateway tool -> it sends content outside the enterprise, by the operator's patterns or the gateway's marker, as listed now (D44, D51)
+	gatewayExt     map[string]bool                      // the tools the gateway itself marks external, whatever the operator's patterns say (D61)
+	marked         map[string]bool                      // the part of external that is only the gateway's marker (D51): no pattern of the operator names it
+	repeatable     map[string]bool                      // gateway tool -> its annotations as listed now say that calling it again does no harm (D47)
+	readOnly       map[string]bool                      // gateway tool -> the gateway lists it with readOnlyHint true: it may run beside other calls (D53)
+	credMu         ctxLock                              // guards cred and credErr: the calls of a group ask for the bearer at once (D53); a wait for it ends with the call
+	shownMu        sync.Mutex                           // guards shown
+	shown          map[string]string                    // the headings and sheets shown neutralised, by what the model reads, to what the document wrote (D82)
+	cmiMu          ctxLock                              // guards cmiCred and cmiFailed, apart from the gateway credential: neither waits for the other
+	credErr        error                                // a renewal that failed for good: asked again, the answer is the same (D53)
+	subagents      map[string]agent.EmbeddedSubagent    // by tool name (D22)
+	resources      map[string]map[string]agent.Resource // on-demand skill resources by skill and name (D23)
+	waiting        bool                                 // a delegated call's child run has not ended yet
+	output         *guard.Output                        // the tenant's and the release's output filter (D28)
+	flagged        map[string]bool                      // untrusted content already reported in this turn (D27)
+	fileProps      map[string]map[string]string         // gateway tool -> property -> fileAttachment | fileDelivery (D37)
+	cred           *credential.Token                    // the run's delegated gateway credential, as last loaded or renewed (D38)
+	tickets        *run.FileTickets                     // loaded at the first file-taking call
+	step           int                                  // the model step in progress (D41)
+	salvageN       int                                  // host-initiated calls made while salvaging a file at the step limit
+	lastResult     *mcpclient.CallResult                // the gateway result of the call execute just finished
+	limits         ctxwin.Limits                        // the thresholds of the model this run asks, from its window (D52)
+	corr           ctxwin.Correction                    // the estimate's correction by the provider's usage reports (D52)
+	lastView       string                               // the items shortened at the previous step, to record only a change
+	sticky         map[string]int                       // the limit each item was cut to at an earlier step of this run (D52)
+	batch          batchState                           // where the run is in D58's batches of shortening
+	notes          []keptNote                           // D59: the budget notes of earlier steps that stay in the view
+	viewRaw        float64                              // the raw estimate of the request now being sent
+	viewFixed      float64                              // ... and corrected
+	hint           string                               // what the budget note adds about the context this step
+	cmiCred        *credential.Token                    // the member's credential for the CMI, as last loaded or renewed (D68)
+	cmiLoaded      bool                                 // cmiCred was asked of the store
+	cmiFailed      bool                                 // the member's CMI credential could not be renewed: no more calls this turn (D68)
+	kTools         []string                             // the knowledge tools this turn offers (setupKnowledge)
+	structDoc      *structout.Document                  // the structured answer of the attempt being judged (D130)
+	openStep       *run.Step                            // the step of a call that returned, until FinishStep: a panic in between records its real usage
+	inCall         bool                                 // a model call is in progress (the open step's usage is not recorded yet)
+	callPrompt     int                                  // its estimated prompt tokens
+	callSpent      *spentUsage                          // what the attempts of it that did not hold used
+	attemptUsage   *model.Usage                         // the usage of the attempt that held, apart from the attempts before it (metrics are per attempt)
+	lastPrompt     int                                  // the prompt tokens of the last attempt, for the estimate's correction
+	outSchema      map[string]json.RawMessage           // the outputSchema each outward tool listed, pinned for the turn (D71)
+	lg             *loopGuard                           // the failures of the run's tools, rebuilt from the stored thread (D152)
+	openWorld      map[string]bool                      // gateway tool -> the gateway lists it with openWorldHint true
+	memberText     map[string]bool                      // gateway tool -> its input schema names idp-member-text somewhere: every string of a call of it is checked (D150, D170)
+	dropped        map[string]string                    // assistant message id -> why its reasoning was not kept in this run (D174)
+	reasoningAdded int                                  // bytes of reasoning kept in this run, for the thread's cap
+	gapNoted       bool                                 // idp.host/reasoning.unavailable was written in this run
+	endText        string                               // the words a dead-ended run ends with, said in an earlier message (D174)
+	extraRaw       float64                              // the raw estimate of the reasoning the request in flight carries (D174)
 }
 
 // ctxLock is a mutex whose wait ends with a context: a call that is cancelled or past its deadline does not stay queued behind a renewal that
@@ -363,7 +385,7 @@ func (h *Harness) Run(ctx context.Context, c *run.Claim) (err error) {
 	}
 	t = &turn{h: h, ctx: ctx, claim: c, rc: rc, def: rc.Release.Effective(), messages: rc.Messages, stop: run.StopChan(ctx), frontend: map[string]bool{}, visible: map[string]bool{}, external: map[string]bool{}, marked: map[string]bool{}, gatewayExt: map[string]bool{}, repeatable: map[string]bool{}, readOnly: map[string]bool{}, openWorld: map[string]bool{}, memberText: map[string]bool{},
 		subagents: map[string]agent.EmbeddedSubagent{}, resources: rc.Release.OnDemandResources()}
-	if t.def.NoTools() {
+	if t.noTools() {
 		// D132: an agent whose answer is structured output, or that thinks (an effort other than off), gets no tool by any path: no gateway tool, no frontend tool, no knowledge tool, no
 		// sub-agent, no skill resource, and one model step (the attempts at a valid answer are within the step)
 		t.def.Tools = agent.ToolPolicy{Allow: []string{}}
@@ -394,7 +416,7 @@ func (h *Harness) Run(ctx context.Context, c *run.Claim) (err error) {
 	}
 	t.output = out
 	for _, ft := range rc.Run.Input.Tools {
-		if !t.def.NoTools() {
+		if !t.noTools() {
 			t.frontend[ft.Name] = true
 		}
 	}
@@ -772,7 +794,7 @@ func (t *turn) prepareTools() error {
 		}
 	}
 	for _, ft := range t.rc.Run.Input.Tools {
-		if t.def.NoTools() {
+		if t.noTools() {
 			break // D132
 		}
 		if t.visible[ft.Name] || agent.Reserved(ft.Name) {
@@ -784,7 +806,7 @@ func (t *turn) prepareTools() error {
 	}
 	// HOST tools (D22, D23): sub-agents and on-demand skill resources, in release order
 	for _, ref := range t.rc.Release.Definition.Subagents {
-		if t.def.NoTools() {
+		if t.noTools() {
 			break // D132
 		}
 		name := agent.SubagentToolName(ref.Name)
@@ -1592,6 +1614,7 @@ type streamer struct {
 	strict     bool   // release nothing before the final checks
 	structured bool   // the answer is structured output (D130): nothing is streamed, and what was received does not count as sent
 	blocked    string // the blocked pattern that ended the stream
+	reasoned   int    // bytes of the provider's reasoning received: not shown, not guarded as output, but spent (D174)
 	last       time.Time
 	err        error
 	cancel     context.CancelFunc
@@ -1615,15 +1638,22 @@ func (s *streamer) estimate(st *run.Step, prompt int) {
 	s.mu.Lock()
 	streamed := s.full.String()
 	s.mu.Unlock()
-	st.PromptTokens, st.CompletionTokens, st.UsageEstimated = prompt, model.EstimateTokens(streamed), true
+	s.mu.Lock()
+	reasoned := s.reasoned
+	s.mu.Unlock()
+	st.PromptTokens, st.CompletionTokens, st.UsageEstimated = prompt, model.EstimateTokens(streamed)+(reasoned+3)/4, true // D174: the reasoning received counts
 }
 
 func (s *streamer) delta(d model.Delta) {
-	if d.Text == "" {
+	if d.Text == "" && d.Reasoning == "" {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.reasoned += len(d.Reasoning)
+	if d.Text == "" {
+		return
+	}
 	if s.err != nil || s.blocked != "" {
 		return
 	}
@@ -1931,6 +1961,9 @@ func (t *turn) complete() error {
 
 // finalAnswer is the text of the run's last assistant message: what the citation check reads.
 func (t *turn) finalAnswer() string {
+	if t.endText != "" {
+		return t.endText
+	}
 	for i := len(t.messages) - 1; i >= 0; i-- {
 		if t.messages[i].Role == agui.RoleAssistant {
 			return t.messages[i].Content
@@ -2111,9 +2144,34 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 		}
 		st.Provider, st.Model = ref.Provider, ref.Model
 		policy := h.retryPolicy(ref.Provider)
-		lim := t.outputLimit(ref) // D60: an output limit is always sent
 		temperature, presence := t.def.Model.Temperature, (*float64)(nil)
+		ps := h.ProviderSettings[ref.Provider]
+		forceOff, offRetried := false, false // D174: thinking is turned off for the rest of this candidate's attempts (a 400 that was not expected, a runaway)
 		for attempt := 1; ; attempt++ {
+			// D174: the reasoning the provider gave for the earlier assistant messages goes back to the endpoint it came from, or thinking goes off
+			plan := t.planReplay(ref, tools)
+			if plan.unusable {
+				h.Log.Warn("model candidate skipped: its reasoning cannot be given back and the model has no effort off entry", "run", t.claim.RunID, "step", step, "provider", ref.Provider, "model", ref.Model)
+				lastErr = &model.Error{Code: "no_thinking_off"}
+				failed = append(failed, run.CandidateFailure{Provider: ref.Provider, Model: ref.Model, Code: "no_thinking_off"})
+				st.ErrorCode = "no_thinking_off"
+				break
+			}
+			effort, sentReasoning := t.def.Model.Effort, plan.reasoning
+			if plan.off || forceOff {
+				effort, sentReasoning = model.EffortOff, nil
+			}
+			t.extraRaw = 0
+			if len(sentReasoning) > 0 {
+				t.extraRaw = plan.tokens
+			}
+			if plan.off {
+				if nerr := t.noteGap(step, ref, plan.reason); nerr != nil {
+					return nil, st, nerr
+				}
+			}
+			thinkingWithTools := ps.RoundTrip && len(tools) > 0 && ps.Thinks(effort)
+			lim := t.outputLimit(ref) // D60: an output limit is always sent
 			t.attempts++
 			msgID := h.NewMessageID()
 			mctx, cancel := context.WithCancel(t.callCtx)
@@ -2122,7 +2180,7 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 			start := h.Now()
 			watch := model.NewStopwatch(h.Now) // D54: the adapter says when the request was sent and when the first output came
 			resp, err := p.Complete(mctx, model.Request{Model: ref.Model, Instructions: t.def.Instructions, Messages: msgs, Tools: tools, ToolChoiceNone: t.forbidAll(),
-				Temperature: temperature, PresencePenalty: presence, MaxOutputTokens: lim.tokens, Effort: t.def.Model.Effort, Output: t.structuredRequest(), Watch: watch}, s.delta)
+				Temperature: temperature, PresencePenalty: presence, MaxOutputTokens: lim.tokens, Effort: effort, Reasoning: sentReasoning, Output: t.structuredRequest(), Watch: watch}, s.delta)
 			cancel()
 			h.hook("model-call")
 			st.Latency = h.Now().Sub(start)
@@ -2203,7 +2261,7 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 				if t.def.Output != nil {
 					prompt = t.lastPrompt // the last attempt's own, not the sum of the attempts
 				}
-				t.corr.Observe(t.viewRaw, prompt) // D52: PromptTokens is the whole prompt, the cached part included (D54)
+				t.corr.Observe(t.viewRaw+t.extraRaw, prompt) // D52: PromptTokens is the whole prompt, the cached part included (D54); the reasoning counts where the request carried it (D174)
 				if gerr := t.guardOutput(resp); gerr != nil {
 					st.ErrorCode = "guard_blocked"
 					if errors.Is(gerr, errInterrupted) {
@@ -2215,6 +2273,9 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 						}
 					}
 					return nil, st, gerr
+				}
+				if kerr := t.keepReasoning(ref, resp); kerr != nil { // D174: what the provider reasoned stays with the message it answered
+					return nil, st, kerr
 				}
 				if o := t.def.Output; o != nil && o.Delivery == agent.DeliverActivity {
 					resp.Message.ID, resp.Message.Kind, resp.Message.ActivityType = ActivityMessageID(t.claim.RunID), agui.KindActivity, o.ActivityType // D133: the HOST's id, the release's type
@@ -2252,6 +2313,16 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 			st.ErrorCode = errorCode(me)
 			if me.Code == "canceled" {
 				return nil, st, err
+			}
+			if thinkingWithTools && !offRetried && me.Code == "status" && me.Status == http.StatusBadRequest {
+				// D174, the safety net: a provider that gives its reasoning back refused a thinking request with tools although everything it asked for
+				// was sent (its rules may have moved, or a gap went unseen). The same candidate is asked once more with thinking off. The status and
+				// the shape of the request decide; the provider's words are not read.
+				offRetried, forceOff = true, true
+				if aerr := h.Store.AppendEvents(t.ctx, t.claim, []agui.Event{agui.Custom(agui.CustomReasoningRejected, map[string]any{"step": step, "provider": ref.Provider, "model": ref.Model})}); aerr != nil {
+					return nil, st, aerr
+				}
+				continue
 			}
 			if me.Code == model.CodeOutputRunaway {
 				// D60: what the failure message says, and the tokens the attempt spent, which the step row keeps if the step fails here
@@ -2322,6 +2393,10 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 				if temp, pres, ok := h.ModelOutput[ref.Provider+"/"+ref.Model].Sampling(t.def.Model.Temperature); ok {
 					temperature, presence = &temp, &pres
 					retryEvent["temperature"], retryEvent["presencePenalty"] = temp, pres
+				}
+				if ps.Thinks(effort) { // D174: temperature and the penalty do nothing in thinking mode; the retry thinks less instead
+					forceOff = true
+					retryEvent["effort"] = model.EffortOff
 				}
 			}
 			if err := h.Store.AppendEvents(t.ctx, t.claim, []agui.Event{agui.Custom(agui.CustomModelRetry, retryEvent)}); err != nil {

@@ -38,7 +38,7 @@ func (t *turn) outputLimit(ref agent.ModelRef) outLimit {
 		return l
 	}
 	if l.window > 0 {
-		room := max(l.window-int(math.Ceil(t.viewFixed*1.05))-outputSlack, runawayFloor)
+		room := max(l.window-int(math.Ceil((t.viewFixed+t.extraRaw*t.corr.Factor())*1.05))-outputSlack, runawayFloor) // D174: the reasoning a request carries is in its prompt
 		if room < l.tokens {
 			l.tokens, l.source, l.clamped = room, "window", true
 		}

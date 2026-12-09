@@ -174,6 +174,12 @@ func threadMessages(ctx context.Context, tx pgx.Tx, threadID string) ([]agui.Mes
 
 // appendMessages stores messages on the thread (ids must be new) and returns how many were added.
 func appendMessages(ctx context.Context, tx pgx.Tx, tenant, threadID, runID string, msgs []agui.Message) (int, error) {
+	return insertMessages(ctx, tx, nil, tenant, threadID, runID, msgs)
+}
+
+// insertMessages is appendMessages for messages the HOST itself produced: with a sealer, the provider state a message carries (D174) is sealed
+// into its own column. Nothing else ever writes that column.
+func insertMessages(ctx context.Context, tx pgx.Tx, seal *stateSealer, tenant, threadID, runID string, msgs []agui.Message) (int, error) {
 	n := 0
 	for _, m := range msgs {
 		var seq int64
@@ -188,8 +194,18 @@ func appendMessages(ctx context.Context, tx pgx.Tx, tenant, threadID, runID stri
 		if runID != "" {
 			rid = runID
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO thread_messages (tenant_id, thread_id, seq, id, run_id, message) VALUES ($1, $2, $3, $4, $5, $6)`,
-			tenant, threadID, seq, m.ID, rid, raw); err != nil {
+		var sealed any
+		var endpoint any
+		size := 0
+		if st := m.State; st != nil && st.Data != "" && seal != nil && m.Role == agui.RoleAssistant {
+			blob, err := seal.seal(tenant, threadID, m.ID, st)
+			if err != nil {
+				return n, err
+			}
+			sealed, endpoint, size = blob, st.Endpoint, len(st.Data)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO thread_messages (tenant_id, thread_id, seq, id, run_id, message, provider_state, state_endpoint, state_bytes) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+			tenant, threadID, seq, m.ID, rid, raw, sealed, endpoint, size); err != nil {
 			if isUniqueViolation(err) {
 				return n, fail("CONFLICT", "message %s already exists on the thread", m.ID)
 			}

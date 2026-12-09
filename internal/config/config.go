@@ -168,6 +168,13 @@ type Provider struct {
 	// IdleTimeoutSeconds is how long a response may stay silent between two chunks before the call fails as a retryable
 	// transport error (D46); 0 means 60. It does not bound a call that is still sending.
 	IdleTimeoutSeconds float64 `yaml:"idleTimeoutSeconds"`
+	// ReasoningRoundTrip declares that this provider wants the reasoning of its earlier answers given back (kind openai: DeepSeek's reasoning_content,
+	// D174). The HOST then keeps that reasoning (sealed, per tenant) and sends it to this endpoint only, on the requests that carry tools. Every model of
+	// the provider must have an explicit effort off entry, and its low, medium and high entries must say thinking enabled: the HOST turns thinking off
+	// for a request that cannot give the reasoning back, and nothing else does.
+	ReasoningRoundTrip bool `yaml:"reasoningRoundTrip"`
+	// ThinksByDefault says that a request without an effort makes the provider's models think (DeepSeek): an effort left empty then means on (D174).
+	ThinksByDefault bool `yaml:"thinksByDefault"`
 	// Models says what the host knows about the models this provider serves (D52): their context window and, if the
 	// defaults derived from it do not suit, the thresholds. A model not listed keeps the behaviour of D40.
 	Models []Model `yaml:"models"`
@@ -224,7 +231,7 @@ func (o StructuredOutput) validate(kind string) error {
 func (f *File) ProviderSettings() map[string]model.ProviderSettings {
 	out := map[string]model.ProviderSettings{}
 	for _, p := range f.Providers {
-		ps := model.ProviderSettings{Structured: p.StructuredOutput.policy()}
+		ps := model.ProviderSettings{Structured: p.StructuredOutput.policy(), RoundTrip: p.ReasoningRoundTrip, ThinksByDefault: p.ThinksByDefault, Endpoint: model.EndpointID(p.Kind, p.BaseURL)}
 		for _, m := range p.Models {
 			if len(m.Effort) == 0 && m.StructuredOutput == nil {
 				continue
@@ -421,6 +428,9 @@ func (p Provider) validate() error {
 	}
 	names := map[string]bool{}
 	if err := p.StructuredOutput.validate(p.Kind); err != nil {
+		return err
+	}
+	if err := p.validateReasoning(); err != nil {
 		return err
 	}
 	for _, m := range p.Models {
@@ -806,4 +816,61 @@ func secret(inline, file string) (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(string(b)), nil
+}
+
+// validateReasoning is the startup check of a provider that gives its reasoning back (D174): only kind openai does; it needs models; each model entry
+// has an explicit off entry (the nearest-level rule must never choose a level for off), and its low, medium and high entries say thinking enabled so that
+// a provider whose default is off is not left thinking-less by the very entry that asks for thinking. A model no entry names has no way to be turned off
+// and is refused at the compile and at the call.
+func (p Provider) validateReasoning() error {
+	if !p.ReasoningRoundTrip && !p.ThinksByDefault {
+		return nil
+	}
+	if p.Kind != "openai" {
+		return errors.New("reasoningRoundTrip and thinksByDefault are for kind openai")
+	}
+	if !p.ReasoningRoundTrip {
+		return nil
+	}
+	if p.ReasoningEffort {
+		return errors.New("reasoningRoundTrip needs per-model effort entries; reasoningEffort: true cannot say how thinking is turned off for it")
+	}
+	var entries []Model // the entries that say how to ask for an effort, in the order they match
+	for _, m := range p.Models {
+		if len(m.Effort) == 0 {
+			continue // a window or a limit only
+		}
+		if _, ok := m.Effort[model.EffortOff]; !ok {
+			return fmt.Errorf("models[%q]: reasoningRoundTrip needs an explicit effort.off (the fragment that turns thinking off); the nearest other level is never used for it", m.pattern())
+		}
+		for _, level := range []string{model.EffortLow, model.EffortMedium, model.EffortHigh} {
+			frag, ok := m.Effort[level]
+			if !ok {
+				continue
+			}
+			if t, _ := frag["thinking"].(map[string]any); t == nil || t["type"] != "enabled" {
+				return fmt.Errorf("models[%q]: effort.%s must say thinking: {type: enabled}", m.pattern(), level)
+			}
+		}
+		entries = append(entries, m)
+	}
+	if len(entries) == 0 {
+		return errors.New("reasoningRoundTrip needs models with an effort entry (an explicit off at least)")
+	}
+	for _, m := range p.Models { // every model that is named has an entry that says how to turn it off
+		if m.Name == "" {
+			continue
+		}
+		found := false
+		for _, e := range entries {
+			if ok, _ := pathpkg.Match(e.pattern(), m.Name); ok {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("models[%q]: reasoningRoundTrip needs an effort entry with an explicit off for every model", m.Name)
+		}
+	}
+	return nil
 }

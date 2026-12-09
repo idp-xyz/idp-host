@@ -46,7 +46,22 @@ type Message struct {
 	// failed (a structured signal, never read from the text), and the advice the loop guard adds. It is stored with the thread, cleared from
 	// every message a caller supplies and left out of what the API lists.
 	Host *HostMeta `json:"host,omitempty"`
+	// State is the provider's own account of how it produced this assistant message (ADR-0001 D174): the reasoning of a model that must be given
+	// back unchanged. It is HOST-internal and never serialised (json:"-"): a message a caller supplies cannot carry it, and the API, A2A, events,
+	// the inbox, memory and the CMI never see it. Only the run loader fills it, from its own sealed column.
+	State *ProviderState `json:"-"`
 }
+
+// ProviderState is the reasoning a provider returned for one assistant message, kept to be sent back to the same endpoint (D174).
+type ProviderState struct {
+	Kind     string // StateReasoning
+	Endpoint string // provider kind and base URL host of the endpoint that produced it (model.EndpointID); the only thing that decides where it may go
+	Model    string // recorded for kinds that will need it (signed thinking blocks); it does not decide
+	Data     string // the provider's text, byte for byte
+}
+
+// StateReasoning is the Kind of OpenAI-compatible reasoning_content.
+const StateReasoning = "reasoning_content"
 
 // HostMeta is the HOST's own note on a tool message.
 type HostMeta struct {
@@ -60,6 +75,7 @@ func WithoutHost(msgs []Message) []Message {
 	out := make([]Message, len(msgs))
 	for i, m := range msgs {
 		m.Host = nil
+		m.State = nil // D174: provider state never leaves the HOST with a message
 		out[i] = m
 	}
 	return out
@@ -439,6 +455,14 @@ const (
 	// CustomRunSources is written once when a run that has sources, or that was dropping entries, completes: the full list
 	// of the run's web sources with the counts of what was not recorded (D49).
 	CustomRunSources = "idp.host/run.sources"
+
+	// CustomReasoningUnavailable: the thread cannot give a provider its reasoning back (D174), so the requests of it that carry tools are made with
+	// thinking off. Written once per thread: {step, provider, model, reason}; reason is a code (no_state, other_endpoint, too_large, thread_cap,
+	// guard, replay_off, budget, no_store), never reasoning.
+	CustomReasoningUnavailable = "idp.host/reasoning.unavailable"
+	// CustomReasoningRejected: a provider that gives its reasoning back answered a thinking request that carried tools with a 400; the same candidate
+	// was asked once more with thinking off (D174): {step, provider, model}.
+	CustomReasoningRejected = "idp.host/reasoning.rejected"
 )
 
 // Why a run's CMI context is screened against the sensitivity ceiling (D44); both may hold, joined by "+".

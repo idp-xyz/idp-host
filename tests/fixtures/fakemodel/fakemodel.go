@@ -484,6 +484,86 @@ type Server struct {
 	efforts                   []string
 	models                    []string
 	bodies                    []string // the raw body of every OpenAI-wire request (response_format, thinking fragments and all)
+	// DeepSeek makes the OpenAI wire behave like DeepSeek's API (idp-host D174): thinking is on unless the request says otherwise (thinking
+	// {type: disabled} or reasoning_effort none) and then the answer carries reasoning_content, marked so that it can be told from any other text; a
+	// request that carries tools (tool_choice none included) while thinking is on must give back, on EVERY earlier assistant message, the
+	// reasoning_content the double emitted for it, byte for byte, or the answer is 400 invalid_request_error; a required or named tool_choice is 400
+	// in thinking mode; usage is null on every chunk but the last, which carries prompt_cache_hit_tokens, prompt_cache_miss_tokens,
+	// prompt_tokens_details.cached_tokens and completion_tokens_details.reasoning_tokens. Without tools the reasoning_content that comes back is
+	// ignored, as DeepSeek says it is.
+	DeepSeek bool
+	// DeepSeekLenient turns the 400s of the strict rules off (the other behaviour stays): for tests of what the HOST does with a provider that
+	// does not insist.
+	DeepSeekLenient bool
+	// StatusFor, when set, is asked before the DeepSeek rules with the request's model, whether it is a thinking request that carries tools, and
+	// the number of this request (1 is the first); a non-zero answer is the HTTP status the double answers instead (a 400 the HOST did not
+	// cause, a 503 that sends the step to a fallback).
+	StatusFor  func(model string, thinkingWithTools bool, n int) int
+	reqN       int
+	emitted    map[string]string // marker -> the reasoning emitted for it
+	rsnSeq     int
+	strict400s int
+}
+
+// Strict400s is how many requests the DeepSeek rules refused.
+func (s *Server) Strict400s() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.strict400s
+}
+
+// EmittedReasoning returns every reasoning_content the double emitted, in order.
+func (s *Server) EmittedReasoning() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for i := 1; i <= s.rsnSeq; i++ {
+		out = append(out, s.emitted[fmt.Sprintf("r%d", i)])
+	}
+	return out
+}
+
+var rsnMarkerRE = regexp.MustCompile(`\[rsn:(r[0-9]+)\]`)
+
+// deepSeekCheck applies the DeepSeek rules to a request; it returns the 400 message, "" when the request is fine.
+func (s *Server) deepSeekCheck(req *oaiRequest) string {
+	if !s.DeepSeek || s.DeepSeekLenient {
+		return ""
+	}
+	if !req.thinking() {
+		return ""
+	}
+	tc := strings.TrimSpace(string(req.ToolChoice))
+	if len(req.Tools) > 0 && (tc == `"required"` || strings.HasPrefix(tc, "{")) {
+		return "tool_choice required or a named function is not supported in thinking mode"
+	}
+	if len(req.Tools) == 0 {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, m := range req.Messages {
+		if m.Role != "assistant" {
+			continue
+		}
+		have := ""
+		if m.ReasoningContent != nil {
+			have = *m.ReasoningContent
+		}
+		match := rsnMarkerRE.FindStringSubmatch(have)
+		if have == "" || match == nil || s.emitted[match[1]] != have {
+			return "The reasoning_content in the thinking mode must be passed back to the API."
+		}
+	}
+	return ""
+}
+
+// thinking says whether the request is in thinking mode: DeepSeek thinks unless told not to.
+func (r *oaiRequest) thinking() bool {
+	if r.Thinking != nil && r.Thinking.Type == "disabled" {
+		return false
+	}
+	return r.ReasoningEffort != "none"
 }
 
 // Bodies returns the raw JSON body of every OpenAI-wire request, in order: what a structured answer or a thinking effort made the HOST send.
@@ -669,6 +749,7 @@ func (s *Server) routes() *http.ServeMux {
 		writeJSON(w, 200, map[string]any{"object": "list", "data": data})
 	})
 	mux.HandleFunc("POST /v1/chat/completions", s.openai)
+	mux.HandleFunc("POST /chat/completions", s.openai) // DeepSeek's base URL has no /v1
 	mux.HandleFunc("POST /v1/messages", s.anthropic)
 	mux.HandleFunc("POST /v1beta/models/{model}", s.gemini) // {model} is "<id>:streamGenerateContent"
 	return mux
@@ -894,11 +975,15 @@ type oaiRequest struct {
 	MaxTokens int    `json:"max_tokens"`
 	// ReasoningEffort is what the HOST asked for the thinking (D63-2): recorded per request, see Efforts
 	ReasoningEffort string `json:"reasoning_effort"`
-	Messages        []struct {
-		Role       string          `json:"role"`
-		Content    json.RawMessage `json:"content"`
-		ToolCallID string          `json:"tool_call_id"`
-		ToolCalls  []struct {
+	Thinking        *struct {
+		Type string `json:"type"`
+	} `json:"thinking"`
+	Messages []struct {
+		Role             string          `json:"role"`
+		Content          json.RawMessage `json:"content"`
+		ReasoningContent *string         `json:"reasoning_content"`
+		ToolCallID       string          `json:"tool_call_id"`
+		ToolCalls        []struct {
 			ID       string `json:"id"`
 			Function struct {
 				Name      string `json:"name"`
@@ -966,7 +1051,43 @@ func (s *Server) openai(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if s.StatusFor != nil {
+		s.mu.Lock()
+		s.reqN++
+		n := s.reqN
+		s.mu.Unlock()
+		if code := s.StatusFor(req.Model, req.thinking() && len(req.Tools) > 0, n); code != 0 {
+			writeJSON(w, code, map[string]any{"error": map[string]any{"message": "scripted status", "type": "invalid_request_error"}})
+			return
+		}
+	}
+	if why := s.deepSeekCheck(&req); why != "" {
+		s.mu.Lock()
+		s.strict400s++
+		s.mu.Unlock()
+		writeJSON(w, 400, map[string]any{"error": map[string]any{"message": why, "type": "invalid_request_error", "code": "invalid_request_error"}})
+		return
+	}
 	turn := s.decide(msgs, tools)
+	if s.DeepSeek && turn.Status == 0 && !req.thinking() {
+		turn.Reasoning = "" // a non-thinking answer has no reasoning_content
+	}
+	if s.DeepSeek && turn.Status == 0 && req.thinking() {
+		// the reasoning of this answer, marked, kept to be checked when it comes back
+		s.mu.Lock()
+		s.rsnSeq++
+		id := fmt.Sprintf("r%d", s.rsnSeq)
+		text := turn.Reasoning
+		if text == "" {
+			text = "Thinking it over before answering."
+		}
+		turn.Reasoning = text + " [rsn:" + id + "]"
+		if s.emitted == nil {
+			s.emitted = map[string]string{}
+		}
+		s.emitted[id] = turn.Reasoning
+		s.mu.Unlock()
+	}
 	if turn.Status != 0 {
 		failure := map[string]any{"message": "scripted failure"}
 		if turn.ErrorCode != "" {
@@ -992,6 +1113,12 @@ func (s *Server) openai(w http.ResponseWriter, r *http.Request) {
 		completion = turn.Completion
 	}
 	usage := map[string]any{"prompt_tokens": 10 * len(msgs), "completion_tokens": completion, "total_tokens": 10*len(msgs) + completion}
+	if s.DeepSeek {
+		hit := 6 * len(msgs)
+		usage["prompt_cache_hit_tokens"], usage["prompt_cache_miss_tokens"] = hit, 10*len(msgs)-hit
+		usage["prompt_tokens_details"] = map[string]any{"cached_tokens": hit}
+		usage["completion_tokens_details"] = map[string]any{"reasoning_tokens": len(turn.Reasoning) / 4}
+	}
 	if !req.Stream {
 		msg := map[string]any{"role": "assistant", "content": turn.Text}
 		if turn.Reasoning != "" {
@@ -1016,12 +1143,22 @@ func (s *Server) openai(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	chunk := func(delta map[string]any, finish any) map[string]any {
-		return map[string]any{"id": "chatcmpl-fake", "object": "chat.completion.chunk", "model": req.Model,
+		c := map[string]any{"id": "chatcmpl-fake", "object": "chat.completion.chunk", "model": req.Model,
 			"choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}}}
+		if s.DeepSeek {
+			c["usage"] = nil // DeepSeek: usage is null on every chunk but the last
+		}
+		return c
 	}
 	send(chunk(map[string]any{"role": "assistant", "content": ""}, nil))
 	if turn.Reasoning != "" {
-		send(chunk(map[string]any{"reasoning_content": turn.Reasoning}, nil))
+		if s.DeepSeek {
+			for _, piece := range split(turn.Reasoning, 9) { // in pieces: what comes back must be all of them, in order
+				send(chunk(map[string]any{"reasoning_content": piece, "content": nil}, nil))
+			}
+		} else {
+			send(chunk(map[string]any{"reasoning_content": turn.Reasoning}, nil))
+		}
 	}
 	for _, piece := range split(turn.Text, 5) {
 		send(chunk(map[string]any{"content": piece}, nil))

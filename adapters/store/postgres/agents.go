@@ -194,8 +194,9 @@ func scanRelease(row pgx.Row) (*Release, error) {
 	return &r, nil
 }
 
-// CreateRelease compiles the agent's draft definition into a candidate release.
-func (s *Store) CreateRelease(ctx context.Context, tenant, ref, by string) (*Release, error) {
+// CreateRelease compiles the agent's draft definition into a candidate release. The checks are the host's own rules that need its configuration
+// (D174: which candidates give their reasoning back); each sees the whole document, skills and sub-agents resolved, and a refusal is INVALID.
+func (s *Store) CreateRelease(ctx context.Context, tenant, ref, by string, checks ...func(*agent.Document) error) (*Release, error) {
 	var out *Release
 	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
 		a, err := getAgent(ctx, tx, ref, true)
@@ -218,6 +219,11 @@ func (s *Store) CreateRelease(ctx context.Context, tenant, ref, by string) (*Rel
 		}
 		if err := doc.Validate(); err != nil {
 			return fail("INVALID", "%s", err)
+		}
+		for _, check := range checks {
+			if err := check(doc); err != nil {
+				return fail("INVALID", "%s", err)
+			}
 		}
 		raw, err := agent.Canonical(doc)
 		if err != nil {

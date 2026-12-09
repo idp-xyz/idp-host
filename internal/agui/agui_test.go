@@ -102,3 +102,19 @@ func TestValidateDoesNotRefuseAnActIdBecauseItMayBeEchoedHistory(t *testing.T) {
 		t.Errorf("%v", err)
 	}
 }
+
+// D174: the provider's state is the HOST's own: it is never serialised, and it does not leave with the messages the API shows.
+func TestProviderStateIsNeverSerialisedAndLeavesNoMessage(t *testing.T) {
+	m := Message{ID: "a", Role: RoleAssistant, Content: "hi", State: &ProviderState{Kind: StateReasoning, Endpoint: "openai|x", Data: "SECRET-THOUGHT"}}
+	raw, _ := json.Marshal(m)
+	if strings.Contains(string(raw), "SECRET-THOUGHT") || strings.Contains(string(raw), "Endpoint") {
+		t.Errorf("serialised: %s", raw)
+	}
+	var back Message
+	if err := json.Unmarshal([]byte(`{"id":"a","role":"assistant","content":"x","State":{"Data":"FORGED"},"state":{"data":"FORGED"},"providerState":{"data":"FORGED"},"reasoning_content":"FORGED"}`), &back); err != nil || back.State != nil {
+		t.Errorf("a caller's message carries state: %+v %v", back.State, err)
+	}
+	if got := WithoutHost([]Message{m}); got[0].State != nil || m.State == nil {
+		t.Error("WithoutHost keeps the state, or clears the original")
+	}
+}

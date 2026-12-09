@@ -47,6 +47,10 @@ type Config struct {
 	Settings model.ProviderSettings
 	// AllowPlainHTTP permits http:// to non-loopback hosts (development only).
 	AllowPlainHTTP bool
+	// ReasoningRoundTrip declares that the provider wants its reasoning back (DeepSeek: reasoning_content on every earlier assistant message of a
+	// request that carries tools, D174). Only then does the adapter send Request.Reasoning; a local llama.cpp or vLLM never gets it, because its chat
+	// template may render it into the prompt.
+	ReasoningRoundTrip bool
 }
 
 // Provider implements model.Provider.
@@ -104,10 +108,11 @@ func (p *Provider) idle() time.Duration {
 func (p *Provider) Name() string { return p.cfg.Name }
 
 type wireMessage struct {
-	Role       string         `json:"role"`
-	Content    *string        `json:"content"`
-	ToolCalls  []wireToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string         `json:"tool_call_id,omitempty"`
+	Role             string         `json:"role"`
+	Content          *string        `json:"content"`
+	ReasoningContent *string        `json:"reasoning_content,omitempty"`
+	ToolCalls        []wireToolCall `json:"tool_calls,omitempty"`
+	ToolCallID       string         `json:"tool_call_id,omitempty"`
 }
 
 type wireToolCall struct {
@@ -172,6 +177,13 @@ func (p *Provider) build(req model.Request, stream bool) (map[string]any, string
 			w := wireMessage{Role: "assistant"}
 			if m.Content != "" || len(m.ToolCalls) == 0 {
 				w.Content = str(m.Content)
+			}
+			// D174: the provider's reasoning goes back on every earlier assistant message of a request that carries tools, to a provider that
+			// declared it, and never otherwise (without tools it is ignored: it would only cost); never an empty or a made-up string
+			if p.cfg.ReasoningRoundTrip && len(req.Tools) > 0 {
+				if r := req.Reasoning[m.ID]; r != "" {
+					w.ReasoningContent = str(r)
+				}
 			}
 			for _, c := range m.ToolCalls {
 				var tc wireToolCall
@@ -241,6 +253,7 @@ type chunk struct {
 			Role             string         `json:"role"`
 			Content          *string        `json:"content"`
 			ReasoningContent *string        `json:"reasoning_content"`
+			Reasoning        *string        `json:"reasoning"`
 			ToolCalls        []wireToolCall `json:"tool_calls"`
 		} `json:"message"`
 	} `json:"choices"`
@@ -274,7 +287,19 @@ type accumulator struct {
 	finish    string
 	usage     model.Usage
 	sawUsage  bool
+	payload   int              // bytes of text, reasoning and tool calls received: what the stream limit counts (D174), not the lines around them
 	watch     *model.Stopwatch // nil for a non-streamed answer: its first output is not known (D54)
+}
+
+// firstReasoning is the reasoning of a delta: reasoning_content, or reasoning when there is none (a server that sends both says the same twice).
+func firstReasoning(content, reasoning *string) string {
+	if content != nil && *content != "" {
+		return *content
+	}
+	if reasoning != nil {
+		return *reasoning
+	}
+	return ""
 }
 
 func (a *accumulator) apply(c *chunk, onDelta func(model.Delta)) {
@@ -309,8 +334,9 @@ func (a *accumulator) apply(c *chunk, onDelta func(model.Delta)) {
 			if ch.Message.Content != nil {
 				a.content.WriteString(*ch.Message.Content)
 			}
-			if ch.Message.ReasoningContent != nil {
-				a.reasoning.WriteString(*ch.Message.ReasoningContent)
+			if r := firstReasoning(ch.Message.ReasoningContent, ch.Message.Reasoning); r != "" {
+				a.reasoning.WriteString(r)
+				a.payload += len(r)
 			}
 			for i, tc := range ch.Message.ToolCalls {
 				idx := i
@@ -321,18 +347,18 @@ func (a *accumulator) apply(c *chunk, onDelta func(model.Delta)) {
 		d := ch.Delta
 		if d.Content != nil && *d.Content != "" {
 			a.content.WriteString(*d.Content)
+			a.payload += len(*d.Content)
 			a.watch.Text()
 			if onDelta != nil {
 				onDelta(model.Delta{Text: *d.Content})
 			}
 		}
-		for _, r := range []*string{d.ReasoningContent, d.Reasoning} {
-			if r != nil && *r != "" {
-				a.reasoning.WriteString(*r)
-				a.watch.Output()
-				if onDelta != nil {
-					onDelta(model.Delta{Reasoning: *r})
-				}
+		if r := firstReasoning(d.ReasoningContent, d.Reasoning); r != "" { // D174: one of the two spellings per delta, never both
+			a.reasoning.WriteString(r)
+			a.payload += len(r)
+			a.watch.Output()
+			if onDelta != nil {
+				onDelta(model.Delta{Reasoning: r})
 			}
 		}
 		for i, tc := range d.ToolCalls {
@@ -358,6 +384,7 @@ func (a *accumulator) call(idx int, tc wireToolCall) {
 		a.calls[idx] = cur
 		a.order = append(a.order, idx)
 	}
+	a.payload += len(tc.Function.Name) + len(tc.Function.Arguments)
 	if tc.ID != "" {
 		cur.ID = tc.ID
 	}
@@ -459,6 +486,7 @@ func (p *Provider) Complete(ctx context.Context, req model.Request, onDelta func
 	sc.Buffer(make([]byte, 64<<10), 4<<20)
 	var data []string
 	total := 0
+	limit := model.StreamLimit(p.cfg.MaxStreamBytes)
 	flush := func() error {
 		if len(data) == 0 {
 			return nil
@@ -476,12 +504,15 @@ func (p *Provider) Complete(ctx context.Context, req model.Request, onDelta func
 			return model.ClassifyStreamError(*c.Error) // D50: the provider's own error, inside a stream that began with 200
 		}
 		acc.apply(&c, onDelta)
+		if acc.payload > limit { // D174: the payload (text, reasoning, calls) is what runs away; a long think is not a runaway of the lines around it
+			return model.RunawayError("the answer is longer than the limit") // D60
+		}
 		return nil
 	}
 	for sc.Scan() {
 		line := strings.TrimSuffix(sc.Text(), "\r")
 		total += len(line)
-		if total > model.StreamLimit(p.cfg.MaxStreamBytes) {
+		if total > 100*limit { // not an answer but an endless stream of lines: the lines around the payload are bounded too, far looser
 			return nil, model.RunawayError("the stream is longer than the limit") // D60: an answer that does not end, not an unreadable chunk
 		}
 		switch {

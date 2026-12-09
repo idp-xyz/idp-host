@@ -76,10 +76,7 @@ func TestA16AStructuredReleaseHasNoToolsByAnyPath(t *testing.T) {
 	if _, err := Seal(d); err == nil || !strings.Contains(err.Error(), "structured output") {
 		t.Errorf("a skill's on-demand resource: %v", err)
 	}
-	// effort is for releases without tools, whether or not they are structured
-	e := sample().Definition
-	e.Model.Effort = "high"
-	refuses(t, "effort with tools", e, "effort")
+	// (an effort with tools is judged against the providers: model.CheckThinking, D174)
 }
 
 func TestOutputRules(t *testing.T) {
@@ -178,19 +175,18 @@ func TestAU0000AnywhereInADefinitionIsRefusedNamingTheField(t *testing.T) {
 	}
 }
 
-// Review 1, should-fix 7: an effort other than off keeps tools out of the release; off does not
-func TestAnEffortOtherThanOffMeansNoToolsAndOffMeansNothing(t *testing.T) {
+// D174 (was Review 1, should-fix 7): the definition itself accepts any effort with tools, since whether a candidate gives its reasoning back is the
+// configuration's to say (model.CheckThinking, model.ThinkingBlocksTools); only a structured answer is tool free whatever the providers are.
+func TestAnEffortWithToolsIsJudgedAgainstTheProvidersNotByTheDefinition(t *testing.T) {
 	d := sample().Definition
-	for _, e := range []string{EffortLow, EffortMedium, EffortHigh} {
+	for _, e := range []string{EffortOff, EffortLow, EffortMedium, EffortHigh} {
 		d.Model.Effort = e
-		refuses(t, "effort "+e+" with tools", d, "effort")
+		d.Normalize()
+		if err := d.Validate(); err != nil {
+			t.Errorf("effort %s with tools: %v", e, err)
+		}
 	}
-	d.Model.Effort = EffortOff
-	d.Normalize()
-	if err := d.Validate(); err != nil {
-		t.Errorf("effort off with tools: %v", err)
-	}
-	if !(&Definition{Model: ModelProfile{Effort: EffortHigh}}).NoTools() || (&Definition{Model: ModelProfile{Effort: EffortOff}}).NoTools() || (&Definition{}).NoTools() || !(&Definition{Output: &Output{}}).NoTools() {
+	if (&Definition{Model: ModelProfile{Effort: EffortHigh}}).NoTools() || (&Definition{}).NoTools() || !(&Definition{Output: &Output{}}).NoTools() {
 		t.Error("NoTools says the wrong thing")
 	}
 }

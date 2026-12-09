@@ -63,6 +63,10 @@ type Request struct {
 	// Output, when set, asks for the answer as one JSON value of the schema (D128): the adapter constrains the provider as far as its
 	// configuration says, and describes the schema in the prompt where it does not. The HOST validates whatever comes back.
 	Output *StructuredRequest
+	// Reasoning is the provider's own reasoning for earlier assistant messages of Messages, by message id (D174): what the HOST kept of this very
+	// endpoint. The adapter of a provider that declared reasoningRoundTrip sends it as reasoning_content, and only when the request carries tools;
+	// every other adapter ignores it. Never shortened, never invented, never an empty string.
+	Reasoning map[string]string
 	// Watch, when set, is told by the adapter when the request was sent and when the answer first produced output (D54).
 	// An adapter that streams calls it; one that does not leaves the timing absent. Never nil-checked by the caller.
 	Watch *Stopwatch

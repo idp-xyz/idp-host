@@ -33,8 +33,11 @@ func TestAServerThatIgnoresToolChoiceNoneStillEndsTheRun(t *testing.T) {
 			t.Fatalf("%q: gateway %d model %d: %v %s", text, len(e.mcp.Calls()), n.Load(), err, runError(m))
 		}
 		if text != "" {
-			if err != nil || m.status != run.StatusCompleted || m.last().Content != text {
+			if err != nil || m.status != run.StatusCompleted || finalText(m) != text { // D174: the words are in the message that said them, no copy is written
 				t.Fatalf("%v %s %+v", err, m.status, m.last())
+			}
+			if assistants := countRole(m, agui.RoleAssistant); int64(assistants) != n.Load() {
+				t.Fatalf("%d assistant messages for %d model calls", assistants, n.Load())
 			}
 		} else {
 			var f *run.Failure
@@ -137,4 +140,16 @@ func TestTheLastTextOfARunSkipsActivitiesAndOtherRuns(t *testing.T) {
 		t.Fatalf("%q", got)
 	}
 	_ = fmt.Sprint()
+}
+
+func countRole(m *memStore, role string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, x := range m.rc.Messages {
+		if x.Role == role {
+			n++
+		}
+	}
+	return n
 }

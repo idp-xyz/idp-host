@@ -60,6 +60,11 @@ type ModelSettings struct {
 type ProviderSettings struct {
 	Models     []ModelSettings
 	Structured StructuredPolicy // the default of the provider's models
+	// RoundTrip is the provider's declaration that it wants its reasoning given back (reasoningRoundTrip, D174): the HOST keeps it, and sends it
+	// to this endpoint only. ThinksByDefault says that a request without an effort thinks (DeepSeek). Endpoint is EndpointID of the provider.
+	RoundTrip       bool
+	ThinksByDefault bool
+	Endpoint        string
 }
 
 // For is the settings of a model, nil when no entry matches.

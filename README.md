@@ -150,7 +150,40 @@ provider 的 `retry` 与 `idleTimeoutSeconds`（ADR D45、D46）都可以不配�
 
 **运行的来源与引用核对（ADR D49，契约 1.11.0）。** 发布件的工具匹配网关的 `externalTools`（D44）时，HOST 读它的结果里的 `structuredContent.citations`（`{n, title, url, fetchedAt?, sha256?}`），把校验过的条目记成本次运行的来源：编号唯一、至多 100 条、只存标题与地址（不存摘录与页面正文）、标题是不可信的文字，只作数据保存和展示，不会进入任何模型请求；本地子 agent 找到的来源也记入父运行。运行完成时，HOST 在最终回答里找 `[n]`（`[1][2]`、`[1, 2]`；Markdown 链接、代码、`[x]`、`[2026]`、`[1-3]` 都不是引用），在来源里的记 `cited: true`，不在的列入 `unverifiedCitations`；只标记，不拦截、不改回答；既没有对外工具也没有来源的运行不检查。运行的表示（`GET /v1/runs/{id}`、线程的运行列表、`subruns`）多出可选的 `sources`（按 `n` 排序）与 `unverifiedCitations`；运行结束时事件流里有一条 `idp.host/run.sources`（完整列表与丢弃、冲突的计数）。没有新的设置；存储在迁移 `0010_run_sources.sql` 的表 `run_sources`（按租户的行级安全）。
 
-**思考强度、结构化输出与活动事件（H1–H3，ADR D127–D135，契约 1.16.0，只增不改，迁移 0019）。** 发布件的 `model.effort`（`off`、`low`、`medium`、`high`，不填是供应商缺省）只由发布件设定，不是 `off` 的档位只给不带工具的发布件（运行时前端工具与 `toolExecution: caller` 也是 422）；每个模型对应什么请求，是部署配置里 `providers[].models[]` 的请求片段（`match` 用 `path.Match` 模式，`effort.<档位>` 深合并进请求体，`effortFallback` 为 `nearest`（缺省）或 `none`，`dropParams` 是带片段时不发的顶层参数；片段不能设 `model`、`messages`、`tools`、`tool_choice`、`stream`、`response_format` 等）。旧的 `reasoningEffort: true` 等于四档的 `reasoning_effort`（`off` 发 `none`，真正的关；老的推理模型不收它的运维按模型写片段；它给没有自己 `effort` 的模型条目补上，也是没有条目匹配的模型的缺省）；它与某个条目自己的 `effort` 并用启动失败。问题改写（D66）现在要 `off`。usage 事件增 `reasoningTokens`（OpenAI 兼容读 `completion_tokens_details.reasoning_tokens`，Gemini 读 `thoughtsTokenCount`）、`effortRequested`、`effortApplied`。发布件的 `output`（`{format: json, schema, delivery: message|activity, activityType, maxBytes, maxDepth, maxAttempts}`）让答复必须是符合 schema 的一个 JSON 值：schema 是 JSON Schema 2020-12 的可移植封闭子集（契约 `Output` 逐条列出，共用的正反向量在 `internal/structout/testdata/vectors.json`），不读任何 URL；校验由 HOST 自己的受限解释器做，带工作预算（缺省 500 万个工作单位，配置 `structured.validationBudget`；超出是 `stage: budget`），第三方库只留在测试里当对照；只有 OpenAI 兼容适配器按部署配置 `structuredOutput`（`mode: none | json_object | json_schema`，`strict`，`drop`，`inlineRefs`，`limits`）约束供应商，Anthropic、Gemini 与 harness-worker 只在提示词里附 schema 的说明；编译与批准时对每个候选算出供应商视图并按 `limits` 检查。HOST 总是按完整 schema 校验：解析一次，校验与护栏看同一棵树，交付与存储的只是重新编码的字节；不合格时发 `CUSTOM idp.host/output.invalid`（只有阶段与位置），至多再换一个候选，各次用量相加，不通知路由器，最后 `RUN_ERROR` 的 `code` 为 `OUTPUT_INVALID`。结构化的 agent 没有任何工具、不能作为子 agent、不做 D33 记忆；`delivery: activity` 发 `ACTIVITY_SNAPSHOT`（`{type, messageId: "act_<runId>", activityType, content, replace: true}`），线程里存一条 `kind: activity` 的助手消息，经 A2A 调用返回 422。H4 的处理器接口是 `harness.OutputProcessor`：只返回事件，线程里的内容在它运行前就已定下。
+**思考强度、结构化输出与活动事件（H1–H3，ADR D127–D135，契约 1.16.0，只增不改，迁移 0019）。** 发布件的 `model.effort`（`off`、`low`、`medium`、`high`，不填是供应商缺省）只由发布件设定，不是 `off` 的档位只给不带工具的发布件，除非每个候选的供应商都声明了 `reasoningRoundTrip`（D174，见下；运行时前端工具与 `toolExecution: caller` 同样判断，不满足是 422）；每个模型对应什么请求，是部署配置里 `providers[].models[]` 的请求片段（`match` 用 `path.Match` 模式，`effort.<档位>` 深合并进请求体，`effortFallback` 为 `nearest`（缺省）或 `none`，`dropParams` 是带片段时不发的顶层参数；片段不能设 `model`、`messages`、`tools`、`tool_choice`、`stream`、`response_format` 等）。旧的 `reasoningEffort: true` 等于四档的 `reasoning_effort`（`off` 发 `none`，真正的关；老的推理模型不收它的运维按模型写片段；它给没有自己 `effort` 的模型条目补上，也是没有条目匹配的模型的缺省）；它与某个条目自己的 `effort` 并用启动失败。问题改写（D66）现在要 `off`。usage 事件增 `reasoningTokens`（OpenAI 兼容读 `completion_tokens_details.reasoning_tokens`，Gemini 读 `thoughtsTokenCount`）、`effortRequested`、`effortApplied`。发布件的 `output`（`{format: json, schema, delivery: message|activity, activityType, maxBytes, maxDepth, maxAttempts}`）让答复必须是符合 schema 的一个 JSON 值：schema 是 JSON Schema 2020-12 的可移植封闭子集（契约 `Output` 逐条列出，共用的正反向量在 `internal/structout/testdata/vectors.json`），不读任何 URL；校验由 HOST 自己的受限解释器做，带工作预算（缺省 500 万个工作单位，配置 `structured.validationBudget`；超出是 `stage: budget`），第三方库只留在测试里当对照；只有 OpenAI 兼容适配器按部署配置 `structuredOutput`（`mode: none | json_object | json_schema`，`strict`，`drop`，`inlineRefs`，`limits`）约束供应商，Anthropic、Gemini 与 harness-worker 只在提示词里附 schema 的说明；编译与批准时对每个候选算出供应商视图并按 `limits` 检查。HOST 总是按完整 schema 校验：解析一次，校验与护栏看同一棵树，交付与存储的只是重新编码的字节；不合格时发 `CUSTOM idp.host/output.invalid`（只有阶段与位置），至多再换一个候选，各次用量相加，不通知路由器，最后 `RUN_ERROR` 的 `code` 为 `OUTPUT_INVALID`。结构化的 agent 没有任何工具、不能作为子 agent、不做 D33 记忆；`delivery: activity` 发 `ACTIVITY_SNAPSHOT`（`{type, messageId: "act_<runId>", activityType, content, replace: true}`），线程里存一条 `kind: activity` 的助手消息，经 A2A 调用返回 422。H4 的处理器接口是 `harness.OutputProcessor`：只返回事件，线程里的内容在它运行前就已定下。
+
+**DeepSeek 与思考状态的原样回传（ADR D174–D187，契约不变，迁移 0020）。** 带工具的思考运行，供应商要求把前面每一条助手消息的 `reasoning_content` 原样传回（官方文档：带 `tools` 的请求必须传回，缺了返回 400；不带 `tools` 时传了也会被忽略）。HOST 把供应商返回的思考内容存在 `thread_messages` 的单独一列（用租户自己的密钥封存，租户、会话、消息绑进附加数据），只有运行加载器读它，`ListMessages`、A2A、事件、收件箱、记忆、CMI、日志、追踪都拿不到；按端点（供应商类型加 base URL 的主机）回传，换模型不算换端点，换了端点、回退到别的供应商、调用方自带的助手历史、被丢弃（单条 256 KiB、每条会话 4 MiB，超了整条丢弃不截断）或被注入检测拦下（`guards.input.toolResults: block`）的消息会使会话"断档"：此后带工具的请求用该模型显式的 `off` 片段关掉思考，并在每条会话上记一次 `idp.host/reasoning.unavailable {reason}`，从不发空串或替代内容。对声明了回传的供应商，发布件带工具时要么 `model.effort: off`，要么所有候选都声明 `reasoningRoundTrip: true`（编译与批准时检查，指出是哪个候选）；`thinksByDefault: true` 的供应商，`effort` 留空就等于开着思考。租户策略 `reasoningReplay: off`（`PUT /api/v1/policy`）关掉回传，等于每条会话一直断档；运维清理：`idp-host purge-reasoning [-tenant ID] [-endpoint openai|api.deepseek.com]`（用 `IDP_MIGRATION_DATABASE_URL`）。主体访问导出不包含思考内容；删除会话与擦除主体连同这一列一起清掉；没有 `IDP_HOST_CREDENTIAL_KEY` 时不保存思考内容（每条会话都是断档）。示例（核对过官方文档 2026-12-09；上下文窗口 1M，输出上限最大 384K，这里写明窗口和输出上限，不依赖供应商的缺省 64K；模型名写全，不用通配符，旧名 `deepseek-v4-flash` 仍被接受但对应的模型已下线）：
+
+```yaml
+providers:
+  - name: deepseek
+    kind: openai
+    baseUrl: https://api.deepseek.com          # 没有 /v1
+    apiKeyFile: /etc/idp/deepseek.key
+    external: true                             # 外部模型：D43/D44 的上限照样适用，机密包照旧扣留
+    reasoningRoundTrip: true                   # 保存并回传 reasoning_content；启动时每个模型必须有显式的 off
+    thinksByDefault: true                      # effort 留空 = 开着思考
+    structuredOutput: { mode: json_object }    # 提示词里必须有 "json"（D129 已经这样做）；DeepSeek 只有 text 与 json_object
+    models:
+      - name: deepseek-flash
+        contextWindow: 1000000
+        maxOutputTokens: 65536                 # 显式写出；官方最大 384K
+        effort:
+          off:    { thinking: { type: disabled } }                                # 显式的 off：HOST 在断档时用它
+          low:    { thinking: { type: enabled }, reasoning_effort: low }          # low、medium、high 必须写 thinking enabled（启动检查）
+          medium: { thinking: { type: enabled }, reasoning_effort: high }         # 官方把 medium 当作 high
+          high:   { thinking: { type: enabled }, reasoning_effort: high }
+      - name: deepseek-v4-pro
+        contextWindow: 1000000
+        maxOutputTokens: 65536
+        effort:
+          off:    { thinking: { type: disabled } }
+          low:    { thinking: { type: enabled }, reasoning_effort: low }
+          medium: { thinking: { type: enabled }, reasoning_effort: high }
+          high:   { thinking: { type: enabled }, reasoning_effort: high }
+```
+
+只用 `auto` 与 `none` 的 `tool_choice`（具名与 `required` 在思考模式下按"会被拒"处理）。思考模式下 `temperature`、`presence_penalty` 无效，D60 的失控重试因此改为关思考。流的字节上限按负载（文字、思考、工具调用）计，不按 SSE 行计；安全网：声明了回传的供应商对"思考加工具"的请求返回 400 时，同一候选关掉思考重试一次，记 `idp.host/reasoning.rejected`（只按结构判断，不读错误文字）。模型替身 `tests/fixtures/fakemodel` 的 `DeepSeek` 模式按上述规则严格检查（缺了或改了一个字节就 400），`DeepSeekLenient` 关掉检查；它的请求体日志（`BodyLogEnv`）里有回传的思考内容，验收的泄露扫描要排除它或关掉它。
 
 ## 许可证
 

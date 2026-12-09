@@ -265,7 +265,7 @@ func (a *API) Handler() http.Handler {
 		if err != nil {
 			return 0, nil, transport.Fail(http.StatusUnprocessableEntity, "INVALID", err.Error())
 		}
-		out, err := a.Store.CreateRelease(r.Context(), p.Tenant, r.PathValue("ref"), p.Subject)
+		out, err := a.Store.CreateRelease(r.Context(), p.Tenant, r.PathValue("ref"), p.Subject, func(d *agent.Document) error { return model.CheckThinking(a.OutputSettings, d) }) // D174
 		if err != nil || len(views) == 0 {
 			return http.StatusCreated, out, err
 		}
@@ -299,9 +299,14 @@ func (a *API) Handler() http.Handler {
 	mux.Handle("POST /api/v1/releases/{id}/approve", a.role(authorization.RoleApprover, func(r *http.Request, p authorization.Principal) (int, any, error) {
 		if rel, err := a.Store.GetRelease(r.Context(), p.Tenant, r.PathValue("id")); err == nil {
 			var doc agent.Document
-			if dec := json.NewDecoder(bytes.NewReader(rel.Document)); dec.Decode(&doc) == nil && doc.Definition.Output != nil {
+			if dec := json.NewDecoder(bytes.NewReader(rel.Document)); dec.Decode(&doc) == nil {
 				// activation: the configuration may have changed since the release was compiled
-				if _, err := model.CheckOutput(a.OutputSettings, doc.Definition); err != nil {
+				if doc.Definition.Output != nil {
+					if _, err := model.CheckOutput(a.OutputSettings, doc.Definition); err != nil {
+						return 0, nil, transport.Fail(http.StatusUnprocessableEntity, "INVALID", err.Error())
+					}
+				}
+				if err := model.CheckThinking(a.OutputSettings, &doc); err != nil { // D174
 					return 0, nil, transport.Fail(http.StatusUnprocessableEntity, "INVALID", err.Error())
 				}
 			}
@@ -691,8 +696,8 @@ func (a *API) createRun(r *http.Request, p authorization.Principal, ref, key str
 	if err != nil {
 		return nil, false, transport.Fail(http.StatusGone, "GONE", "release is corrupt")
 	}
-	if doc.Definition.NoTools() {
-		// D132, D137: an agent whose answer is structured output, or that thinks (an effort other than off), gets no tool by any path
+	if doc.Definition.NoTools() || model.ThinkingBlocksTools(a.OutputSettings, doc.Definition.Model) != "" {
+		// D132, D137, D174: an agent whose answer is structured output, or that thinks where the reasoning is not given back, gets no tool by any path
 		switch {
 		case len(in.Tools) > 0:
 			return nil, false, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "this agent takes no frontend tools (its answer is structured output, or it has a thinking effort)")

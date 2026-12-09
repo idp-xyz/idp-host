@@ -7,6 +7,8 @@
 //	                                          password from IDP_APP_DB_PASSWORD[_FILE]
 //	idp-host ensure-eraser-login USER         create/update the erasure login (member of idp_host_eraser, H6);
 //	                                          password from IDP_ERASER_DB_PASSWORD[_FILE]
+//	idp-host purge-reasoning [-tenant ID] [-endpoint KIND|HOST]
+//	                                          clear the sealed reasoning kept to be given back to a provider (D174); name a tenant, an endpoint or both
 //	idp-host seed-tenant SLUG [ID]            create a tenant, print TENANT_ID=<id>
 //	idp-host dev-token TENANT SUBJECT ROLE..  print a development token (dev mode only)
 //	idp-host new-key                          print a random credential key (hex)
@@ -45,6 +47,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"flag"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -130,6 +133,18 @@ func main() {
 			break
 		}
 		err = postgres.EnsureEraserLogin(context.Background(), env("IDP_MIGRATION_DATABASE_URL", ""), os.Args[2], secret("IDP_ERASER_DB_PASSWORD"))
+	case "purge-reasoning":
+		// D174: clears the sealed reasoning the HOST keeps to give back to a provider, of one tenant, of one endpoint, or of both
+		fs := flag.NewFlagSet("purge-reasoning", flag.ContinueOnError)
+		tenant := fs.String("tenant", "", "purge this tenant's reasoning (the tenant id)")
+		endpoint := fs.String("endpoint", "", "purge the reasoning of this endpoint (provider kind and host, as in openai|api.deepseek.com)")
+		if err = fs.Parse(os.Args[2:]); err != nil {
+			break
+		}
+		var n int64
+		if n, err = postgres.PurgeProviderState(context.Background(), env("IDP_MIGRATION_DATABASE_URL", ""), *tenant, *endpoint); err == nil {
+			fmt.Printf("purged %d messages\n", n)
+		}
 	case "seed-tenant":
 		if len(os.Args) < 3 {
 			err = errors.New("usage: idp-host seed-tenant SLUG [ID]")
@@ -242,6 +257,9 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 	structout.Budget = cfg.ValidationBudget() // D136: the work budget of one validation
 	settings := cfg.ProviderSettings()        // D127, D129: the thinking effort fragments and how each provider is asked for a structured answer
 	for _, p := range cfg.Providers {
+		if p.ReasoningRoundTrip && box == nil {
+			log.Warn("provider gives its reasoning back but IDP_HOST_CREDENTIAL_KEY is not set: no reasoning is kept, and requests with tools are made with thinking off", "provider", p.Name)
+		}
 		retry[p.Name] = p.RetryPolicy()
 		traceProviders[p.Name] = p.PropagatesTrace()
 		hc, err := model.NewHTTPClient(2*time.Minute, p.CAFile)
@@ -257,7 +275,7 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 			if p.UsageInStream != nil {
 				usage = *p.UsageInStream
 			}
-			prov, err := openai.New(openai.Config{Name: p.Name, BaseURL: p.BaseURL, APIKey: p.APIKey, HTTP: hc, UsageInStream: usage, MaxTokensField: p.MaxTokensField, ReasoningEffort: p.ReasoningEffort, Settings: settings[p.Name], AllowPlainHTTP: p.Insecure, IdleTimeout: p.IdleTimeout()})
+			prov, err := openai.New(openai.Config{Name: p.Name, BaseURL: p.BaseURL, APIKey: p.APIKey, HTTP: hc, UsageInStream: usage, MaxTokensField: p.MaxTokensField, ReasoningEffort: p.ReasoningEffort, Settings: settings[p.Name], AllowPlainHTTP: p.Insecure, IdleTimeout: p.IdleTimeout(), ReasoningRoundTrip: p.ReasoningRoundTrip})
 			if err != nil {
 				return err
 			}
@@ -454,7 +472,7 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 	wctx, cancelWorkers := context.WithCancel(ctx)
 	defer cancelWorkers()
 	if workers > 0 {
-		h := &harness.Harness{Store: store, Providers: registry, Gateways: gateways, Classifiers: classifiers, A2A: a2aClient, CMI: cmiClient, CMIKey: cmiKey, CMIToken: cmiToken, CMIRefresh: cmiRefresh, Router: router, Remember: remember, Retry: retry, ModelContext: cfg.ModelContext(), ModelOutput: cfg.ModelOutput(), Metrics: worker.NewMetrics(metrics), Log: log}
+		h := &harness.Harness{Store: store, Providers: registry, Gateways: gateways, Classifiers: classifiers, A2A: a2aClient, CMI: cmiClient, CMIKey: cmiKey, CMIToken: cmiToken, CMIRefresh: cmiRefresh, Router: router, Remember: remember, Retry: retry, ModelContext: cfg.ModelContext(), ModelOutput: cfg.ModelOutput(), ProviderSettings: settings, Metrics: worker.NewMetrics(metrics), Log: log}
 		if observability.Exporting() { // D57: the worker's spans are made when a collector is configured, and only then
 			h.Tracer, h.TraceProviders = tp.Tracer("idp-host/worker"), traceProviders
 		}

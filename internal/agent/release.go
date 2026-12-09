@@ -489,9 +489,7 @@ func (d *Definition) Validate() error {
 	if !validEffort(d.Model.Effort) {
 		bad("model.effort must be off, low, medium or high")
 	}
-	if what := d.noTools(); what != "" && d.Model.Effort != "" && d.Model.Effort != EffortOff {
-		bad("model.effort is only for a release without %s", what)
-	}
+	// (D174: an effort with tools is judged where the providers are known, at the compile and at the start of a run: model.CheckThinking)
 	if o := d.Output; o != nil {
 		if what := d.noTools(); what != "" {
 			bad("a release with structured output has no %s (output)", what)

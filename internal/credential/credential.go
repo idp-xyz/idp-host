@@ -7,7 +7,9 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,7 +22,10 @@ import (
 )
 
 // Box encrypts and decrypts with AES-256-GCM.
-type Box struct{ aead cipher.AEAD }
+type Box struct {
+	aead cipher.AEAD
+	key  []byte // kept to derive keys for other purposes (Derive)
+}
 
 // NewBox takes a 32-byte key.
 func NewBox(key []byte) (*Box, error) {
@@ -35,7 +40,33 @@ func NewBox(key []byte) (*Box, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Box{aead: aead}, nil
+	return &Box{aead: aead, key: append([]byte(nil), key...)}, nil
+}
+
+// Derive returns a box whose key is derived from this one for a purpose (HMAC-SHA256 over the label): the key of the tenant's provider state is
+// not the key of the credentials, and one tenant's is not another's (D174).
+func (b *Box) Derive(label string) (*Box, error) {
+	m := hmac.New(sha256.New, b.key)
+	m.Write([]byte(label))
+	return NewBox(m.Sum(nil))
+}
+
+// SealAD is Seal with additional data the sealed value is bound to: it opens only with the same data.
+func (b *Box) SealAD(plain, ad []byte) ([]byte, error) {
+	nonce := make([]byte, b.aead.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return nil, err
+	}
+	return append(nonce, b.aead.Seal(nil, nonce, plain, ad)...), nil
+}
+
+// OpenAD opens what SealAD made, with the same additional data.
+func (b *Box) OpenAD(sealed, ad []byte) ([]byte, error) {
+	n := b.aead.NonceSize()
+	if len(sealed) < n {
+		return nil, errors.New("sealed value too short")
+	}
+	return b.aead.Open(nil, sealed[:n], sealed[n:], ad)
 }
 
 // Seal encrypts plain (nonce prepended).

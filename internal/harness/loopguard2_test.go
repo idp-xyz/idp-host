@@ -179,7 +179,7 @@ func TestAnAdapterThatCannotForbidToolsEndsTheRunAfterThreeDeniedCalls(t *testin
 			t.Errorf("the request was never told that no tool may be called")
 		}
 		if text != "" {
-			if err != nil || m.status != run.StatusCompleted || m.last().Role != agui.RoleAssistant {
+			if err != nil || m.status != run.StatusCompleted { // D174: the dead end writes no message of its own; the answer is the message that said it
 				t.Fatalf("%v %s", err, m.status)
 			}
 			if got := finalText(m); got != text {

@@ -131,8 +131,6 @@ func (d *Document) validateToolFree() error {
 		return nil
 	case d.Definition.Output != nil:
 		return fmt.Errorf("a release with structured output has no %s (output)", what)
-	case d.Definition.Model.Effort != "" && d.Definition.Model.Effort != EffortOff:
-		return fmt.Errorf("model.effort is only for a release without %s", what)
 	}
 	return nil
 }
@@ -150,9 +148,11 @@ func (d *Definition) noTools() string {
 	return ""
 }
 
-// NoTools reports whether the definition must offer no tool by any path: a structured answer, or a thinking effort other than off (D127, D132).
+// NoTools reports whether the definition must offer no tool by any path whatever the providers are: a structured answer (D132). A thinking effort
+// keeps tools away only from a candidate that does not give its reasoning back (D137, D174), which the providers' settings decide: see
+// model.ThinkingBlocksTools.
 func (d *Definition) NoTools() bool {
-	return d.Output != nil || (d.Model.Effort != "" && d.Model.Effort != EffortOff)
+	return d.Output != nil
 }
 
 // nulField names the first place in a definition (or skill definition) that holds U+0000, "" when none does.

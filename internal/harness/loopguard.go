@@ -594,12 +594,9 @@ func (t *turn) loopDeadEnd() bool {
 // endToolLoop ends such a run: with the last thing the model said in it, when it said something, and otherwise as failed (TOOL_LOOP).
 func (t *turn) endToolLoop() error {
 	if text := t.lastRunText(); text != "" {
-		msg := agui.Message{ID: t.h.NewMessageID(), Role: agui.RoleAssistant, Content: text}
-		events := []agui.Event{agui.TextMessageStart(msg.ID, agui.RoleAssistant), agui.TextMessageContent(msg.ID, msg.Content), agui.TextMessageEnd(msg.ID)}
-		if err := t.h.Store.AppendMessages(t.ctx, t.claim, []agui.Message{msg}, events); err != nil {
-			return err
-		}
-		t.messages = append(t.messages, msg)
+		// D174: no new assistant message is written. The words are the model's own, in the message that said them, and they were shown when that
+		// message was streamed; a copy would be a message the provider's reasoning was not kept for, and the thread would have a gap for nothing.
+		t.endText = text // what the citation check reads as the answer
 		return t.complete()
 	}
 	return t.h.fail(t.ctx, t.claim, run.FailToolLoop, "the model kept calling tools that were withdrawn from the run")

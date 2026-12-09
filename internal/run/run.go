@@ -113,6 +113,11 @@ type Context struct {
 	// ThreadNumbered: the thread of the run's tree has a citation counter that has given numbers (D77): every run of it numbers, neutralises
 	// and is checked, whatever its release has.
 	ThreadNumbered bool
+	// ReasoningBytes is what the thread already holds of provider state (D174), for the per-thread cap; ReasoningNoted says that the thread was told
+	// once that its reasoning cannot be given back; ReasoningReplayOff is the tenant policy that turns the replay off. Messages carry State.
+	ReasoningBytes     int
+	ReasoningNoted     bool
+	ReasoningReplayOff bool
 }
 
 // Answer is what a tool call came to, as the store writes it (D47): the call's final state, its tool message, the sources the result
