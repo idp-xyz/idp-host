@@ -1917,6 +1917,14 @@ func (t *turn) loop() error {
 			return err
 		}
 		t.openStep = nil
+		if cutCalls == 0 || resp.Message.Content != "" { // (the message is stored: see below)
+			if ev, ok := t.unopenableEvent(); ok {
+				// D226: written once per run, in the transaction of the first assistant message the run stores, which carries the mark: a worker that
+				// takes the run again finds it in the thread
+				resp.Message.Host = &agui.HostMeta{Run: t.rc.Run.ID, Unopenable: true}
+				events = append(events, ev)
+			}
+		}
 		var calls []run.ToolCall
 		var interrupts []map[string]any
 		if len(resp.Message.ToolCalls) > 0 {
@@ -2105,6 +2113,9 @@ func (t *turn) canceled() error {
 func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 	h := t.h
 	st := run.Step{Step: step, Provider: t.def.Model.Provider, Model: t.def.Model.Model}
+	if err := t.ensureImages(); err != nil { // D202: once per claim, before the first candidate that can see is asked, and only if one can (before the files note is made: D226)
+		return nil, st, err
+	}
 	msgs, err := t.guardedMessages()
 	if err != nil {
 		return nil, st, err
@@ -2127,9 +2138,6 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 		parts = append(parts, tool.Description, string(tool.Parameters))
 	}
 	needs := model.Needs{Tools: len(tools) > 0, EstimatedInput: model.EstimateTokens(parts...), MaxOutputTokens: t.def.Model.MaxOutputTokens}
-	if err := t.ensureImages(); err != nil { // D202: once per claim, before the first candidate that can see is asked, and only if one can
-		return nil, st, err
-	}
 	t.imageRouting(&needs) // D206: images count for a candidate that can see them, and only for it
 	refs, decisions := h.Router.Order(t.def.Model, needs)
 	if len(refs) == 0 {
@@ -3076,33 +3084,6 @@ func (t *turn) ensureLimits() {
 	if t.limits.ToolResultBytes == 0 {
 		t.limits = t.h.limitsFor(t.def)
 	}
-}
-
-// filesNote tells the model about the member's files and where its own files can go (D37): names, types and sizes,
-// never a ticket. It is said only when a gateway tool can take them.
-func (t *turn) filesNote() string {
-	in := t.rc.Run.Input
-	if len(t.fileProps) == 0 || (len(in.Attachments) == 0 && !in.Delivery) {
-		return ""
-	}
-	var takes, delivers bool
-	for _, props := range t.fileProps {
-		for _, f := range props {
-			takes = takes || f == fileAttachment
-			delivers = delivers || f == fileDelivery
-		}
-	}
-	var b strings.Builder
-	if takes && len(in.Attachments) > 0 {
-		b.WriteString("The user attached these files to this request. A tool that takes a file accepts the reference on the left:\n")
-		for i, a := range in.Attachments {
-			fmt.Fprintf(&b, "attachment:%d  %s  %s  %s\n", i+1, strconv.Quote(a.Name), a.MediaType, humanSize(a.Size))
-		}
-	}
-	if delivers && in.Delivery {
-		b.WriteString("To give the user a file, deliver it with target output; they will see it on this request and can download it.\n")
-	}
-	return strings.TrimSpace(b.String())
 }
 
 func humanSize(n int64) string {

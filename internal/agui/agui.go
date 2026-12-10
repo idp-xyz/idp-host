@@ -74,6 +74,9 @@ type HostMeta struct {
 	// Images (on a user message): the images the member attached to the run that wrote it, by name and type only, never bytes (D202). A later
 	// run reads a placeholder in their place.
 	Images []HostImage `json:"images,omitempty"`
+	// Unopenable (on an assistant message): the event idp.host/attachments.unopenable was written in the same transaction as this message (D226), so
+	// a worker that takes the run again knows it was.
+	Unopenable bool `json:"unopenable,omitempty"`
 }
 
 // AdviceProgress is the HostMeta.AdviceKind of the progress check.
@@ -449,6 +452,9 @@ const (
 	CustomImageShown       = "idp.host/image.shown"
 	CustomImageRefused     = "idp.host/image.refused"
 	CustomImageUnsupported = "idp.host/image.unsupported"
+	// CustomAttachmentsUnopenable: at least one attachment has no tool that can open it and is not shown to the primary model as an image (D226):
+	// {refs: [attachment:N, ...], count}. Once per run. It carries no name and no content.
+	CustomAttachmentsUnopenable = "idp.host/attachments.unopenable"
 	// CustomContextWithheld: CMI context entries classified above the ceiling were not given to the run (D44):
 	// {count, byLevel, ceiling, trigger, via?}.
 	CustomContextWithheld = "idp.host/context.withheld"

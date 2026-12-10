@@ -2883,3 +2883,33 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | Gemini：同上 | 8 倍 | TestAStreamLongerThanTheLimitIsARunawayNotADecodeError（gemini） |
 
 成本测试的重复是"至少 3 次，最短的还不合界限就最多到 12 次，一合界限就停"：工作是确定的，一次合界限就证明工作合界限（暂停只会加时间）；漏计的循环每次都慢，跑满 12 次还是红的（TestTheCostOfAValidationIsTheLeastOfSeveralRuns 里有这一条）。第一版只取 3 次最短，在 6 个进程加 `make test` 的压力下（race、`GOMAXPROCS=2`）仍有一次失败（20,000 required names：758 ns 一个单位，race 下的界限是 600 ns），所以才有"不合就再量"。验证：每个改了的测试 54 次（6 个进程 × 9），race、`GOMAXPROCS=2`，同时另一个进程跑 `make test`，没有失败。
+
+### 附件总是告诉模型（D226–D229；决策人委托维护方决定，2026-12-10）
+
+**问题。** `filesNote` 在没有任何网关工具接收文件引用时什么也不说：网页助手、普通问答 agent 看不到成员附的文件，成员以为被忽略了。
+
+| # | 决定 |
+|---|---|
+| D226 | **运行有附件，模型就读到说明，不管有没有工具能接收。** 仍是 HOST 的 developer 说明，在不可信的包装之外，从不含票据。每个附件一行，只说 HOST 真正知道的：（1）有网关工具接收文件引用（输入 schema 里有 `idp-attachment` 的属性；本步提供给模型、没有被撤下）：`attachment:N  "名称"  类型  大小: open it with <工具名，逗号分隔，排序，至多 5 个>`，前面照旧一句 "The user attached these files to this request. A tool that takes a file accepts the reference on the left:"。HOST **不**编"哪种类型用哪个工具"的对应（officecli、pdftext 之类的类型知识在 skill 里）：同一条运行里 PDF 与 DOCX 的行完全一样。（2）没有工具能接收：`attachment:N  "名称"  类型  大小: no tool available to you can open it`，开头 "The user attached these files to this request:"，结尾一句 "Tell the user plainly which attachments you cannot open here, and do not guess or describe their contents."。行的格式沿用原来的（两个空格），`fakemodel` 的流程与既有测试照旧认得。名称 `strconv.Quote`；工具名来自网关的目录（可信），5 个的上限限制说明的大小。交付（`output`）的那一句不变。子 agent 运行（`ParentRunID` 非空）不读到附件说明（D207）。 |
+| D227 | **图片与这条说明不矛盾。** 图片仍由按候选的图片说明（D204）说"已显示、看不到、没显示"。文件说明每步只做一次、所有候选共读，所以只有在**每个候选**都把这张图当图片给出时，行末才加 " (shown to you as an image)"：这张图已取到并处理好（`ensureImages` 现在在做文件说明**之前**做，所以第一步与以后各步的说明一样，提示前缀稳定）、每个候选都能看图（配置里 `vision`，进程没有学到它拒收，本次认领里它没拒收）、没有候选的窗口放不下这运行的全部图（25% 的界）。否则不加，由图片说明按候选去说；结尾那句 "Tell the user plainly…" 只在至少有一个附件没有被标为已显示时才有。仍有一个只在候选自己的窗口放不下时才出现的小缝：文件行说已显示，图片说明说"没显示（window）"；两者各自说的是它们知道的，图片说明总是对的。 |
+| D228 | **事件 `idp.host/attachments.unopenable {refs: ["attachment:N", …], count}`。** 每个运行一次。条件：运行有附件、本步没有任何工具接收文件引用、而且这个附件**没有**作为图片给主候选（主模型能看图、图已取到并处理好）。只有引用，没有名称与内容。"一次"靠线程：事件与一个标记写在同一次事务里，写进运行存下的第一条助手消息（`HostMeta.Unopenable`、`Run`，在助手消息的 `AppendAssistantTurn`/`AppendMessages` 里，与进度提示同一种可重建的做法）；接手的 worker 在线程里看到本运行的标记就不再写；别的运行的标记不算。没有存任何助手消息的运行（比如第一步就失败了）不写这个事件。 |
+| D229 | **被扣下的附件（D43）仍在自己的说明里。** 它们不在 `Input.Attachments`，所以不在这条文件说明里；`idp.host/attachments.withheld` 的上下文条目原样交给模型。只有被扣下的附件、没有别的：运行没有附件，不写文件说明，也不写这个事件。 |
+
+**先跑红的测试：**TestAToolLessAgentIsToldAboutItsAttachments（说明里没有这些行）、TestEachAttachmentLineSaysWhichToolsCanOpenIt、TestTheNoteNeverInventsATypeToToolMapping（行里没有 `open it with`）、TestAShownImageIsNotCalledUnopenable、TestTheUnopenableEventIsEmittedOncePerRun（没有事件）、TestWithheldAttachmentsStayInTheirOwnNote（没有文件说明）。**一开始就绿的**（防线在结构里，靠移除行证明）：TestTheFilesNoteCarriesNoTicket。
+
+**移除行（D226–D229）——每一行都跑过：**
+
+| 防御 | 移除 | 变红的测试 |
+|---|---|---|
+| 没有工具也告诉模型 | 要有工具才说 | TestAToolLessAgentIsToldAboutItsAttachments |
+| 工具名排序 | 不排 | TestEachAttachmentLineSaysWhichToolsCanOpenIt |
+| 至多 5 个 | 不限 | 同上 |
+| 被撤下的工具不算 | 照算 | TestAWithdrawnToolIsNotOfferedAsAWayToOpenAFile |
+| 已显示：每个候选都看得到 | 只看主候选 | TestAShownImageIsNotCalledUnopenable |
+| 已显示：图已取到并处理好 | 不查 | 同上 |
+| 结尾一句只给打不开的 | 总写 | 同上 |
+| 主候选看得到的图不算打不开 | 不查 | 同上 |
+| 有工具接收文件就没有事件 | 不查 | TestTheUnopenableEventIsEmittedOncePerRun |
+| 每个运行一次：线程里的标记 | 不看标记 | 同上 |
+| 每个运行一次：标记与消息同写 | 不写标记 | 同上 |
+| 子 agent 运行不读附件说明 | 不看 `ParentRunID` | TestAChildRunGetsNoImages |
