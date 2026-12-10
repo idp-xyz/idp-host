@@ -535,6 +535,57 @@ func (t *turn) imageNote(kind string, shown, refused []*imageItem, why func(*ima
 	return strings.TrimSpace(b.String())
 }
 
+// imagePlan is what a candidate is given of the images (D203-D206): the mode of the note (shown, cannot see, could not receive), the images it is
+// given and the ones it is not with the reason for each. It changes nothing: candidateImages writes the events, and the event about unopenable files
+// (D231) asks it what the primary candidate is shown.
+type imagePlan struct {
+	mode    string // "shown" | "cannot" | "received"
+	active  []*imageItem
+	refused []*imageItem
+	why     map[*imageItem]string
+	dropped []*imageItem // the images this candidate's window dropped, from the end
+}
+
+func (t *turn) imagePlan(ref agent.ModelRef) imagePlan {
+	t.initImageItems()
+	st := t.imgs()
+	key := candKey(ref)
+	policy := t.h.ModelImages[key]
+	switch {
+	case !policy.Vision:
+		return imagePlan{mode: "cannot"}
+	case learnedNoVision(t.claim.TenantID, key) || st.off[key]:
+		return imagePlan{mode: "received"}
+	}
+	p := imagePlan{mode: "shown", why: map[*imageItem]string{}}
+	for _, it := range st.items {
+		if it.img != nil {
+			p.active = append(p.active, it)
+		} else {
+			p.refused = append(p.refused, it)
+			p.why[it] = it.reason
+		}
+	}
+	if window := t.declaredWindow(ref); window > 0 { // D206: the images of this candidate are judged by its own window, apart from the text
+		room := float64(window-max(t.def.Model.MaxOutputTokens, 256)) * 1.05
+		// the note is part of the request too (D217, D222): the most it can get, whichever images stay
+		noteAll := t.noteBound(p.active, p.refused, func(it *imageItem) string { return p.why[it] }) * t.corr.Factor()
+		for len(p.active) > 0 {
+			tok := imageTokens(policy, p.active)
+			if tok <= window/4 && t.viewFixed+noteAll+float64(tok) <= room {
+				break
+			}
+			last := p.active[len(p.active)-1]
+			p.active = p.active[:len(p.active)-1]
+			p.refused = append([]*imageItem{last}, p.refused...)
+			p.why[last] = "window"
+			p.dropped = append(p.dropped, last)
+		}
+	}
+	sortItems(p.refused)
+	return p
+}
+
 // candidateImages decides what one attempt at a candidate carries of the images (D203-D206): the images, when it can see and has not refused them,
 // and in every case the one developer note that says how things stand. The messages are a copy; the thread's are never touched.
 func (t *turn) candidateImages(step int, ref agent.ModelRef, base []agui.Message) (candImages, error) {
@@ -542,62 +593,30 @@ func (t *turn) candidateImages(step int, ref agent.ModelRef, base []agui.Message
 	if !t.wantsImages() {
 		return c, nil
 	}
-	t.initImageItems()
 	st := t.imgs()
 	key := candKey(ref)
 	policy := t.h.ModelImages[key]
+	plan := t.imagePlan(ref)
 	var events []agui.Event
 	var note string
-	switch {
-	case !policy.Vision:
+	switch plan.mode {
+	case "cannot", "received":
 		if !st.unsupported[key] {
 			st.unsupported[key] = true
 			events = append(events, agui.Custom(agui.CustomImageUnsupported, map[string]any{"step": step, "provider": ref.Provider, "model": ref.Model, "images": len(st.items)}))
 		}
-		note = t.imageNote("cannot", nil, nil, nil)
-	case learnedNoVision(t.claim.TenantID, key) || st.off[key]:
-		if !st.unsupported[key] {
-			st.unsupported[key] = true
-			events = append(events, agui.Custom(agui.CustomImageUnsupported, map[string]any{"step": step, "provider": ref.Provider, "model": ref.Model, "images": len(st.items)}))
-		}
-		note = t.imageNote("received", nil, nil, nil)
+		note = t.imageNote(map[string]string{"cannot": "cannot", "received": "received"}[plan.mode], nil, nil, nil)
 	default:
-		var active, refused []*imageItem
-		for _, it := range st.items {
-			if it.img != nil {
-				active = append(active, it)
-			} else {
-				refused = append(refused, it)
+		for _, last := range plan.dropped {
+			if k := strconv.Itoa(last.n) + "|" + key; !st.dropped[k] {
+				st.dropped[k] = true
+				events = append(events, agui.Custom(agui.CustomImageRefused, map[string]any{"ref": last.img.Ref, "reason": "window"}))
 			}
 		}
-		why := map[*imageItem]string{}
-		for _, it := range refused {
-			why[it] = it.reason
-		}
-		if window := t.declaredWindow(ref); window > 0 { // D206: the images of this candidate are judged by its own window, apart from the text
-			room := float64(window-max(t.def.Model.MaxOutputTokens, 256)) * 1.05
-			// the note is part of the request too (D217, D222): the most it can get, whichever images stay
-			noteAll := t.noteBound(active, refused, func(it *imageItem) string { return why[it] }) * t.corr.Factor()
-			for len(active) > 0 {
-				tok := imageTokens(policy, active)
-				if tok <= window/4 && t.viewFixed+noteAll+float64(tok) <= room {
-					break
-				}
-				last := active[len(active)-1]
-				active = active[:len(active)-1]
-				refused = append([]*imageItem{last}, refused...)
-				why[last] = "window"
-				if k := strconv.Itoa(last.n) + "|" + key; !st.dropped[k] {
-					st.dropped[k] = true
-					events = append(events, agui.Custom(agui.CustomImageRefused, map[string]any{"ref": last.img.Ref, "reason": "window"}))
-				}
-			}
-		}
-		sortItems(refused)
-		note = t.imageNote("shown", active, refused, func(it *imageItem) string { return why[it] })
-		if len(active) > 0 {
-			imgs := make([]model.Image, 0, len(active))
-			for _, it := range active {
+		note = t.imageNote("shown", plan.active, plan.refused, func(it *imageItem) string { return plan.why[it] })
+		if len(plan.active) > 0 {
+			imgs := make([]model.Image, 0, len(plan.active))
+			for _, it := range plan.active {
 				imgs = append(imgs, *it.img)
 				if !it.shown {
 					it.shown = true
@@ -608,8 +627,8 @@ func (t *turn) candidateImages(step int, ref agent.ModelRef, base []agui.Message
 			if msg := t.imageMessage(); msg != nil {
 				c.images = map[string][]model.Image{msg.ID: imgs}
 			}
-			c.sent = active
-			c.tokens = imageTokens(policy, active)
+			c.sent = plan.active
+			c.tokens = imageTokens(policy, plan.active)
 		}
 	}
 	// the note goes before the budget note, which is always last (D41), so that it is part of the stable prefix of the step

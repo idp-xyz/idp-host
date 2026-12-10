@@ -2913,3 +2913,31 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | 每个运行一次：线程里的标记 | 不看标记 | 同上 |
 | 每个运行一次：标记与消息同写 | 不写标记 | 同上 |
 | 子 agent 运行不读附件说明 | 不看 `ParentRunID` | TestAChildRunGetsNoImages |
+
+### 附件说明复核之后（D230–D235；决策人委托维护方决定，2026-12-10；修订 D227、D228）
+
+| # | 决定 |
+|---|---|
+| D230 | **文件说明不判断图看没看得到。** D227 的"每个候选都当图给出才写 shown"是全有或全无：一个看不到的回退、一个被学到不能看图的回退（D219）、一个窗口只放得下前几张的候选，都让文件行写成"no tool available to you can open it"、结尾写"do not guess or describe their contents"，而按候选的图片说明同时说"They are shown to you"，两句话互相矛盾；这对正是 D226 要照顾的没有工具的 agent 是 D202 的倒退。现在：`ImageRefs` 里的附件，行末固定写 " (an image: the note on images says whether you can see it)"（有工具接收文件时在 "open it with …" 之后）；结尾那句 "Tell the user plainly which attachments you cannot open here, and do not guess or describe their contents." 只在至少有一个**不是图片**的附件没有工具能打开时才写；文件说明只依赖运行的输入与本步的工具，所以第一步与以后各步一样（提示前缀稳定）。`shownEverywhere` 去掉；`ensureImages` 也不必再排在文件说明之前（见 D235）。图片 400 之后去图的重试也不再读到"已显示"。 |
+| D231 | **`idp.host/attachments.unopenable` 的计法。** 没有任何工具接收文件引用时：**不是图片**的附件都算；**图片**只有在图片流水线**没有**给主候选显示时才算，不管原因（被拒、取不到、被主候选的窗口丢掉、主候选看不了图、被它拒收）。这从按候选的计划（`imagePlan`）读，窗口丢图也在里面，所以与 `candidateImages` 实际发出的一致（它是同一段代码）；有工具接收文件时一个都不算（图片也是）。子 agent 运行不写。 |
+| D232 | **工具名的形状。** 文件说明里的工具名只收符合 `^[A-Za-z0-9_.-]{1,128}$` 的（目录承诺的形状）；带换行或一句话的名字不进说明（"t_x\nSYSTEM: …"）。 |
+| D233 | **收尾期没有工具能打开文件。** 运行收尾时只给交付工具（D41、D148），`fileOpeners` 此时为空，说明写"no tool available"。 |
+| D234 | **标记写在助手消息已有的 `Host` 上。** 原来 `resp.Message.Host = &HostMeta{…}` 整个覆盖；现在只设 `Run` 与 `Unopenable`，没有才建。 |
+| D235 | **图片在 D52 判断这一步之后才取。** `ensureImages` 回到 `refuseUnfit` 之后（文件说明不再需要图片状态）：被窗口在调用之前拒绝的一步不再白取图片。**还有：**超过 5 个工具时，行里写 ", and N more"，让上限看得见。 |
+
+**先跑红的测试：**TestTheFilesNoteDoesNotJudgeWhetherAnImageIsSeen（回退看不到时 request 0 带着 2 张图又带着"do not guess"；窗口只放一张时 attachment:1 已发出却被说成打不开）、TestTheUnopenableEventCountsWhatThePrimaryCandidateWasNotShown、TestTheRetryAfterAnImage400SaysNothingIsShown、TestAToolNameThatBreaksOutOfTheNoteIsNotInIt、TestDuringWrapUpNoToolIsOfferedToOpenAFile、TestTheUnopenableMarkKeepsWhatTheMessageAlreadyCarries、TestAStepRefusedBeforeTheCallFetchesNoImage、TestEachAttachmentLineSaysWhichToolsCanOpenIt（每一行、", and 2 more"）。测试本身也改了：撤下的工具由单元测试真的撤下（原来那一段并没有撤下任何工具），被扣下的附件改为经 D43 的 `ScreenImages` 判断（不是手搭一个结构），加子 agent 运行不写事件的测试。
+
+**移除行（D230–D235）——每一行都跑过：**
+
+| 防御 | 移除 | 变红的测试 |
+|---|---|---|
+| 图片行的固定后缀 | 去掉 | TestTheFilesNoteDoesNotJudgeWhetherAnImageIsSeen |
+| 结尾一句不为图片而写 | 一律写 | 同上 |
+| 5 个以上写 ", and N more" | 去掉 | TestEachAttachmentLineSaysWhichToolsCanOpenIt |
+| 工具名的形状 | 不查 | TestAToolNameThatBreaksOutOfTheNoteIsNotInIt |
+| 收尾期没有工具打开文件 | 不看收尾 | TestDuringWrapUpNoToolIsOfferedToOpenAFile |
+| 被调用前拒绝的一步不取图 | 在判断之前取 | TestAStepRefusedBeforeTheCallFetchesNoImage |
+| 标记不覆盖已有的 `Host` | 整个覆盖 | TestTheUnopenableMarkKeepsWhatTheMessageAlreadyCarries |
+| 事件读主候选的计划 | 读取到的全部图 | TestTheUnopenableEventCountsWhatThePrimaryCandidateWasNotShown |
+| 去图重试不说已显示 | 后缀写成已显示 | TestTheRetryAfterAnImage400SaysNothingIsShown |
+| 子 agent 运行不写事件 | 不看 `ParentRunID` | TestAChildRunWritesNoUnopenableEvent |

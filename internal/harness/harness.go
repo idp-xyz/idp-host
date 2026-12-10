@@ -1921,7 +1921,10 @@ func (t *turn) loop() error {
 			if ev, ok := t.unopenableEvent(); ok {
 				// D226: written once per run, in the transaction of the first assistant message the run stores, which carries the mark: a worker that
 				// takes the run again finds it in the thread
-				resp.Message.Host = &agui.HostMeta{Run: t.rc.Run.ID, Unopenable: true}
+				if resp.Message.Host == nil {
+					resp.Message.Host = &agui.HostMeta{}
+				}
+				resp.Message.Host.Run, resp.Message.Host.Unopenable = t.rc.Run.ID, true
 				events = append(events, ev)
 			}
 		}
@@ -2113,9 +2116,6 @@ func (t *turn) canceled() error {
 func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 	h := t.h
 	st := run.Step{Step: step, Provider: t.def.Model.Provider, Model: t.def.Model.Model}
-	if err := t.ensureImages(); err != nil { // D202: once per claim, before the first candidate that can see is asked, and only if one can (before the files note is made: D226)
-		return nil, st, err
-	}
 	msgs, err := t.guardedMessages()
 	if err != nil {
 		return nil, st, err
@@ -2138,6 +2138,9 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 		parts = append(parts, tool.Description, string(tool.Parameters))
 	}
 	needs := model.Needs{Tools: len(tools) > 0, EstimatedInput: model.EstimateTokens(parts...), MaxOutputTokens: t.def.Model.MaxOutputTokens}
+	if err := t.ensureImages(); err != nil { // D202: once per claim, before the first candidate that can see is asked, and only if one can; not for a step that is refused above (D235)
+		return nil, st, err
+	}
 	t.imageRouting(&needs) // D206: images count for a candidate that can see them, and only for it
 	refs, decisions := h.Router.Order(t.def.Model, needs)
 	if len(refs) == 0 {
