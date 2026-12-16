@@ -28,7 +28,7 @@ func sandboxTools(fx *fakemcp.Server) {
 			Handle: func(a map[string]any) (string, bool) { return "imported to " + a["path"].(string), false }},
 		fakemcp.Tool{Name: "sandbox_run", InputSchema: `{"type":"object","properties":{"workspaceId":{"type":"string"},"language":{"type":"string"},"code":{"type":"string"},"note":{"type":"string"}}}`,
 			Handle: func(map[string]any) (string, bool) { return "exit code 0", false }},
-		fakemcp.Tool{Name: "sandbox_export_file", InputSchema: `{"type":"object","properties":{"workspaceId":{"type":"string"},"path":{"type":"string"},"target":{"type":"string","format":"idp-delivery"},"name":{"type":"string"}}}`,
+		fakemcp.Tool{Name: "sandbox_export_file", InputSchema: `{"type":"object","properties":{"workspaceId":{"type":"string"},"path":{"type":"string"},"target":{"type":"string","format":"idp-delivery"},"name":{"type":"string","format":"idp-file-name"}}}`,
 			Handle: func(a map[string]any) (string, bool) { return "delivered " + a["name"].(string), false },
 			Structured: func(a map[string]any) any {
 				return map[string]any{"deliveredFile": map[string]any{"ref": "file-out-1", "name": a["name"], "mediaType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "size": 4096, "sha256": strings.Repeat("ab", 32)}}

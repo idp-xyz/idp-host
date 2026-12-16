@@ -330,7 +330,11 @@ func (s *Store) CreateRun(ctx context.Context, tenant string, in CreateRunInput)
 			input := in.Input // (a copy: the idempotency hash above was taken of the request without the image message)
 			_, fresh = attachImages(runID, &input, fresh)
 			inputRaw, _ := json.Marshal(input)
-			deadline := s.now().Add(time.Duration(doc.Definition.Limits.RunTimeoutSeconds) * time.Second)
+			dbNow, err := s.clock(ctx, tx) // D267: the deadline is the database's clock plus the limit: it is what the sweeper judges by
+			if err != nil {
+				return err
+			}
+			deadline := dbNow.Add(time.Duration(doc.Definition.Limits.RunTimeoutSeconds) * time.Second)
 			var trace, execRef, ctxPkg, traceparent any
 			if in.TraceID != "" {
 				trace = in.TraceID
@@ -569,8 +573,12 @@ func (s *Store) DecideToolCall(ctx context.Context, tenant, owner, runID, callID
 		if decision == DecisionReject {
 			state = run.CallRejected
 		}
-		late := run.Overdue(r.DeadlineAt, s.now()) // D35: the run could no longer act on the decision
-		if late || (!c.ConfirmationExpiresAt.IsZero() && !s.now().Before(c.ConfirmationExpiresAt)) {
+		now, err := s.clock(ctx, tx) // D267: judged by the clock the deadline and the expiry were written from
+		if err != nil {
+			return err
+		}
+		late := run.Overdue(r.DeadlineAt, now) // D35: the run could no longer act on the decision
+		if late || (!c.ConfirmationExpiresAt.IsZero() && !now.Before(c.ConfirmationExpiresAt)) {
 			state = run.CallExpired
 		}
 		if _, err := tx.Exec(ctx, `UPDATE tool_calls SET state = $3, decided_by = $4, decided_at = now() WHERE run_id = $1 AND id = $2`, runID, callID, state, owner); err != nil {
@@ -918,7 +926,7 @@ func (s *Store) AppendAssistantTurn(ctx context.Context, c *run.Claim, msg agui.
 		if _, err := insertMessages(ctx, tx, newStateSealer(s.Box), c.TenantID, r.ThreadID, c.RunID, []agui.Message{msg}); err != nil { // D174
 			return err
 		}
-		if err := insertToolCalls(ctx, tx, c, calls); err != nil {
+		if err := s.insertToolCalls(ctx, tx, c, calls); err != nil {
 			return err
 		}
 		return appendEvents(ctx, tx, c.TenantID, c.RunID, events)
@@ -1060,18 +1068,34 @@ func (s *Store) RecordToolCalls(ctx context.Context, c *run.Claim, calls []run.T
 		if _, err := s.owned(ctx, tx, c); err != nil {
 			return err
 		}
-		if err := insertToolCalls(ctx, tx, c, calls); err != nil {
+		if err := s.insertToolCalls(ctx, tx, c, calls); err != nil {
 			return err
 		}
 		return appendEvents(ctx, tx, c.TenantID, c.RunID, events)
 	})
 }
 
-func insertToolCalls(ctx context.Context, tx pgx.Tx, c *run.Claim, calls []run.ToolCall) error {
+func (s *Store) insertToolCalls(ctx context.Context, tx pgx.Tx, c *run.Claim, calls []run.ToolCall) error {
 	for _, tc := range calls {
 		var exp any
 		if !tc.ConfirmationExpiresAt.IsZero() {
 			exp = tc.ConfirmationExpiresAt
+		}
+		if tc.ConfirmationTTL > 0 {
+			// D267: the time the sweeper judges it by is the database's, so it is written from it: the TTL from the database's now, and no later than the run's deadline
+			now, err := s.clock(ctx, tx)
+			if err != nil {
+				return err
+			}
+			at := now.Add(tc.ConfirmationTTL)
+			var deadline time.Time
+			if err := tx.QueryRow(ctx, `SELECT deadline_at FROM runs WHERE id = $1`, c.RunID).Scan(&deadline); err != nil {
+				return err
+			}
+			if !deadline.IsZero() && deadline.Before(at) {
+				at = deadline // D35
+			}
+			exp = at
 		}
 		var child any
 		if tc.ChildRunID != "" {
@@ -1327,7 +1351,11 @@ func (s *Store) CreateChildRun(ctx context.Context, c *run.Claim, in run.ChildRu
 				return err
 			}
 			inputRaw, _ := json.Marshal(input)
-			deadline := s.now().Add(time.Duration(doc.Definition.Limits.RunTimeoutSeconds) * time.Second)
+			dbNow, err := s.clock(ctx, tx)
+			if err != nil {
+				return err
+			}
+			deadline := dbNow.Add(time.Duration(doc.Definition.Limits.RunTimeoutSeconds) * time.Second)
 			if !parent.DeadlineAt.IsZero() && parent.DeadlineAt.Before(deadline) {
 				deadline = parent.DeadlineAt // D248: a child never outlives its parent: its credential is the parent's too
 			}

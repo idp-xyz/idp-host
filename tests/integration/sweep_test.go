@@ -923,3 +923,56 @@ func TestAnExpiredConfirmationWithinTheRunsTimeEndsInAnAnswerThatSaysSo(t *testi
 		t.Fatalf("%v %v", got, msgs)
 	}
 }
+
+// D267: the deadline of a run and the expiry of a confirmation are written from the database's clock, the one the sweeper judges them by, not from the
+// clock of the API or the worker process. The worker's clock here is two hours behind: a confirmation that took its time from it would expire two hours
+// too early.
+func TestDeadlinesAndConfirmationExpiriesAreWrittenFromTheDatabaseClock(t *testing.T) {
+	e := newEnv(t)
+	if e.store.Now != nil {
+		t.Fatal("the store has a process clock")
+	}
+	var mu sync.Mutex
+	clockReads := 0
+	e.store.SetTestHook(func(point, runID string) error {
+		if point == "clock:db" {
+			mu.Lock()
+			clockReads++
+			mu.Unlock()
+		}
+		return nil
+	})
+	defer e.store.SetTestHook(nil)
+	e.publish("clockconf", definition("edge", []string{"echo"}, map[string]string{"echo": agent.ConfirmConfirm}))
+	e.harness.Now = func() time.Time { return time.Now().Add(-2 * time.Hour) }
+	defer func() { e.harness.Now = time.Now }()
+	mu.Lock()
+	before := clockReads
+	mu.Unlock()
+	r := e.must(202, "POST", "/v1/agents/clockconf/runs", "carol", runBody("thr-clk", "echo more"), "Idempotency-Key", "k-clk")
+	id := r["runId"].(string)
+	mu.Lock()
+	if clockReads == before {
+		t.Error("the run was created with a deadline from the process clock: the database's clock was not read")
+	}
+	mu.Unlock()
+	var dead, dbNow time.Time
+	if err := e.q(`SELECT deadline_at, now() FROM runs WHERE id = $1`, id).Scan(&dead, &dbNow); err != nil {
+		t.Fatal(err)
+	}
+	if d := dead.Sub(dbNow); d < 4*time.Minute || d > 6*time.Minute { // the run limit of this agent is 300 s
+		t.Errorf("the deadline is %v after the database's now", d)
+	}
+	e.drive()
+	if got := e.row(id); got.Status != "AWAITING_INPUT" {
+		t.Fatalf("%+v", got)
+	}
+	var exp time.Time
+	if err := e.q(`SELECT confirmation_expires_at, now() FROM tool_calls WHERE run_id = $1 AND state = 'PENDING_CONFIRMATION'`, id).Scan(&exp, &dbNow); err != nil {
+		t.Fatal(err)
+	}
+	// 900 s of confirmation, cut at the run's deadline (300 s): at the deadline, from the database's clock
+	if !exp.Equal(dead) {
+		t.Errorf("the confirmation expires at %v, the run's deadline is %v (the process clock was two hours behind)", exp, dead)
+	}
+}

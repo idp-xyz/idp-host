@@ -281,7 +281,6 @@ type turn struct {
 	output         *guard.Output                        // the tenant's and the release's output filter (D28)
 	flagged        map[string]bool                      // untrusted content already reported in this turn (D27)
 	nameMarks      map[string]nameMarker                // delivering tool -> the property that is its file name (D262)
-	markerWarned   map[string]bool                      // tools handled by name for want of a marker, logged once
 	fileProps      map[string]map[string]string         // gateway tool -> property -> fileAttachment | fileDelivery (D37)
 	cred           *credential.Token                    // the run's delegated gateway credential, as last loaded or renewed (D38)
 	tickets        *run.FileTickets                     // loaded at the first file-taking call
@@ -2774,7 +2773,8 @@ func (t *turn) classify(step int, msg agui.Message) ([]run.ToolCall, []agui.Even
 			events = append(events, agui.Custom(agui.CustomToolDenied, map[string]any{"toolCallId": tc.ID, "tool": tc.Tool, "reason": tc.Result, "marked": true}))
 		case t.def.Confirmation.For(tc.Tool) == agent.ConfirmConfirm || t.hostRequiresConfirmation(tc.Tool):
 			tc.State = run.CallPendingConfirmation
-			tc.ConfirmationExpiresAt = now.Add(time.Duration(t.def.Limits.ConfirmationTimeoutSeconds) * time.Second)
+			tc.ConfirmationTTL = time.Duration(t.def.Limits.ConfirmationTimeoutSeconds) * time.Second
+			tc.ConfirmationExpiresAt = now.Add(tc.ConfirmationTTL) // (what the event shows: the store writes the one that counts, from the database's clock, D267)
 			if d := t.rc.Run.DeadlineAt; !d.IsZero() && d.Before(tc.ConfirmationExpiresAt) {
 				tc.ConfirmationExpiresAt = d // D35: a decision after the run's deadline could not be used
 			}

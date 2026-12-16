@@ -147,6 +147,10 @@ func (s *Store) CreateEvaluation(ctx context.Context, tenant, releaseID, by stri
 			return err
 		}
 		deadline := time.Duration(doc.Definition.Limits.RunTimeoutSeconds) * time.Second
+		dbNow, err := s.clock(ctx, tx) // D267
+		if err != nil {
+			return err
+		}
 		for i, c := range cases {
 			runID := fmt.Sprintf("eval_%s_%d", strings.ReplaceAll(evalID, "-", ""), i)
 			if _, err := tx.Exec(ctx, `INSERT INTO threads (tenant_id, id, owner, agent_id) VALUES ($1, $2, $3, $4)`, tenant, runID, by, r.AgentID); err != nil {
@@ -161,7 +165,7 @@ func (s *Store) CreateEvaluation(ctx context.Context, tenant, releaseID, by stri
 			inputRaw, _ := json.Marshal(input)
 			if _, err := tx.Exec(ctx, `INSERT INTO runs (tenant_id, id, thread_id, agent_id, release_id, release_digest, owner, status, idempotency_key, request_sha256, input,
 			credential, credential_expires_at, deadline_at, purpose, evaluation_id) VALUES ($1, $2, $2, $3, $4, $5, $6, 'QUEUED', $7, $8, $9, $10, $11, $12, 'evaluation', $13)`,
-				tenant, runID, r.AgentID, releaseID, env.Digest, by, "eval:"+evalID+":"+c.Name, hash, inputRaw, sealed, credExp, s.now().Add(deadline), evalID); err != nil {
+				tenant, runID, r.AgentID, releaseID, env.Digest, by, "eval:"+evalID+":"+c.Name, hash, inputRaw, sealed, credExp, dbNow.Add(deadline), evalID); err != nil {
 				return err
 			}
 			if _, err := appendMessages(ctx, tx, tenant, runID, runID, []agui.Message{msg}); err != nil {

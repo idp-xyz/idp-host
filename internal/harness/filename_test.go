@@ -84,15 +84,14 @@ func TestAMarkedPropertyOfAToolThatDoesNotDeliverIsIgnored(t *testing.T) {
 	}
 }
 
-// During the change of the sandbox's schemas the two tools that exist today are known by their names when their schema has no marker.
-func TestTheTwoSandboxToolsAreKnownByNameWhileTheirSchemasHaveNoMarker(t *testing.T) {
-	calls := deliverTool(t, "sandbox_export_file", `{"workspaceId":"w","path":"out/a.docx","target":"output"}`, []string{canary}, nil)
-	if len(calls) != 1 || calls[0].Args["name"] != "a.docx" {
-		t.Fatalf("%+v", calls)
-	}
-	calls = deliverTool(t, "document_export", `{"markdown":"fine","target":"output","name":"report"}`, []string{canary}, nil)
-	if len(calls) != 1 || calls[0].Args["name"] != "report.pdf" {
-		t.Fatalf("%+v", calls)
+// D265: the bare names of the sandbox's two tools are not recognised: the gateway gives every tool a name of its own (target__tool), so a delivering tool is
+// known by the marker in its schema and by nothing else
+func TestADeliveringToolIsKnownByItsMarkerAndNotByItsName(t *testing.T) {
+	for _, tool := range []string{"sandbox_export_file", "document_export"} {
+		calls, m := customTool(t, tool, unmarkedSchema, `{"path":"out/a.docx","target":"output","filename":"a.docx"}`, canary)
+		if rec := lastCall(m); len(calls) != 0 || rec == nil || rec.State != run.CallDenied || !strings.Contains(rec.Result, "does not say which property is its file name") {
+			t.Errorf("%s: %d calls; %+v", tool, len(calls), rec)
+		}
 	}
 }
 

@@ -16,7 +16,7 @@ import (
 
 // D253-D259 (the security review of D236-D252): the adversarial cases of the review, as tests.
 
-const docExportSchema = `{"type":"object","properties":{"markdown":{"type":"string","format":"idp-member-text"},"target":{"type":"string","format":"idp-delivery"},"name":{"type":"string","format":"idp-member-text"}}}`
+const docExportSchema = `{"type":"object","properties":{"markdown":{"type":"string","format":"idp-member-text"},"target":{"type":"string","format":"idp-delivery"},"name":{"type":"string","format":"idp-pdf-name"}}}`
 
 // deliverTool runs one call of a delivering tool (document_export or sandbox_export_file) and returns what reached the gateway.
 func deliverTool(t *testing.T, tool, args string, patterns []string, redact []string) []fakemcp.Call {

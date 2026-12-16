@@ -287,29 +287,12 @@ func fileNameMarker(schema json.RawMessage) (nameMarker, bool) {
 	return best, best.prop != ""
 }
 
-// markerOf is the name marker of a delivering tool. A tool that has none is known by its name only while the sandbox's schemas have none (the
-// change of the two tools is deployed in steps: HOST first); any other delivering tool has no name HOST can check, and is refused.
+// markerOf is the name marker of a delivering tool (D262, D265). A delivering tool that has none has no name HOST can check, and its call is refused:
+// the tools are known by the marker in their schema and by nothing else (the gateway gives every tool a name of its own, target__tool, so a bare tool name
+// would never match).
 func (t *turn) markerOf(tool string) (nameMarker, bool) {
-	if nm, ok := t.nameMarks[tool]; ok {
-		return nm, true
-	}
-	var nm nameMarker
-	switch tool {
-	case "sandbox_export_file":
-		nm = nameMarker{"name", "file"}
-	case "document_export":
-		nm = nameMarker{"name", "pdf"}
-	default:
-		return nameMarker{}, false
-	}
-	if !t.markerWarned[tool] {
-		if t.markerWarned == nil {
-			t.markerWarned = map[string]bool{}
-		}
-		t.markerWarned[tool] = true
-		t.h.Log.Warn("a delivering tool has no file-name marker in its schema and is handled by its name (transition)", "tool", tool)
-	}
-	return nm, true
+	nm, ok := t.nameMarks[tool]
+	return nm, ok
 }
 
 // textHit reports whether a text, or a form of it, matches a blocked pattern: the text as it will be delivered, in NFKC form, and rendered (D28, D161).

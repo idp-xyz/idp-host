@@ -188,6 +188,9 @@ func TestMalformedOrDuplicateKeyArgumentsAreRefusedAndNotShown(t *testing.T) {
 		"the word in a key, by an escape":      `{"J2\u0042LOCK":"fine"}`,
 		"the word split by an escaped ZWSP":    `{"markdown":"J2BL\u200bOCK"}`,
 	} {
+		if strings.Contains(name, "escape") && !strings.Contains(args, "\\") {
+			t.Errorf("%s: the arguments the harness receives have no backslash, so there is no escape in them: %s", name, args)
+		}
 		e := setup(t)
 		loopTools(e, new(atomic.Int64))
 		callOnce(e, fakemodel.Call{Name: "docexport", Args: args})
@@ -317,7 +320,7 @@ func TestAFileNameIsCheckedAsItWillBeDelivered(t *testing.T) {
 				e.mcp.Tools[i].Structured = nil
 			}
 		}
-		e.mcp.Tools = append(e.mcp.Tools, fakemcp.Tool{Name: "document_export", InputSchema: `{"type":"object","properties":{"markdown":{"type":"string","format":"idp-member-text"},"target":{"type":"string","format":"idp-delivery"},"name":{"type":"string","format":"idp-member-text"}}}`,
+		e.mcp.Tools = append(e.mcp.Tools, fakemcp.Tool{Name: "document_export", InputSchema: `{"type":"object","properties":{"markdown":{"type":"string","format":"idp-member-text"},"target":{"type":"string","format":"idp-delivery"},"name":{"type":"string","format":"idp-pdf-name"}}}`,
 			Handle: func(map[string]any) (string, bool) { return "exported", false }})
 		callOnce(e, fakemodel.Call{Name: tool, Args: args})
 		d := filesDef()

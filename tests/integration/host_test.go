@@ -1030,7 +1030,7 @@ func TestHostEndToEnd(t *testing.T) {
 				Handle: func(a map[string]any) (string, bool) { return "imported", false }},
 			fakemcp.Tool{Name: "sandbox_run", InputSchema: `{"type":"object","properties":{"workspaceId":{"type":"string"},"language":{"type":"string"},"code":{"type":"string"}}}`,
 				Handle: func(map[string]any) (string, bool) { return "exit code 0", false }},
-			fakemcp.Tool{Name: "sandbox_export_file", InputSchema: `{"type":"object","properties":{"workspaceId":{"type":"string"},"path":{"type":"string"},"target":{"type":"string","format":"idp-delivery"},"name":{"type":"string"}}}`,
+			fakemcp.Tool{Name: "sandbox_export_file", InputSchema: `{"type":"object","properties":{"workspaceId":{"type":"string"},"path":{"type":"string"},"target":{"type":"string","format":"idp-delivery"},"name":{"type":"string","format":"idp-file-name"}}}`,
 				Handle: func(a map[string]any) (string, bool) { return "delivered", false },
 				Structured: func(a map[string]any) any {
 					return map[string]any{"deliveredFile": map[string]any{"ref": "file-out-9", "name": a["name"], "mediaType": "text/plain", "size": 3, "sha256": strings.Repeat("cd", 32)}}

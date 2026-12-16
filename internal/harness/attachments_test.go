@@ -496,7 +496,7 @@ func TestTheFilesNoteCarriesNoTicket(t *testing.T) {
 		}
 	}
 	// delivery stays as it was: said only when a tool delivers
-	r := attRig(t, docs(), fakemcp.Tool{Name: "t_out", InputSchema: `{"type":"object","properties":{"target":{"type":"string","format":"idp-delivery"}}}`, Handle: func(map[string]any) (string, bool) { return "ok", false }})
+	r := attRig(t, docs(), fakemcp.Tool{Name: "t_out", InputSchema: `{"type":"object","properties":{"target":{"type":"string","format":"idp-delivery"},"name":{"type":"string","format":"idp-file-name"}}}`, Handle: func(map[string]any) (string, bool) { return "ok", false }})
 	r.m.rc.Run.Input.Delivery = true
 	r.run()
 	n := devNotes(r.rec.requests()[0])

@@ -348,12 +348,15 @@ type ToolCall struct {
 	State                 string    `json:"state"`
 	ChildRunID            string    `json:"childRunId,omitempty"` // the sub-agent run of a DELEGATED call
 	ConfirmationExpiresAt time.Time `json:"confirmationExpiresAt,omitzero"`
-	DecidedBy             string    `json:"decidedBy,omitempty"`
-	DecidedAt             time.Time `json:"decidedAt,omitzero"`
-	Result                string    `json:"result,omitempty"`
-	IsError               bool      `json:"isError"`
-	CreatedAt             time.Time `json:"createdAt"`
-	FinishedAt            time.Time `json:"finishedAt,omitzero"`
+	// ConfirmationTTL is how long the confirmation of a call that waits for one lasts; the store writes the expiry from the database's clock, cut at the
+	// run's deadline (D267), and the time the harness computed from its own clock is only what the event shows
+	ConfirmationTTL time.Duration `json:"-"`
+	DecidedBy       string        `json:"decidedBy,omitempty"`
+	DecidedAt       time.Time     `json:"decidedAt,omitzero"`
+	Result          string        `json:"result,omitempty"`
+	IsError         bool          `json:"isError"`
+	CreatedAt       time.Time     `json:"createdAt"`
+	FinishedAt      time.Time     `json:"finishedAt,omitzero"`
 }
 
 // Step is the accounting of one model call.
