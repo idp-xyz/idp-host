@@ -5,8 +5,11 @@ package harness
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -442,3 +445,99 @@ func TestAWithheldFileIsNotAskedForAgainAndATransientFailureIsNudged(t *testing.
 var _ = mcpclient.CallResult{}
 var _ = fakemcp.Tool{}
 var _ = fakemodel.Turn{}
+
+// D280: the stage results that the sandbox really gives (its golden file, copied to internal/run/testdata/stage_results.json and validated against the schema by
+// the contract test) are read by the HOST's strict reading and taken through the decisions of a call, and each comes to what the design says it comes to.
+func TestTheSandboxsGoldenStageResultsGoThroughTheHostsDecisions(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "run", "testdata", "stage_results.json"))
+	if err != nil {
+		t.Fatalf("the sandbox's golden file of stage results is not there: %v", err)
+	}
+	var doc struct {
+		Results []struct {
+			Name              string `json:"name"`
+			IsError           bool   `json:"isError"`
+			Text              string `json:"text"`
+			StructuredContent struct {
+				Staged json.RawMessage `json:"stagedDelivery"`
+			} `json:"structuredContent"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(b, &doc); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]struct {
+		signal  string
+		reason  string // the file.withheld reason, "" for a file that goes on
+		handled bool
+		commits int
+	}{
+		"ok_text":         {"", "", false, 1},
+		"ok_image":        {"", "", false, 1},
+		"refused_content": {"host:file_refused:active_content", "active_content", true, 0},
+		"too_large":       {"host:file_refused:too_large", "too_large", true, 0},
+		"check_timeout":   {"transient:check_timeout", "check_timeout", false, 0},
+	}
+	if len(doc.Results) != len(want) {
+		t.Fatalf("%d results in the golden file, %d expected", len(doc.Results), len(want))
+	}
+	for _, res := range doc.Results {
+		w, ok := want[res.Name]
+		if !ok {
+			t.Errorf("a result the test does not know: %s", res.Name)
+			continue
+		}
+		var sd run.StagedDelivery
+		if err := json.Unmarshal(res.StructuredContent.Staged, &sd); err != nil {
+			t.Fatal(res.Name, err)
+		}
+		// the strict reading accepts it: it is not a stage_malformed
+		if _, err := parseStaged(res.StructuredContent.Staged, sd.Name); err != nil {
+			t.Errorf("%s: parseStaged refuses it: %v", res.Name, err)
+		}
+		// and a call of the staging tool that is given it
+		r := newStageRig(t)
+		golden := map[string]any{}
+		_ = json.Unmarshal(res.StructuredContent.Staged, &golden)
+		r.staged = func(_ string, _ map[string]any, out map[string]any) {
+			for k := range out {
+				delete(out, k)
+			}
+			for k, v := range golden {
+				out[k] = v
+			}
+		}
+		for i := range r.e.mcp.Tools {
+			if r.e.mcp.Tools[i].Name == "sandbox_export_file" {
+				r.e.mcp.Tools[i].Handle = func(map[string]any) (string, bool) { return res.Text, res.IsError }
+			}
+		}
+		m := r.run(stageDef(), []string{canary}, []string{guard.RedactEmail, guard.RedactPhone, guard.RedactCard}, exportCall(sd.Name))
+		if n := len(r.calls("sandbox_delivery_commit")); n != w.commits {
+			t.Errorf("%s: %d commits, want %d", res.Name, n, w.commits)
+		}
+		if n := len(r.calls("sandbox_delivery_discard")); n != 0 {
+			t.Errorf("%s: %d discards: the service dropped what it refused, and a file that is committed is not discarded", res.Name, n)
+		}
+		if got := signalOf(m, "sandbox_export_file"); got != w.signal && !(w.signal == "" && got == "") {
+			t.Errorf("%s: signal %q, want %q", res.Name, got, w.signal)
+		}
+		wh := mtEvents(m, "idp.host/file.withheld")
+		if w.reason == "" && len(wh) != 0 || w.reason != "" && (len(wh) != 1 || wh[0]["reason"] != w.reason) {
+			t.Errorf("%s: file.withheld %v, want %q", res.Name, wh, w.reason)
+		}
+		if w.reason == "" {
+			if ev := mtEvents(m, agui.CustomFileDelivered); len(ev) != 1 || ev[0]["checked"] != sd.Checked {
+				t.Errorf("%s: delivered %v", res.Name, ev)
+			}
+		}
+		// handled: the path of the call is dealt with (a refused file) or it is not (a check that did not finish)
+		_, _, exported := (&turn{messages: m.rc.Messages}).sandboxState()
+		isHandled := exported["out/a.docx"]
+		if w.commits == 1 { // a delivered file is "exported" by the ordinary rule (its tool message has no error)
+			isHandled = true
+		} else if isHandled != w.handled {
+			t.Errorf("%s: the path is handled: %v, want %v", res.Name, isHandled, w.handled)
+		}
+	}
+}

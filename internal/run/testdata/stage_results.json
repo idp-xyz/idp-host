@@ -66,6 +66,21 @@
         }
       },
       "text": "the file was not accepted: too_large"
+    },
+    {
+      "isError": false,
+      "name": "check_timeout",
+      "structuredContent": {
+        "stagedDelivery": {
+          "detail": "other",
+          "mediaType": "text/plain",
+          "name": "slow.txt",
+          "sha256": "9fb790f4136264fc587f05362d138d26a43562ae8155e98af73746665c85fb1f",
+          "size": 13,
+          "verdict": "check_timeout"
+        }
+      },
+      "text": "the file was not accepted: check_timeout"
     }
   ]
 }
