@@ -549,7 +549,7 @@ func TestHostEndToEnd(t *testing.T) {
 		e.drive()
 		e.store.Now = func() time.Time { return time.Now().Add(time.Hour) }
 		n, err := e.store.ExpireConfirmations(context.Background())
-		e.store.Now = time.Now
+		e.store.Now = nil
 		if err != nil || n != 1 {
 			t.Fatal(err, n)
 		}
@@ -563,7 +563,7 @@ func TestHostEndToEnd(t *testing.T) {
 
 	t.Run("confirmation-and-deadline", func(t *testing.T) {
 		// D35: a confirmation request expires with the run, and nothing runs after the run's deadline
-		defer func() { e.store.Now, e.harness.Now = time.Now, time.Now }()
+		defer func() { e.store.Now, e.harness.Now = nil, time.Now }()
 		later := func() time.Time { return time.Now().Add(10 * time.Minute) }
 		echoes := func() int {
 			n := 0
@@ -613,7 +613,7 @@ func TestHostEndToEnd(t *testing.T) {
 		if err != nil || n != 1 {
 			t.Fatal(err, n)
 		}
-		e.store.Now, e.harness.Now = time.Now, later
+		e.store.Now, e.harness.Now = nil, later
 		e.drive()
 		timedOut(id)
 

@@ -39,6 +39,9 @@ const (
 
 	refusalMemberText = "the text meant for the member matched a blocked pattern of the output policy, so the call was not made; leave that content out and call again"
 
+	// fileNameRefusal begins what a call reads when the name it gives its file is refused for its shape (D262); a reason and what to do follow.
+	fileNameRefusal = "file name not accepted: "
+
 	refusalWithdrawn = "这个工具已从本次运行撤下，不再提供；不要再调用。 (This tool was withdrawn from this run after repeated failures; do not call it again, and say in your answer what could not be done.)"
 
 	// for a sub-agent run: where its file is, since it cannot deliver it
@@ -168,6 +171,9 @@ func hostCode(text, args string) string {
 		return "cannot_deliver"
 	case refusalMemberText:
 		return "member_text_blocked"
+	}
+	if strings.HasPrefix(text, fileNameRefusal) {
+		return "file_name_refused" // its own code: a name's shape is not a blocked word, and does not count as one (D262)
 	}
 	return shortHash(normalise(text, args))
 }

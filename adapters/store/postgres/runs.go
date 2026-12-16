@@ -1567,6 +1567,7 @@ func (s *Store) clock(ctx context.Context, tx pgx.Tx) (time.Time, error) {
 	if s.Now != nil {
 		return s.Now(), nil
 	}
+	_ = s.hook("clock:db", "") // (a test sees that the database is asked)
 	var now time.Time
 	err := tx.QueryRow(ctx, `SELECT now()`).Scan(&now)
 	return now, err

@@ -113,12 +113,11 @@ func TestADerivedNameIsCheckedAsItIsDeliveredAndIsPassedExplicitly(t *testing.T)
 	if calls := deliverTool(t, "sandbox_export_file", `{"workspaceId":"w","path":"out/J2BLOCK／x.docx","target":"output"}`, []string{canary}, nil); len(calls) != 0 {
 		t.Errorf("a derived name with a full-width solidus was delivered: %v", calls[0].Args)
 	}
-	// NFKC makes a separator of it: refused, not the last segment taken
-	if calls := deliverTool(t, "sandbox_export_file", `{"workspaceId":"w","path":"out/a.docx","target":"output","name":"2024／12 report.docx"}`, nil, nil); len(calls) != 0 {
-		t.Errorf("a name that NFKC splits at a separator was delivered: %v", calls[0].Args)
-	}
-	if calls := deliverTool(t, "sandbox_export_file", `{"workspaceId":"w","path":"out/2024＼12 report.docx","target":"output"}`, nil, nil); len(calls) != 0 {
-		t.Errorf("a derived name that NFKC splits at a backslash was delivered: %v", calls[0].Args)
+	// NFKC makes a separator of it: it is mapped to a hyphen (D264), and that is the name checked and passed
+	for _, args := range []string{`{"workspaceId":"w","path":"out/a.docx","target":"output","name":"2024\uFF0F12 report.docx"}`, `{"workspaceId":"w","path":"out/2024\uFF3C12 report.docx","target":"output"}`} {
+		if calls := deliverTool(t, "sandbox_export_file", args, nil, nil); len(calls) != 1 || calls[0].Args["name"] != "2024-12 report.docx" {
+			t.Errorf("%s: %+v", args, calls)
+		}
 	}
 	// an ordinary derived name: the call carries it as a name
 	calls := deliverTool(t, "sandbox_export_file", `{"workspaceId":"w","path":"out/report.docx","target":"output"}`, []string{canary}, nil)

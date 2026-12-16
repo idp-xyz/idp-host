@@ -573,7 +573,7 @@ func TestH6TheBarrierFencesTheRunLifecycle(t *testing.T) {
 	fenced("Context", err)
 	// the lease runs out and another worker looks for work: nothing
 	x.store.Now = func() time.Time { return time.Now().Add(time.Hour) }
-	defer func() { x.store.Now = time.Now }()
+	defer func() { x.store.Now = nil }()
 	x.exec(`UPDATE runs SET lease_until = now() - interval '1 minute' WHERE id IN ('run-bar', 'run-kid')`)
 	if c2, err := x.store.Claim(ctx, "w3", 30*time.Second); err != nil || c2 != nil {
 		t.Fatalf("a worker re-claimed an erased run: %v %+v", err, c2)

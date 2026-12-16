@@ -45,7 +45,7 @@ func fail(code, format string, a ...any) error {
 type Store struct {
 	Pool *pgxpool.Pool
 	Box  *credential.Box  // encrypts run credentials; nil means runs cannot carry credentials
-	Now  func() time.Time // injectable clock (tests)
+	Now  func() time.Time // a clock of a test's own; nil in production, which reads the database's now() where it compares what the database wrote (D261)
 
 	hookMu   sync.Mutex
 	testHook func(point, runID string) error // see SetTestHook
@@ -86,7 +86,7 @@ func Open(ctx context.Context, url string, box *credential.Box) (*Store, error) 
 		pool.Close()
 		return nil, fmt.Errorf("schema at version %d, binary needs %d (run idp-host migrate)", version, want)
 	}
-	return &Store{Pool: pool, Box: box, Now: time.Now}, nil
+	return &Store{Pool: pool, Box: box}, nil // no process clock (Now): the sweeper reads the database's (D261)
 }
 
 // Close releases the pool.

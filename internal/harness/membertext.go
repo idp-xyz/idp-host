@@ -148,24 +148,33 @@ func safeName(name string) string {
 	return out
 }
 
-// finalName is the name a file is delivered under: the characters that are not shown taken out, cleaned as the sandbox cleans a name, in NFKC, and
-// cleaned again (NFKC can make a character the cleaning takes out). The result must be a fixed point that the sandbox's cleaning leaves exactly as it is
-// (the sandbox accepts a name only then, D257), so that what is checked is, byte for byte, what is delivered. A name that is not one, that is empty, or
-// that NFKC splits at a / or a \ (a full-width solidus: the name would silently become its last segment) is not a name: the call is refused.
+// finalName is the name a file is delivered under: the characters that are not shown taken out, cleaned as the sandbox cleans a name, in NFKC, a
+// full-width solidus or backslash (which NFKC turns into a separator) made a hyphen, and cleaned again. The result must be a fixed point that the
+// sandbox's cleaning leaves exactly as it is (the sandbox accepts a name only then, D257), so that what is checked is, byte for byte, what is delivered.
+// A name that is not one, or that is empty, is not a name: the call is refused.
 func finalName(name string) (string, bool) {
 	s1 := safeName(guard.StripInvisible(name))
-	n := norm.NFKC.String(s1)
-	if strings.ContainsAny(n, `/\`) {
-		return "", false
-	}
-	a := safeName(n)
+	a := safeName(separatorsToHyphens(norm.NFKC.String(s1)))
 	if a == "" || safeName(a) != a || finalOnce(a) != a {
 		return "", false
 	}
 	return a, true
 }
 
-func finalOnce(x string) string { return safeName(norm.NFKC.String(safeName(guard.StripInvisible(x)))) }
+// separatorsToHyphens maps the / and \ that NFKC makes of a full-width solidus or backslash to a hyphen (D264): "收入／支出.xlsx" is "收入-支出.xlsx", a name
+// and not a path. (An ASCII separator in a name that was given is refused before this, and is not mapped.)
+func separatorsToHyphens(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '/' || r == '\\' {
+			return '-'
+		}
+		return r
+	}, s)
+}
+
+func finalOnce(x string) string {
+	return safeName(separatorsToHyphens(norm.NFKC.String(safeName(guard.StripInvisible(x)))))
+}
 
 // exportNameMax and plainExtension are idp-sandbox's (files.ExportName), which document_export applies to the name it is given.
 const exportNameMax = 120
@@ -204,18 +213,19 @@ func exportName(name, ext string) string {
 	return out + ext
 }
 
-// exportFinal is the name document_export gives its file, which is also the name HOST passes: what exportName makes of it, in NFKC, made again; it must
-// be a fixed point (the sandbox takes the name only if exportName leaves it as it is), and NFKC must not make a separator of any of it.
+// exportFinal is the name document_export gives its file, which is also the name HOST passes: what exportName makes of it, taken through NFKC (the
+// separators it makes a hyphen) and exportName again until it stops changing, at most three times (a cut at 120 bytes that ends on a space or a dot is
+// trimmed by the next pass). It must settle: the sandbox takes the name only if exportName leaves it as it is.
 func exportFinal(name string) (string, bool) {
-	n := norm.NFKC.String(exportName(name, ".pdf"))
-	if strings.ContainsAny(n, `/\`) {
-		return "", false
+	a := exportName(name, ".pdf")
+	for i := 0; i < 3; i++ {
+		b := exportName(separatorsToHyphens(norm.NFKC.String(a)), ".pdf")
+		if b == a {
+			return a, true
+		}
+		a = b
 	}
-	a := exportName(n, ".pdf")
-	if exportName(a, ".pdf") != a {
-		return "", false
-	}
-	return a, true
+	return "", false
 }
 
 // judgement is what is decided of the arguments of one call.
@@ -223,6 +233,83 @@ type judgement struct {
 	args     string // what is written, if the call is not refused: the canonical form
 	refused  bool
 	redacted int // how many things the release's redactions took out
+	// nameReason is set when what was refused was the shape of the file name (D262), not a word of it: a fixed text, never a part of the name
+	nameReason string
+}
+
+// the reasons a file name is refused for its shape: fixed texts, so that none carries any of the name
+const (
+	reasonNoMarker  = "the tool does not say which property is its file name"
+	reasonNotText   = "the file name is not text"
+	reasonSeparator = "the file name has a / or a \\ in it (give a name, not a path)"
+	reasonUnusable  = "nothing usable is left of the file name once the characters that cannot be in a name are taken out"
+)
+
+// fileNameRefused is what the model reads when the name of its file is refused for its shape.
+func fileNameRefused(reason string) string {
+	return fileNameRefusal + reason + "; choose a plain name such as report-2024.docx"
+}
+
+// nameMarker says which property of a delivering tool is the name of the file, and by which rules it is made (D262): "file" is the sandbox's
+// SafeName (the extension is the model's), "pdf" is ExportName's (the extension is .pdf).
+type nameMarker struct{ prop, kind string }
+
+const (
+	formatFileName = "idp-file-name"
+	formatPDFName  = "idp-pdf-name"
+)
+
+// fileNameMarker reads the property of a tool's input schema that carries one of the markers.
+func fileNameMarker(schema json.RawMessage) (nameMarker, bool) {
+	var s struct {
+		Properties map[string]struct {
+			Format string `json:"format"`
+		} `json:"properties"`
+	}
+	if json.Unmarshal(schema, &s) != nil {
+		return nameMarker{}, false
+	}
+	best := nameMarker{}
+	for prop, p := range s.Properties {
+		kind := ""
+		switch p.Format {
+		case formatFileName:
+			kind = "file"
+		case formatPDFName:
+			kind = "pdf"
+		default:
+			continue
+		}
+		if best.prop == "" || prop < best.prop {
+			best = nameMarker{prop, kind}
+		}
+	}
+	return best, best.prop != ""
+}
+
+// markerOf is the name marker of a delivering tool. A tool that has none is known by its name only while the sandbox's schemas have none (the
+// change of the two tools is deployed in steps: HOST first); any other delivering tool has no name HOST can check, and is refused.
+func (t *turn) markerOf(tool string) (nameMarker, bool) {
+	if nm, ok := t.nameMarks[tool]; ok {
+		return nm, true
+	}
+	var nm nameMarker
+	switch tool {
+	case "sandbox_export_file":
+		nm = nameMarker{"name", "file"}
+	case "document_export":
+		nm = nameMarker{"name", "pdf"}
+	default:
+		return nameMarker{}, false
+	}
+	if !t.markerWarned[tool] {
+		if t.markerWarned == nil {
+			t.markerWarned = map[string]bool{}
+		}
+		t.markerWarned[tool] = true
+		t.h.Log.Warn("a delivering tool has no file-name marker in its schema and is handled by its name (transition)", "tool", tool)
+	}
+	return nm, true
 }
 
 // textHit reports whether a text, or a form of it, matches a blocked pattern: the text as it will be delivered, in NFKC form, and rendered (D28, D161).
@@ -251,9 +338,22 @@ func (t *turn) judge(tool, raw string) judgement {
 		return judgement{refused: true}
 	}
 	obj := v.(map[string]any)
-	origName, hasName := obj["name"] // before the redaction of the member text changes it: a name that is redacted is refused, not redacted into another
 	j := judgement{}
 	refuse := func() judgement { t.guardMetric("member_text", "blocked"); return judgement{refused: true} }
+	shape := func(reason string) judgement {
+		t.guardMetric("file_name", "refused")
+		return judgement{refused: true, nameReason: reason}
+	}
+	var nm nameMarker
+	var origName any
+	var hasName bool
+	if delivers {
+		var ok bool
+		if nm, ok = t.markerOf(tool); !ok {
+			return shape(reasonNoMarker)
+		}
+		origName, hasName = obj[nm.prop] // before the redaction of the member text changes it: a name that is redacted is refused, not redacted into another
+	}
 	if memberText {
 		out, ok := t.foldValue(obj, &j)
 		if !ok {
@@ -262,8 +362,11 @@ func (t *turn) judge(tool, raw string) judgement {
 		obj = out.(map[string]any)
 	}
 	if delivers {
-		if !t.foldName(obj, origName, hasName, memberText, &j) {
+		switch verdict, reason := t.foldName(obj, nm, origName, hasName); verdict {
+		case nameBlocked:
 			return refuse()
+		case nameShape:
+			return shape(reason)
 		}
 	}
 	args, err := canonicalOf(obj)
@@ -328,56 +431,66 @@ func (t *turn) foldValue(v any, j *judgement) (any, bool) {
 	return v, true // a number, true, false, null
 }
 
-// foldName brings the name a delivering tool will give the file to its final form, checks that, and writes it into the call as `name`, always (D257):
-// the name the model wrote or, when it wrote none, the one the sandbox derives from the path (its last element). The sandbox takes the name only if its own
-// cleaning changes nothing in it, so the name that is checked is, byte for byte, the name that is delivered. For a tool whose name is member text
-// (document_export) the final form is the one the sandbox's ExportName makes: the extension .pdf, at most 120 bytes.
-func (t *turn) foldName(obj map[string]any, origName any, hasName, memberText bool, j *judgement) bool {
+type nameVerdict int
+
+const (
+	nameOK      nameVerdict = iota
+	nameShape               // refused for its shape: the reason says why
+	nameBlocked             // refused for a word of it: a blocked pattern, or a redaction
+)
+
+// foldName brings the name a delivering tool will give the file to its final form, checks that, and writes it into the property the tool marks as its
+// file name, always (D257, D262): the name the model wrote or, when it wrote none, the one the sandbox derives from the path (its last element). The
+// sandbox takes the name only if its own cleaning changes nothing in it, so the name that is checked is, byte for byte, the name that is delivered.
+func (t *turn) foldName(obj map[string]any, nm nameMarker, origName any, hasName bool) (nameVerdict, string) {
 	source := ""
 	if hasName {
 		s, isString := origName.(string)
 		if !isString {
-			return false
+			return nameShape, reasonNotText
+		}
+		if strings.ContainsAny(s, `/\\`) {
+			return nameShape, reasonSeparator // a path is not a name; the directory part is not taken off to make one
 		}
 		source = s
 	}
 	if source == "" {
-		if memberText {
-			return true // no name: the tool refuses the call itself
+		if nm.kind == "pdf" {
+			return nameOK, "" // no name: the tool refuses the call itself
 		}
 		p, ok := obj["path"].(string)
 		if !ok {
-			return true // nothing a member will read as a name: the tool refuses the call itself
+			return nameOK, "" // nothing a member will read as a name: the tool refuses the call itself
 		}
-		source = p
+		source = path.Base(strings.ReplaceAll(p, "\\", "/")) // the sandbox derives it so
 	}
 	if _, n := t.output.Redact(guard.StripInvisible(source)); n > 0 {
-		return false // a name with an address or a number in it is not delivered; it is not redacted into another name
+		return nameBlocked, "" // a name with an address or a number in it is not delivered; it is not redacted into another name
 	}
 	var final string
 	var ok bool
-	if memberText {
+	if nm.kind == "pdf" {
 		final, ok = exportFinal(source)
 	} else {
 		final, ok = finalName(source)
 	}
 	if !ok {
-		return false
+		return nameShape, reasonUnusable
 	}
 	if _, n := t.output.Redact(final); n > 0 {
-		return false
+		return nameBlocked, ""
 	}
 	forms := []string{final}
-	if memberText {
+	if nm.kind == "pdf" {
 		forms = append(forms, strings.TrimSuffix(final, ".pdf"))
 	}
 	for _, f := range forms {
 		if t.textHit(f) {
-			return false
+			return nameBlocked, ""
 		}
 	}
-	obj["name"] = final
-	return true
+	obj[nm.prop] = final
+	return nameOK, ""
 }
 
 // deliversFiles reports whether the tool hands a file to the member (it has a property of format idp-delivery).
@@ -395,7 +508,7 @@ func (t *turn) precheckCalls(calls []agui.ToolCall) []agui.ToolCall {
 			if j := t.judgeAsMemberText(c.Function.Arguments); j.refused {
 				c.Function.Arguments = placeholderArgs
 			}
-			t.markRefused(c.ID, false)
+			t.markRefused(c.ID, refusal{kind: refusalUnknown})
 			out[i] = c
 			continue
 		}
@@ -405,9 +518,12 @@ func (t *turn) precheckCalls(calls []agui.ToolCall) []agui.ToolCall {
 		}
 		j := t.judge(c.Function.Name, raw)
 		switch {
+		case j.refused && j.nameReason != "":
+			c.Function.Arguments = placeholderArgs
+			t.markRefused(c.ID, refusal{kind: refusalName, reason: j.nameReason})
 		case j.refused:
 			c.Function.Arguments = placeholderArgs
-			t.markRefused(c.ID, true)
+			t.markRefused(c.ID, refusal{kind: refusalText})
 		case j.args != raw && (t.memberText[c.Function.Name] || t.deliversFiles(c.Function.Name)):
 			c.Function.Arguments = j.args
 		}
@@ -436,11 +552,23 @@ func (t *turn) writtenToolName(name string) string {
 	return unknownToolName
 }
 
-func (t *turn) markRefused(id string, memberTextHit bool) {
+// refusal is why a call was refused before it was written (D237, D262).
+type refusal struct {
+	kind   int
+	reason string // for a file name refused for its shape
+}
+
+const (
+	refusalText    = iota // the text meant for the member hit a blocked pattern, was malformed, or was redacted in a name
+	refusalUnknown        // the tool was never offered
+	refusalName           // the shape of the name of the file
+)
+
+func (t *turn) markRefused(id string, r refusal) {
 	if t.mtRefused == nil {
-		t.mtRefused = map[string]bool{}
+		t.mtRefused = map[string]refusal{}
 	}
-	t.mtRefused[id] = memberTextHit
+	t.mtRefused[id] = r
 }
 
 // redactionAdvice is what the model reads after the result of a call whose text the release's redactions changed.

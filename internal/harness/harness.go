@@ -280,6 +280,8 @@ type turn struct {
 	waiting        bool                                 // a delegated call's child run has not ended yet
 	output         *guard.Output                        // the tenant's and the release's output filter (D28)
 	flagged        map[string]bool                      // untrusted content already reported in this turn (D27)
+	nameMarks      map[string]nameMarker                // delivering tool -> the property that is its file name (D262)
+	markerWarned   map[string]bool                      // tools handled by name for want of a marker, logged once
 	fileProps      map[string]map[string]string         // gateway tool -> property -> fileAttachment | fileDelivery (D37)
 	cred           *credential.Token                    // the run's delegated gateway credential, as last loaded or renewed (D38)
 	tickets        *run.FileTickets                     // loaded at the first file-taking call
@@ -316,7 +318,7 @@ type turn struct {
 	learnedThinks  map[string]bool                      // candidates that refused a request as one that thinks (D198)
 	endText        string                               // the words a dead-ended run ends with, said in an earlier message (D174)
 	extraRaw       float64                              // the raw estimate of the reasoning the request in flight carries (D174)
-	mtRefused      map[string]bool                      // the calls of a step that were refused before they were written (D237): by id; true when it was member text that was refused
+	mtRefused      map[string]refusal                   // the calls of a step that were refused before they were written (D237): by id, and why
 	mtRedacted     map[string]int                       // the calls whose text the release's redactions changed: by id, how many things (D241)
 	img            *imageRun                            // the images of this claim (D202)
 	resumed        bool                                 // the run had taken steps before this claim: image.shown says so
@@ -798,6 +800,12 @@ func (t *turn) prepareTools() error {
 			}
 			if tool.Annotations.ReadOnlyHint {
 				t.readOnly[tool.Name] = true // D53: only the gateway's read-only statement, not idempotent
+			}
+			if nm, ok := fileNameMarker(tool.InputSchema); ok {
+				if t.nameMarks == nil {
+					t.nameMarks = map[string]nameMarker{}
+				}
+				t.nameMarks[tool.Name] = nm
 			}
 			if props := fileProperties(tool.InputSchema); len(props) > 0 {
 				if t.fileProps == nil {
@@ -2731,14 +2739,17 @@ func (t *turn) classify(step int, msg agui.Message) ([]run.ToolCall, []agui.Even
 		}
 		digest, _ := canonical.Digest(json.RawMessage(canon))
 		tc := run.ToolCall{RunID: t.rc.Run.ID, ID: call.ID, Step: step, MessageID: msg.ID, Tool: call.Function.Name, Arguments: string(canon), ArgumentsSHA256: digest, CreatedAt: now}
-		_, refusedBefore := t.mtRefused[call.ID]
+		why, refusedBefore := t.mtRefused[call.ID]
 		switch {
 		case refusedBefore:
 			// D237: judged before the step was written, whatever the call would have come to; no confirmation is asked of a call that is refused
 			tc.State, tc.Result = run.CallDenied, refusalMemberText
 			reason := "member_text_blocked"
-			if !t.mtRefused[call.ID] {
+			switch why.kind {
+			case refusalUnknown:
 				tc.Result, reason = "tool not available to this agent", "tool not available to this agent"
+			case refusalName: // D262: the shape of the name, not a word of it: its own text and code
+				tc.Result, reason = fileNameRefused(why.reason), "file_name_refused"
 			}
 			events = append(events, agui.Custom(agui.CustomToolDenied, map[string]any{"toolCallId": tc.ID, "tool": tc.Tool, "reason": reason}))
 		case i >= t.def.Limits.MaxToolCallsPerStep:

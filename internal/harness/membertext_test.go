@@ -184,7 +184,8 @@ func TestMalformedOrDuplicateKeyArgumentsAreRefusedAndNotShown(t *testing.T) {
 		"an array at the top":                  `["` + canary + `"]`,
 		"a string at the top":                  `"` + canary + `"`,
 		"the word in a nested value":           `{"a":[{"b":{"c":"` + canary + `"}}]}`,
-		"the word split by a JSON escape":      `{"markdown":"J2BLOCK"}`,
+		"the word split by a JSON escape":      `{"markdown":"J2\u0042LOCK"}`,
+		"the word in a key, by an escape":      `{"J2\u0042LOCK":"fine"}`,
 		"the word split by an escaped ZWSP":    `{"markdown":"J2BL\u200bOCK"}`,
 	} {
 		e := setup(t)

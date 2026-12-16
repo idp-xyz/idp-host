@@ -3055,3 +3055,30 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 | Workspace：不显示字符 | 回到只有 Cf | TestSafeNameDropsEveryCharacterThatIsNotShown |
 
 **残留（补充）：** `sandbox_list_files` 等工具的**结果**（含文件名）在兜底的预检之前就写下了，属"其他工具的结果是否也要遮蔽"那个待决定人回答的问题，本批不处理；刷新令牌吊销（C7）、调用方工具（N4）同前。时钟偏差没有专门的测试（测试里无法让进程时钟与库的时钟不同），`Store.clock` 只由代码审阅保证。
+
+## 成员文本与凭据，第二次评审之后（D261–D266；修订 D254、D257、D259）
+
+**以下全部为"决策人委托维护方决定"。**
+
+- **D261 清扫真的读数据库的时钟。** `postgres.Open` 原来设了 `Now: time.Now`，`clock()` 只要 `Now` 非空就用它，D259 的数据库时钟从来没被用过。现在 `Open` 不设 `Now`；`Store.Now` 只是测试自己的时钟（生产为 nil）。测试 `TestTheSweepReadsTheDatabaseClockUnlessATestSetsItsOwn`：`Open` 返回的 store 没有进程时钟；一次清扫通过测试钩子 `clock:db` 证明库被问了（选取与每个运行的事务各一次）；测试设了自己的时钟时则不问库。
+- **D262 名字的形状被拒，不是"命中了被拦的词"。** 只因形状被拒（不是不动点或什么也不剩、`/` 或 `\` 在给定的名字里、不是文本、工具没有名字标记）时，模型读到 `file name not accepted: <固定的原因>; choose a plain name such as report-2024.docx`，事件 reason 为 `file_name_refused`，`hostCode` 为 `file_name_refused`，不是 `member_text_blocked`，所以不计入 D151 对成员文字那一类的撤下。原因是固定文本，从不含名字的任何部分。命中被拦的模式或脱敏的名字仍是 `member_text_blocked`。写下的参数仍是占位符（名字可能含着那个词）。
+- **D263 恢复被删的测试，补回丢掉的覆盖。** 30eb26b 误删了 `internal/harness/review_test.go`（D70–D76 的 6 个测试；我把评审的 R1–R8 复制到了同名路径上）。已从 main 恢复，R1–R8 在 `membertext_review_test.go`。审计 `git diff main..mtc --stat -- '*_test.go'`：被删/改的测试行只有三类，都有理由：(1) worker 的假 `ExpireConfirmations`，被 `Sweep` 取代；(2) host_test.go 的"过期"断言，原来断言确认过期后运行完成且答案提到 expired——运行时间之内到期的这条路径之后没有覆盖，现在由 `TestAnExpiredConfirmationWithinTheRunsTimeEndsInAnAnswerThatSaysSo` 补回，而该子测试改为断言一小时后的确认随截止时间被清扫结束（D250）；(3) sandbox 里 `"name": "n"`、`../../x.sh`、`../报价单-修订.docx` 的用例，随 D257 改成 `n.pdf` 等已经是最终名字的写法，被清理的行为现在由拒绝测试覆盖。
+- **D264 常见的名字被映射，不被拒。** NFKC 把全角 `／`、`＼` 变成 `/`、`\` 时，映射为 `-`（`收入／支出.xlsx` → `收入-支出.xlsx`），`finalName` 与 `exportFinal` 用同一个确定的映射，结果仍是不动点，沙箱原样接受。给定的名字里的 ASCII `/` 或 `\` 仍是路径分隔符，按形状拒绝（不取最后一段）；从 `path` 派生的名字取最后一段，如沙箱所做。`document_export`：`exportName` 反复应用到不再变化为止，最多 3 次（116 字节的截断以空格或点结尾的，由下一遍修剪，不拒绝）；3 次没有稳定才拒绝。
+- **D265 名字的属性由 schema 标记指明，不靠属性名猜。** 沙箱的工具在名字属性上声明 `format: "idp-file-name"`（`sandbox_export_file`：扩展名由模型给，SafeName 规则）或 `"idp-pdf-name"`（`document_export`：ExportName 规则）。HOST 只把最终名字写进有标记的属性；有 `idp-delivery` 属性却没有名字标记的工具被拒绝（"the tool does not say which property is its file name"），因为 HOST 无法核对交付的名字；没有 `idp-delivery` 的工具上的标记被忽略。没给名字时，从 `path` 派生并写进有标记的属性。**过渡期：** 没有标记的 schema 里，仅 `sandbox_export_file`（`name`、file）和 `document_export`（`name`、pdf）按确切的工具名处理，并记一条警告日志。**部署顺序（RUNBOOK 文字）：先 HOST（新旧 schema 都接受），再沙箱（schema 变了，网关目录会漂移，D51），然后在网关上重新批准目录；沙箱的两个工具带上标记之后，HOST 才可以去掉按工具名处理的过渡。**沙箱的 `testdata/catalog_office_files.json` 是有意改的。
+- **D266 小改动。** "JSON 转义拆开的词"那个用例现在真有转义（`J2BLOCK`，键里也有）。
+
+**测试（先红）：** `TestAMarkedNamePropertyGetsTheFinalNameWhateverItIsCalled`、`TestADeliveringToolWithNoNameMarkerIsRefusedWithAReason`（未标记；`additionalProperties:false` 且无名字属性）、`TestAMarkedPropertyOfAToolThatDoesNotDeliverIsIgnored`、`TestTheTwoSandboxToolsAreKnownByNameWhileTheirSchemasHaveNoMarker`、`TestANameRefusedForItsShapeIsNotABlockedWord`、`TestOrdinaryNamesAreDeliveredAndTheFullWidthSolidusIsMapped`（`收入／支出.xlsx`、`A／B测试`、截断以空格或点结尾、`报价单 (2).docx`、`Meeting notes [draft].docx`、`a.b.c.xlsx`、`v1.2 report`）、`TestTheSweepReadsTheDatabaseClockUnlessATestSetsItsOwn`；沙箱的 schema 测试。
+
+| 防御 | 移除 | 变红的测试 |
+|---|---|---|
+| `Open` 不设进程时钟 | 又设 `time.Now` | TestTheSweepReadsTheDatabaseClock… |
+| 清扫问数据库的时钟 | 不问 | 同上 |
+| 形状被拒有自己的代码 | `hostCode` 不认前缀 | TestANameRefusedForItsShapeIsNotABlockedWord |
+| 形状被拒有自己的文字 | 用成员文字的拒绝文字 | 同上、TestADeliveringToolWithNoNameMarker… |
+| 按工具名的过渡 | 去掉 | TestTheTwoSandboxTools…、TestADerivedName…、TestDocumentExport… |
+| 无标记的交付工具被拒 | 一律接受 | TestADeliveringToolWithNoNameMarkerIsRefusedWithAReason |
+| 无 `idp-delivery` 的工具上的标记被忽略 | 也处理 | TestAMarkedPropertyOfAToolThatDoesNotDeliverIsIgnored |
+| 写进有标记的属性 | 写进 `name` | TestAMarkedNamePropertyGets… |
+| 全角分隔符映射为 `-` | 不映射 | TestOrdinaryNames…、TestADerivedName… |
+| 给定名字里的 ASCII 分隔符被拒 | 不拒 | TestANameRefusedForItsShapeIsNotABlockedWord |
+| `exportName` 反复应用 | 只一遍 | TestOrdinaryNames… |

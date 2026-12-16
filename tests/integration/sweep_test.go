@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"idp-host/adapters/store/postgres"
+	"idp-host/internal/agent"
 	"idp-host/internal/run"
 	"idp-host/migrations"
 )
@@ -848,5 +849,77 @@ func TestEndingARunWaitsForTheRowsOfItsChildren(t *testing.T) {
 	}
 	if got := e.row("lock-child"); !run.Terminal(got.Status) {
 		t.Fatalf("%+v", got)
+	}
+}
+
+// D261: in production the sweeper reads the database's clock, which wrote the leases and the deadlines: the store Open returns has no process clock, and
+// a pass reads the time from the database. A test that sets its own clock (Store.Now) is the only way the process clock is used.
+func TestTheSweepReadsTheDatabaseClockUnlessATestSetsItsOwn(t *testing.T) {
+	e := newEnv(t)
+	if e.store.Now != nil {
+		t.Fatal("postgres.Open set a process clock: the sweeper would compare the database's lease_until with it")
+	}
+	var mu sync.Mutex
+	var points []string
+	e.store.SetTestHook(func(point, runID string) error {
+		mu.Lock()
+		points = append(points, point)
+		mu.Unlock()
+		return nil
+	})
+	defer e.store.SetTestHook(nil)
+	id := e.newRun("clock")
+	e.setState(id, "QUEUED", `now() - interval '1 minute'`)
+	e.sweep()
+	mu.Lock()
+	n := 0
+	for _, p := range points {
+		if p == "clock:db" {
+			n++
+		}
+	}
+	mu.Unlock()
+	if n < 2 { // the selection and the run's own transaction
+		t.Fatalf("the database's clock was read %d times: %v", n, points)
+	}
+	if got := e.row(id); got.Status != run.StatusFailed {
+		t.Fatalf("%+v", got)
+	}
+	// with a clock of the test's own, the database is not asked
+	mu.Lock()
+	points = nil
+	mu.Unlock()
+	e.store.Now = func() time.Time { return time.Now() }
+	defer func() { e.store.Now = nil }()
+	e.sweep()
+	mu.Lock()
+	defer mu.Unlock()
+	for _, p := range points {
+		if p == "clock:db" {
+			t.Fatal("the database's clock was read though the test set its own")
+		}
+	}
+}
+
+// D263: a confirmation that expires inside the run's time is expired, the model is told so, and the run goes on to its answer (D35).
+func TestAnExpiredConfirmationWithinTheRunsTimeEndsInAnAnswerThatSaysSo(t *testing.T) {
+	e := newEnv(t)
+	e.publish("confirmer", definition("edge", []string{"echo"}, map[string]string{"echo": agent.ConfirmConfirm}))
+	r := e.must(202, "POST", "/v1/agents/confirmer/runs", "carol", runBody("thr-exp", "echo more"), "Idempotency-Key", "k-exp")
+	id := r["runId"].(string)
+	e.drive()
+	if got := e.row(id); got.Status != "AWAITING_INPUT" {
+		t.Fatalf("%+v", got)
+	}
+	e.exec(`UPDATE tool_calls SET confirmation_expires_at = now() - interval '1 minute' WHERE run_id = $1 AND state = 'PENDING_CONFIRMATION'`, id)
+	e.exec(`UPDATE runs SET wait_until = NULL WHERE id = $1`, id)
+	if res := e.sweep(); res.Requeued != 1 {
+		t.Fatalf("%+v", res)
+	}
+	e.drive()
+	got := e.must(200, "GET", "/v1/runs/"+id, "carol", nil)
+	msgs := e.must(200, "GET", "/v1/threads/thr-exp/messages", "carol", nil)["messages"].([]any)
+	if got["status"] != run.StatusCompleted || !strings.Contains(msgs[len(msgs)-1].(map[string]any)["content"].(string), "expired") {
+		t.Fatalf("%v %v", got, msgs)
 	}
 }
