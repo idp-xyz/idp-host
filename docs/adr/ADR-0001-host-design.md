@@ -3018,3 +3018,40 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 4. 升级前已写入的被拒文字仍留在 `run_events` 里，本批不回溯清理。
 5. RUNBOOK：CHECK（`runs_terminal_purged`）在之后的迁移里加，等不再有旧二进制运行。
 6. 去格式字符会损伤交付文字里合法的 ZWJ/ZWNJ（设计如此，§9.4 第 1 项）。
+
+## 成员文本与凭据，评审之后（D253–D260；修订 D236、D238、D239、D240、D241、D244、D247、D249；设计 §9.4 第 1 项修订如下）
+
+**以下全部为"决策人委托维护方决定"。** 评审找到四处必改缺陷（三处会让被拦的词到达成员）、三处应改和若干小问题。
+
+**§9.4 第 1 项修订：** "不显示的字符"不再只是 Cf，而是 Unicode 属性 `Cf ∪ Other_Default_Ignorable_Code_Point ∪ Variation_Selector`（不是手写清单）：还包括变体选择符（U+FE00–FE0F、U+E0100–E01EF、蒙古文 U+180B–180D、U+180F）、组合字素连接符 U+034F、高棉固有元音 U+17B4–17B5、韩文填充符 U+115F、U+1160、U+3164、U+FFA0。文字不被改写，除这些字符被拿掉之外；这些字符里有合法用途的（表情的 U+FE0F）会因此在交付的文字里丢失，与 ZWJ/ZWNJ 同属"设计如此"。
+
+- **D253 不显示的字符是属性，三处相同。** `guard.StripInvisible`（HOST）、idp-sandbox 的 `notShown`（`SafeName`、`ExportName`）、idp-workspace 的 `displayControl`（分支 `mtc`，31b2a66）都取这三个属性。沙箱的拒绝要成立，Workspace 的 `SafeName` 必须不比沙箱宽，所以 Workspace 也改了。
+- **D254 名字：HOST 算出最终交付的名字，并且总是显式传 `name`。** `sandbox_export_file` 没有给 `name` 时，由 `path` 的最后一段派生，派生出来的名字与给出的名字走同一条路（原来只有给出名字时才写回，R2：`out/J2BLOCK／x.docx` 检查的是 NFKC 形式，交付的是另一个）。NFKC 把名字拆在 `/` 或 `\` 上（全角斜线）则拒绝，不再悄悄取最后一段。
+- **D255 迁移 0021 的每条语句都带 `tenant_id = t`**（0017 也是这样）。compose 以超级用户应用迁移，行级安全不管它，没有这个过滤时每一轮循环改写全部租户的行（租户数 × 行数）。测试：`TestMigration21AsASuperuserUpdatesEachRowOnce`（触发器计数，每行只更新一次），与 FORCE RLS 的那个并列。
+- **D256 被截断的一步不写模型编造的工具名。** `model.cut_off` 事件的 `tools` 原来收的是 `precheckCalls` 之前的原名（R4）；现在不在"可见、宿主工具、调用方工具"之内的名字一律写成 `unknown_tool`。查过其余写工具名的地方（事件、记录、日志）：都在 `precheckCalls` 之后。
+- **D257 `document_export` 与沙箱对齐。** HOST 把沙箱 `ExportName` 的规则原样搬来（`exportName`：去不显示字符与 U+FFFD、换扩展名为 `.pdf`、去首尾空白与点、120 字节截断），检查并传出的是这一结果（也是 NFKC 之后再算一遍的不动点）；沙箱的 `document_export` 仅当 `ExportName(name) == name` 才接受。`sandbox_export_file` 也一样：沙箱仅当 `SafeName(name) == name`（`files.NameUnchanged`）才接受：丢字符、目录部分、首尾空白、前导点、200 字节截断都算"改变"，一律拒绝。于是被检查的名字与被交付的名字逐字节相同。沙箱的拒绝信息不带名字（`ExportName` 的结果可能正是那个词）。HOST 与沙箱的 `exportName` 是两份拷贝，规则必须相同；两边各有测试（HOST 的不动点测试，沙箱的拒绝测试）。
+- **D258 小改动。** (a) 名字命中脱敏则拒绝，不是脱敏成另一个名字（R8）：在 `foldValue` 改写之前就看原名。(b) 流式检查对三份文本逐块跑所有模式，现在与原文相同的那份不再扫（纯文本只扫一份；出现不显示字符之后才扫去除后的，NFKC 与去除后的不同时才扫 NFKC 的）。(c) `canonicalOf` 编码出错时拒绝该调用，不再带着占位符执行。(d) 去掉 `foldName` 里永远走不到的 `else if`。
+- **D259 清扫用数据库的时钟，并锁子运行。** `sweepOne` 与选取用 `Store.clock`（库的 `now()`；测试设了 `Store.Now` 时用它），不再拿库里的 `lease_until` 与本进程的时钟比；`endResting` 读子运行时本来就是 `FOR UPDATE`（评审说没有，核对过：有），并有测试：另一个事务持有子运行的行时，结束父运行要等。
+- **D260 后续的 CHECK 迁移要先再清一遍。** 旧二进制的 `Finish` 终态时只清 5 个密封列，其余 6 个仍可能被写进去。所以那条迁移在 `ADD CONSTRAINT ... NOT VALID` 之前（或同一事务里）要把终态运行的 11 列再清一遍，然后 `VALIDATE`。**RUNBOOK 文字（BOM 里写）：** "升级到带 0021 的版本后，旧版本的实例若还在跑，会让已结束的运行再带上凭据列。加 `runs_terminal_purged` 的迁移要等没有旧实例，并先 `UPDATE runs SET <11 列> = NULL WHERE status IN ('COMPLETED','FAILED','CANCELED')`，再加约束。"
+
+**测试修正（原来什么也证明不了的）：** 全角字母的那一例原来用要确认的 release，网关根本不会被调到，不设模式也通过（R7）；现在用不要确认的 release，并有 `TestTheFullWidthCaseOfTheLookalikesTestReachesTheGateway` 证明没有模式时调用确实到网关。"JSON 转义拆开的词"那一例原来没有转义，现在是真的 `B`；摘要那一行原来以 `&& false` 结尾，现在真比对占位符的摘要。
+
+**新测试（先红）：** `TestDefaultIgnorableCharactersBeyondCfHideNoWord`、`TestDefaultIgnorableCharactersBeyondCfInANameAndInAStream`、`TestADerivedNameIsCheckedAsItIsDeliveredAndIsPassedExplicitly`、`TestDocumentExportIsCheckedUnderTheNameItWillHave`、`TestEveryNameHostPassesIsAFixedPointOfTheSandboxRules`、`TestACutOffStepWritesNoInventedToolName`、`TestAMemberTextNameThatHitsARedactionIsRefused`、`TestAPlainStreamIsScannedOnceAndATextWithAnInvisibleInAllItsForms`、`TestMigration21AsASuperuserUpdatesEachRowOnce`、`TestEndingARunWaitsForTheRowsOfItsChildren`；沙箱 `TestEveryCharacterThatIsNotShownIsTakenOutOfAName`、`TestNameUnchangedIsTrueOnlyForANameTheCleaningLeavesAlone`、`TestADocumentExportNameThatExportNameWouldChangeIsRefused`；Workspace `TestSafeNameDropsEveryCharacterThatIsNotShown`。
+
+**移除行见本批报告所附表（每一行都跑过）：**
+
+| 防御 | 移除 | 变红的测试 |
+|---|---|---|
+| 不显示字符是属性 | `isInvisible` 回到只有 Cf | TestDefaultIgnorableCharactersBeyondCf… 两个 |
+| NFKC 拆出分隔符则拒绝（`finalName`） | 去掉 | TestADerivedNameIsChecked… |
+| 派生名也写回 `name` | 不写 | TestADerivedNameIsChecked… |
+| `document_export` 用 `exportName` | 用 `finalName` | TestDocumentExportIsCheckedUnderTheNameItWillHave |
+| 先看原名是否脱敏 | 看改写后的 | TestAMemberTextNameThatHitsARedactionIsRefused |
+| 截断事件的名字 | 写原名 | TestACutOffStepWritesNoInventedToolName |
+| 流式去重复扫描 | 总是扫三份 | TestAPlainStreamIsScannedOnce… |
+| 迁移的 `tenant_id = t` | 去掉 | TestMigration21AsASuperuserUpdatesEachRowOnce |
+| 子运行加锁 | 去掉 `FOR UPDATE` | TestEndingARunWaitsForTheRowsOfItsChildren |
+| 沙箱：拒绝非 `ExportName` 结果 / 拒绝 `SafeName` 会改的名字 / 不显示字符 | 各去掉 | 沙箱的三个新测试 |
+| Workspace：不显示字符 | 回到只有 Cf | TestSafeNameDropsEveryCharacterThatIsNotShown |
+
+**残留（补充）：** `sandbox_list_files` 等工具的**结果**（含文件名）在兜底的预检之前就写下了，属"其他工具的结果是否也要遮蔽"那个待决定人回答的问题，本批不处理；刷新令牌吊销（C7）、调用方工具（N4）同前。时钟偏差没有专门的测试（测试里无法让进程时钟与库的时钟不同），`Store.clock` 只由代码审阅保证。

@@ -15,8 +15,8 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"regexp"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
@@ -112,12 +112,12 @@ func readValue(dec *json.Decoder) (any, error) {
 }
 
 // canonicalOf is the canonical encoding (sorted keys, no HTML escaping, numbers as written) of a value parseStrictArgs made.
-func canonicalOf(v any) string {
+func canonicalOf(v any) (string, error) {
 	b, err := canonical.Canonical(v)
 	if err != nil {
-		return placeholderArgs
+		return "", err
 	}
-	return string(b)
+	return string(b), nil
 }
 
 // safeName is idp-sandbox's and idp-workspace's SafeName: one path element of printable characters, without the format characters that make a name
@@ -126,7 +126,7 @@ func safeName(name string) string {
 	name = path.Base(strings.ReplaceAll(strings.TrimSpace(name), "\\", "/"))
 	var b strings.Builder
 	for _, r := range name {
-		if r >= 0x20 && r != 0x7f && !(r >= 0x80 && r < 0xa0) && r != 0x2028 && r != 0x2029 && !unicode.Is(unicode.Cf, r) && !strings.ContainsRune(`/:*?"<>|`, r) {
+		if r >= 0x20 && r != 0x7f && !(r >= 0x80 && r < 0xa0) && r != 0x2028 && r != 0x2029 && !guard.NotShown(r) && !strings.ContainsRune(`/:*?"<>|`, r) {
 			b.WriteRune(r)
 		}
 	}
@@ -149,12 +149,70 @@ func safeName(name string) string {
 }
 
 // finalName is the name a file is delivered under: the characters that are not shown taken out, cleaned as the sandbox cleans a name, in NFKC, and
-// cleaned again (NFKC can make a character the cleaning takes out). The result must be a fixed point, so that the sandbox, which cleans it once
-// more, changes nothing; one that is not, or that is empty, is not a name (the call is refused). What is checked and what is delivered is this.
+// cleaned again (NFKC can make a character the cleaning takes out). The result must be a fixed point that the sandbox's cleaning leaves exactly as it is
+// (the sandbox accepts a name only then, D257), so that what is checked is, byte for byte, what is delivered. A name that is not one, that is empty, or
+// that NFKC splits at a / or a \ (a full-width solidus: the name would silently become its last segment) is not a name: the call is refused.
 func finalName(name string) (string, bool) {
-	f := func(x string) string { return safeName(norm.NFKC.String(safeName(guard.StripInvisible(x)))) }
-	a := f(name)
-	if a == "" || f(a) != a {
+	s1 := safeName(guard.StripInvisible(name))
+	n := norm.NFKC.String(s1)
+	if strings.ContainsAny(n, `/\`) {
+		return "", false
+	}
+	a := safeName(n)
+	if a == "" || safeName(a) != a || finalOnce(a) != a {
+		return "", false
+	}
+	return a, true
+}
+
+func finalOnce(x string) string { return safeName(norm.NFKC.String(safeName(guard.StripInvisible(x)))) }
+
+// exportNameMax and plainExtension are idp-sandbox's (files.ExportName), which document_export applies to the name it is given.
+const exportNameMax = 120
+
+var plainExtension = regexp.MustCompile(`^\.[A-Za-z0-9]{1,5}$`)
+
+// exportName is idp-sandbox's files.ExportName, rule for rule (the two must stay the same: the sandbox refuses a name that is not its own result): one path
+// element, without control characters, line separators, the characters that are not shown, the replacement character or / : * ? " < > |; the plain
+// extension (a dot and one to five letters or digits) cut off and ext put on; at most 120 bytes, never half a character; "document" when nothing is left.
+func exportName(name, ext string) string {
+	name = path.Base(strings.ReplaceAll(strings.TrimSpace(name), "\\", "/"))
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r < 0x20, r == 0x7f, r >= 0x80 && r < 0xa0, r == 0x2028, r == 0x2029, guard.NotShown(r),
+			r == utf8.RuneError, strings.ContainsRune(`/:*?"<>|`, r):
+			continue
+		}
+		b.WriteRune(r)
+	}
+	out := strings.TrimSpace(b.String())
+	if e := path.Ext(out); plainExtension.MatchString(e) {
+		out = strings.TrimSpace(strings.TrimSuffix(out, e))
+	}
+	out = strings.Trim(strings.TrimLeft(out, "."), " .")
+	if out == "" {
+		out = "document"
+	}
+	if room := exportNameMax - len(ext); len(out) > room {
+		cut := room
+		for cut > 0 && !utf8.RuneStart(out[cut]) {
+			cut--
+		}
+		out = out[:cut]
+	}
+	return out + ext
+}
+
+// exportFinal is the name document_export gives its file, which is also the name HOST passes: what exportName makes of it, in NFKC, made again; it must
+// be a fixed point (the sandbox takes the name only if exportName leaves it as it is), and NFKC must not make a separator of any of it.
+func exportFinal(name string) (string, bool) {
+	n := norm.NFKC.String(exportName(name, ".pdf"))
+	if strings.ContainsAny(n, `/\`) {
+		return "", false
+	}
+	a := exportName(n, ".pdf")
+	if exportName(a, ".pdf") != a {
 		return "", false
 	}
 	return a, true
@@ -193,6 +251,7 @@ func (t *turn) judge(tool, raw string) judgement {
 		return judgement{refused: true}
 	}
 	obj := v.(map[string]any)
+	origName, hasName := obj["name"] // before the redaction of the member text changes it: a name that is redacted is refused, not redacted into another
 	j := judgement{}
 	refuse := func() judgement { t.guardMetric("member_text", "blocked"); return judgement{refused: true} }
 	if memberText {
@@ -203,11 +262,15 @@ func (t *turn) judge(tool, raw string) judgement {
 		obj = out.(map[string]any)
 	}
 	if delivers {
-		if !t.foldName(obj, memberText, &j) {
+		if !t.foldName(obj, origName, hasName, memberText, &j) {
 			return refuse()
 		}
 	}
-	j.args = canonicalOf(obj)
+	args, err := canonicalOf(obj)
+	if err != nil {
+		return refuse()
+	}
+	j.args = args
 	return j
 }
 
@@ -265,40 +328,55 @@ func (t *turn) foldValue(v any, j *judgement) (any, bool) {
 	return v, true // a number, true, false, null
 }
 
-// foldName brings the name a delivering tool will give the file to its final form, and checks that: the name the model wrote or, when it wrote none,
-// the one the sandbox derives from the path (its own cleaning of the path's last element). The final form is written into the call, so that the sandbox
-// is given a name its cleaning leaves alone.
-func (t *turn) foldName(obj map[string]any, memberText bool, j *judgement) bool {
-	given, hasName := obj["name"].(string)
-	source := given
-	if !hasName {
+// foldName brings the name a delivering tool will give the file to its final form, checks that, and writes it into the call as `name`, always (D257):
+// the name the model wrote or, when it wrote none, the one the sandbox derives from the path (its last element). The sandbox takes the name only if its own
+// cleaning changes nothing in it, so the name that is checked is, byte for byte, the name that is delivered. For a tool whose name is member text
+// (document_export) the final form is the one the sandbox's ExportName makes: the extension .pdf, at most 120 bytes.
+func (t *turn) foldName(obj map[string]any, origName any, hasName, memberText bool, j *judgement) bool {
+	source := ""
+	if hasName {
+		s, isString := origName.(string)
+		if !isString {
+			return false
+		}
+		source = s
+	}
+	if source == "" {
+		if memberText {
+			return true // no name: the tool refuses the call itself
+		}
 		p, ok := obj["path"].(string)
 		if !ok {
 			return true // nothing a member will read as a name: the tool refuses the call itself
 		}
 		source = p
-	} else if _, isString := obj["name"].(string); !isString {
-		return false
 	}
-	final, ok := finalName(source)
+	if _, n := t.output.Redact(guard.StripInvisible(source)); n > 0 {
+		return false // a name with an address or a number in it is not delivered; it is not redacted into another name
+	}
+	var final string
+	var ok bool
+	if memberText {
+		final, ok = exportFinal(source)
+	} else {
+		final, ok = finalName(source)
+	}
 	if !ok {
 		return false
 	}
 	if _, n := t.output.Redact(final); n > 0 {
-		return false // a name with an address or a number in it is not delivered; it is not redacted into another name
+		return false
 	}
 	forms := []string{final}
 	if memberText {
-		forms = append(forms, final+".pdf") // document_export gives the file the extension of its format
+		forms = append(forms, strings.TrimSuffix(final, ".pdf"))
 	}
 	for _, f := range forms {
 		if t.textHit(f) {
 			return false
 		}
 	}
-	if hasName {
-		obj["name"] = final
-	}
+	obj["name"] = final
 	return true
 }
 
@@ -310,8 +388,7 @@ func (t *turn) deliversFiles(tool string) bool { return t.delivers(tool) }
 func (t *turn) precheckCalls(calls []agui.ToolCall) []agui.ToolCall {
 	out := make([]agui.ToolCall, len(calls))
 	for i, c := range calls {
-		known := t.visible[c.Function.Name] || t.hostTool(c.Function.Name) || t.frontend[c.Function.Name]
-		if !known {
+		if !t.knownTool(c.Function.Name) {
 			c.Function.Name = unknownToolName
 			// the arguments of a tool that does not exist are judged as if they were for the member (the model can have written anything), and are
 			// written as they were when nothing in them is refused
@@ -344,6 +421,19 @@ func (t *turn) precheckCalls(calls []agui.ToolCall) []agui.ToolCall {
 		out[i] = c
 	}
 	return out
+}
+
+// knownTool reports whether the model was offered a tool of this name; any other name is the model's own invention and is never written.
+func (t *turn) knownTool(name string) bool {
+	return t.visible[name] || t.hostTool(name) || t.frontend[name]
+}
+
+// writtenToolName is the name of a call as it is written anywhere: the name of a tool that was offered, else unknown_tool.
+func (t *turn) writtenToolName(name string) string {
+	if t.knownTool(name) {
+		return name
+	}
+	return unknownToolName
 }
 
 func (t *turn) markRefused(id string, memberTextHit bool) {

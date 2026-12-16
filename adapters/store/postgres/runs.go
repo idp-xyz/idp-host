@@ -679,8 +679,12 @@ func (s *Store) endResting(ctx context.Context, tx pgx.Tx, tenant string, r *run
 		children = append(children, c)
 	}
 	rows.Close()
+	now, err := s.clock(ctx, tx)
+	if err != nil {
+		return err
+	}
 	for _, c := range children {
-		if c.Status == run.StatusRunning && c.LeaseUntil.After(s.now()) {
+		if c.Status == run.StatusRunning && c.LeaseUntil.After(now) {
 			if !c.CancelRequested {
 				if _, err := tx.Exec(ctx, `UPDATE runs SET cancel_requested = true WHERE id = $1`, c.ID); err != nil {
 					return err
@@ -1556,6 +1560,18 @@ func (s *Store) ExpireConfirmations(ctx context.Context) (int, error) {
 // sweepBatch is how many runs one pass looks at of each kind.
 const sweepBatch = 200
 
+// clock is the time a decision about a lease or a deadline is made at: the database's, which wrote them (a worker's lease_until is its clock plus the
+// duration, set by the database's now()), unless a test has set its own (Store.Now). Comparing a database time with this process's clock would make a
+// skew between the two end a run whose lease is good, or keep one whose lease is not (D259).
+func (s *Store) clock(ctx context.Context, tx pgx.Tx) (time.Time, error) {
+	if s.Now != nil {
+		return s.Now(), nil
+	}
+	var now time.Time
+	err := tx.QueryRow(ctx, `SELECT now()`).Scan(&now)
+	return now, err
+}
+
 // Sweep is one pass of the sweeper (D245, D246): it ends the runs at rest that are past their deadline and expires the confirmations that are past
 // theirs. The runs it looks at are chosen by what is due, not by age: the waiting runs whose wait_until has come (NULL is due now: a run that waited
 // before the column existed), and the runs that are not over whose deadline has come, the oldest due first, so that two hundred runs that wait for
@@ -1566,7 +1582,10 @@ func (s *Store) Sweep(ctx context.Context) (run.SweepResult, error) {
 	var due []ref
 	var res run.SweepResult
 	err := s.inWorker(ctx, func(tx pgx.Tx) error {
-		now := s.now()
+		now, err := s.clock(ctx, tx)
+		if err != nil {
+			return err
+		}
 		rows, err := tx.Query(ctx, `
 			(SELECT tenant_id::text, id, coalesce(wait_until, 'epoch'::timestamptz) AS due FROM runs
 				WHERE status = 'AWAITING_INPUT' AND (wait_until IS NULL OR wait_until <= $1) ORDER BY 3 LIMIT `+fmt.Sprint(sweepBatch)+`)
@@ -1649,7 +1668,10 @@ func (s *Store) sweepOne(ctx context.Context, tx pgx.Tx, tenant, id string) (str
 	if err := s.hook("sweep:locked", id); err != nil {
 		return "", err
 	}
-	now := s.now()
+	now, err := s.clock(ctx, tx)
+	if err != nil {
+		return "", err
+	}
 	late := run.Overdue(r.DeadlineAt, now)
 	switch r.Status {
 	case run.StatusRunning:

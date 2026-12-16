@@ -1915,7 +1915,7 @@ func (t *turn) loop() error {
 			cutCalls = len(resp.Message.ToolCalls)
 			names := make([]string, 0, cutCalls)
 			for _, c := range resp.Message.ToolCalls {
-				names = append(names, c.Function.Name)
+				names = append(names, t.writtenToolName(c.Function.Name)) // D256: a name the model made up is not written
 			}
 			resp.Message.ToolCalls = nil
 			events = append(events, agui.Custom(agui.CustomModelCutOff, map[string]any{"step": step, "finishReason": model.StopLength, "toolCalls": cutCalls, "tools": names}))

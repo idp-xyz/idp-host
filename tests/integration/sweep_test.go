@@ -685,7 +685,13 @@ func TestTheDatabaseRefusesATerminalRunWithASealedColumn(t *testing.T) {
 
 // 9.4 item 6: migration 21 backfills wait_until and clears what ended runs still held, tenant by tenant, as an owner that is neither a superuser nor
 // BYPASSRLS (the policies apply to it).
-func TestMigration21BackfillsUnderForcedRowLevelSecurity(t *testing.T) {
+func TestMigration21BackfillsUnderForcedRowLevelSecurity(t *testing.T) { migration21(t, false) }
+
+// D255: compose applies the migrations as a superuser, which the row-level security does not hold: each statement of the loop must name its tenant, or each
+// pass rewrites every tenant's rows. Counted by a trigger: no row of runs is updated more than once.
+func TestMigration21AsASuperuserUpdatesEachRowOnce(t *testing.T) { migration21(t, true) }
+
+func migration21(t *testing.T, superuser bool) {
 	base := os.Getenv("IDP_TEST_PG_OWNER_URL")
 	if base == "" {
 		t.Skip("IDP_TEST_PG_OWNER_URL is not set")
@@ -706,7 +712,9 @@ func TestMigration21BackfillsUnderForcedRowLevelSecurity(t *testing.T) {
 	t.Cleanup(func() { _, _ = su.Exec(context.Background(), "DROP DATABASE IF EXISTS "+db+" WITH (FORCE)") })
 	u, _ := url.Parse(base)
 	u.Path = "/" + db
-	u.User = url.UserPassword("it_mig_owner", "o")
+	if !superuser {
+		u.User = url.UserPassword("it_mig_owner", "o")
+	}
 	conn, err := pgx.Connect(ctx, u.String())
 	if err != nil {
 		t.Fatal(err)
@@ -764,7 +772,22 @@ func TestMigration21BackfillsUnderForcedRowLevelSecurity(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if superuser {
+		for _, q := range []string{`CREATE TABLE upd_count (id text)`,
+			`CREATE FUNCTION count_upd() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN INSERT INTO upd_count VALUES (NEW.id); RETURN NEW; END $f$`,
+			`CREATE TRIGGER count_upd AFTER UPDATE ON runs FOR EACH ROW EXECUTE FUNCTION count_upd()`} {
+			if _, err := conn.Exec(ctx, q); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	apply("0021_sweep.sql")
+	if superuser {
+		var most, rows int
+		if err := conn.QueryRow(ctx, `SELECT coalesce(max(n), 0), count(*) FROM (SELECT count(*) n FROM upd_count GROUP BY id) x`).Scan(&most, &rows); err != nil || most != 1 || rows == 0 {
+			t.Errorf("a row was updated %d times (%d rows updated): %v", most, rows, err)
+		}
+	}
 	for i, tn := range tenants {
 		tx, _ := conn.Begin(ctx)
 		_, _ = tx.Exec(ctx, fmt.Sprintf(`SELECT set_config('app.tenant_id', '%s', true)`, tn))
@@ -774,11 +797,11 @@ func TestMigration21BackfillsUnderForcedRowLevelSecurity(t *testing.T) {
 			t.Errorf("tenant %d: wait_until %v (%.1f minutes): %v", i, wait, minutes, err)
 		}
 		var left int
-		if err := tx.QueryRow(ctx, `SELECT count(*) FROM runs WHERE status IN ('COMPLETED', 'FAILED', 'CANCELED') AND (credential IS NOT NULL OR credential_expires_at IS NOT NULL OR credential_refresh IS NOT NULL OR credential_ref IS NOT NULL OR credential_renew_token IS NOT NULL OR cmi_credential IS NOT NULL OR cmi_renew_token IS NOT NULL OR file_tickets IS NOT NULL)`).Scan(&left); err != nil || left != 0 {
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM runs WHERE tenant_id = $1 AND status IN ('COMPLETED', 'FAILED', 'CANCELED') AND (credential IS NOT NULL OR credential_expires_at IS NOT NULL OR credential_refresh IS NOT NULL OR credential_ref IS NOT NULL OR credential_renew_token IS NOT NULL OR cmi_credential IS NOT NULL OR cmi_renew_token IS NOT NULL OR file_tickets IS NOT NULL)`, tn).Scan(&left); err != nil || left != 0 {
 			t.Errorf("tenant %d: %d ended runs still hold a sealed column: %v", i, left, err)
 		}
 		var waiting int
-		if err := tx.QueryRow(ctx, `SELECT count(*) FROM runs WHERE status = 'AWAITING_INPUT' AND credential IS NOT NULL`).Scan(&waiting); err != nil || waiting != 1 {
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM runs WHERE tenant_id = $1 AND status = 'AWAITING_INPUT' AND credential IS NOT NULL`, tn).Scan(&waiting); err != nil || waiting != 1 {
 			t.Errorf("a run that waits keeps its credential: %d %v", waiting, err)
 		}
 		_ = tx.Rollback(ctx)
@@ -786,5 +809,44 @@ func TestMigration21BackfillsUnderForcedRowLevelSecurity(t *testing.T) {
 	// and the constraint of a later migration can be added now
 	if _, err := conn.Exec(ctx, terminalCheck); err != nil {
 		t.Errorf("after the backfill the CHECK applies: %v", err)
+	}
+}
+
+// D259: a run that is ended takes the rows of its active children with it under a lock, after its own: a child that a Finish or a decision holds is waited for.
+func TestEndingARunWaitsForTheRowsOfItsChildren(t *testing.T) {
+	e := newEnv(t)
+	p := e.newRun("lock-parent")
+	e.setState(p, "AWAITING_SUBAGENT", `now() - interval '1 minute'`)
+	e.exec(`INSERT INTO runs (tenant_id, id, thread_id, agent_id, release_id, release_digest, owner, status, idempotency_key, request_sha256, input, deadline_at, parent_run_id, depth)
+		SELECT tenant_id, 'lock-child', thread_id, agent_id, release_id, release_digest, owner, 'QUEUED', 'lock-k', 'x', input, now() + interval '1 hour', id, 1 FROM runs WHERE id = $1`, p)
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, e.ownerURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM runs WHERE id = 'lock-child' FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { e.sweep(); close(done) }()
+	select {
+	case <-done:
+		_ = tx.Rollback(ctx)
+		t.Fatal("the sweep ended the parent and its child while another transaction held the child's row")
+	case <-time.After(400 * time.Millisecond):
+	}
+	_ = tx.Commit(ctx)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the sweep did not go on once the row was free")
+	}
+	if got := e.row("lock-child"); !run.Terminal(got.Status) {
+		t.Fatalf("%+v", got)
 	}
 }

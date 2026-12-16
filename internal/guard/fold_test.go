@@ -114,3 +114,26 @@ func TestAStreamedFullWidthWordIsCaught(t *testing.T) {
 		t.Fatal("a full-width word split over two pieces was not caught")
 	}
 }
+
+// D258: the three forms of a stream are the same bytes for plain text, and the patterns are run over one copy of it, not three.
+func TestAPlainStreamIsScannedOnceAndATextWithAnInvisibleInAllItsForms(t *testing.T) {
+	o := outputOf(t, "J2BLOCK")
+	s := o.NewStream()
+	total := 0
+	for i := 0; i < 50; i++ {
+		s.Add("plain words ")
+		total += (i + 1) * len("plain words ")
+	}
+	if s.ScannedBytes() != total {
+		t.Errorf("scanned %d bytes, the text is %d in one copy", s.ScannedBytes(), total)
+	}
+	s = o.NewStream()
+	s.Add("a\u200bb ")
+	s.Add("c")
+	if s.ScannedBytes() <= len("a\u200bb c") {
+		t.Error("the stripped form was not looked at")
+	}
+	if s.Add("J2BLOCK") == "" {
+		t.Error("not caught")
+	}
+}

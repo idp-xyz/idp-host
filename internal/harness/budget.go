@@ -202,7 +202,7 @@ func (t *turn) salvage() (int, error) {
 			"name":        path.Base(p),
 		}
 		if _, allowed := t.salvageJudge(t.toolNamed("sandbox_export_file"), exportArgs); !allowed {
-			continue // D240: a file whose name fails the check is not looked at, not exported, and nothing of it is written down
+			continue // D240: a file whose name fails the check is not looked at, not exported, and no call about it is written; (the result of the sandbox_list_files call that named it was written before this, as any tool result is: the residual of D252, tool results)
 		}
 		if check, _ := salvageable(p); check != "" {
 			checked++

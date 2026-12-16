@@ -3,7 +3,9 @@ package harness
 import (
 	"context"
 	"encoding/json"
+
 	"fmt"
+	"idp-host/internal/canonical"
 	"regexp"
 	"strings"
 	"sync/atomic"
@@ -107,8 +109,11 @@ func TestARefusedMemberTextCallLeavesNoTraceAnywhere(t *testing.T) {
 		t.Fatalf("%+v", msg.ToolCalls)
 	}
 	// the digest is of the placeholder, not of the words (a short word could be found by trying them)
-	if rec.ArgumentsSHA256 == "" || strings.Contains(wrote(m), "sha256:") && false {
+	if rec.ArgumentsSHA256 == "" {
 		t.Fatal("no digest")
+	}
+	if want, _ := canonical.Digest(json.RawMessage(placeholderArgs)); rec.ArgumentsSHA256 != want {
+		t.Fatalf("the digest is %s, not that of the placeholder %s", rec.ArgumentsSHA256, want)
 	}
 }
 
@@ -252,7 +257,7 @@ func TestTheStrictReadingOfArguments(t *testing.T) {
 	}
 	// the canonical form keeps the numbers as they were written and sorts the keys
 	v, _ := parseStrictArgs(`{"b":2.50,"a":[1e3,"x"]}`)
-	if got := canonicalOf(v); got != `{"a":[1e3,"x"],"b":2.50}` {
+	if got, _ := canonicalOf(v); got != `{"a":[1e3,"x"],"b":2.50}` {
 		t.Errorf("%s", got)
 	}
 }
@@ -271,7 +276,7 @@ func TestLookalikesAndInvisiblesAreFoldedInMemberText(t *testing.T) {
 		loopTools(e, new(atomic.Int64))
 		b, _ := json.Marshal(map[string]string{"markdown": "x " + text + " y"})
 		callOnce(e, fakemodel.Call{Name: "docexport", Args: string(b)})
-		m := mtRun(t, e, mtDef("docexport"), canary)
+		m := mtRun(t, e, loopDef("docexport"), canary) // (a release that asks for no confirmation: a refusal is the check's, not the confirmation's)
 		if len(e.mcp.Calls()) != 0 {
 			t.Errorf("%s: %q was delivered", name, text)
 		}
@@ -389,7 +394,7 @@ func TestAFileNameIsCheckedAsItWillBeDelivered(t *testing.T) {
 	}
 	if _, e := deliver("document_export", `{"markdown":"fine","target":"output","name":"Report\"s"}`, canary); func() bool {
 		for _, c := range e.mcp.Calls() {
-			if c.Name == "document_export" && c.Args["name"] == "Reports" {
+			if c.Name == "document_export" && c.Args["name"] == "Reports.pdf" {
 				return true
 			}
 		}

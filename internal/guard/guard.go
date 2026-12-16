@@ -5,6 +5,7 @@
 package guard
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -214,7 +215,9 @@ func NewOutput(tenantPatterns, releasePatterns, redact []string) (*Output, error
 func (o *Output) Active() bool { return o != nil && (len(o.patterns) > 0 || len(o.redact) > 0) }
 
 // StripInvisible removes the characters that are not shown: every format character (Unicode category Cf), which covers the zero-width characters, the
-// bidirectional controls, the soft hyphen, the word joiner, the byte order mark and the tag characters (D236). It is what the text of a call for the
+// bidirectional controls, the soft hyphen, the word joiner, the byte order mark and the tag characters (D236), and the other default-ignorable ones:
+// the variation selectors, the combining grapheme joiner, the Hangul fillers, the Mongolian free variation selectors and the Khmer inherent vowels
+// (D253): the Unicode properties Cf, Other_Default_Ignorable_Code_Point and Variation_Selector, not a list. It is what the text of a call for the
 // member is delivered as: nothing else of it is changed.
 func StripInvisible(s string) string {
 	if !strings.ContainsFunc(s, isInvisible) {
@@ -228,7 +231,12 @@ func StripInvisible(s string) string {
 	}, s)
 }
 
-func isInvisible(r rune) bool { return unicode.Is(unicode.Cf, r) }
+func isInvisible(r rune) bool {
+	return unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r) || unicode.Is(unicode.Variation_Selector, r)
+}
+
+// NotShown reports whether a character is one that is not shown (StripInvisible takes it out).
+func NotShown(r rune) bool { return isInvisible(r) }
 
 // Fold is the form the patterns are checked in besides the text itself: without the characters that are not shown, in NFKC. It is a form to look
 // at and never a form to deliver: NFKC changes full-width punctuation and more.
@@ -267,6 +275,9 @@ type Stream struct {
 	stripped   []byte
 	folded     []byte
 	normalised int
+	scanned    int  // bytes handed to the patterns (for the test that a copy equal to the raw text is not scanned again)
+	stripDiff  bool // the stripped form is not the raw one (an invisible was seen): once so, always so
+	foldDiff   bool // the NFKC form is not the stripped one
 }
 
 // NewStream starts the check of one answer.
@@ -282,8 +293,16 @@ func (s *Stream) Add(piece string) string {
 	s.stripped = append(s.stripped, st...)
 	s.folded = norm.NFKC.Append(s.folded, []byte(st)...)
 	s.normalised += len(st)
-	for _, form := range [][]byte{s.raw, s.stripped, s.folded} {
+	forms := [][]byte{s.raw}
+	if s.stripDiff = s.stripDiff || len(s.stripped) != len(s.raw); s.stripDiff {
+		forms = append(forms, s.stripped)
+	}
+	if s.foldDiff = s.foldDiff || !bytes.Equal(s.folded, s.stripped); s.foldDiff {
+		forms = append(forms, s.folded)
+	}
+	for _, form := range forms { // a form that is the raw text, or the stripped one, is not scanned twice
 		for _, p := range s.o.patterns {
+			s.scanned += len(form)
 			if p.re.Match(form) {
 				return p.name
 			}
@@ -291,6 +310,9 @@ func (s *Stream) Add(piece string) string {
 	}
 	return ""
 }
+
+// ScannedBytes is how many bytes the patterns were run over (for the test that a form equal to another is not scanned again).
+func (s *Stream) ScannedBytes() int { return s.scanned }
 
 // NormalisedBytes is how many bytes have been given to the normaliser (for the test that it is linear).
 func (s *Stream) NormalisedBytes() int { return s.normalised }
