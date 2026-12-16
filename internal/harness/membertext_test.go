@@ -171,15 +171,16 @@ func TestAMemberTextCallIsJudgedWhateverTheStateItEndsIn(t *testing.T) {
 func TestMalformedOrDuplicateKeyArgumentsAreRefusedAndNotShown(t *testing.T) {
 	for name, args := range map[string]string{
 		"a duplicate key (the last one wins in a parser: the first is what a reader sees)": `{"markdown":"` + canary + `","markdown":"fine"}`,
-		"a duplicate key the other way":     `{"markdown":"fine","markdown":"` + canary + `"}`,
-		"a duplicate key at depth":          `{"markdown":"fine","meta":{"a":"x","a":"` + canary + `"}}`,
-		"a key that carries the word":       `{"` + canary + `":"fine"}`,
-		"a key with an invisible in it":     "{\"J2BL\u200bOCK\":\"fine\"}",
-		"an array at the top":               `["` + canary + `"]`,
-		"a string at the top":               `"` + canary + `"`,
-		"the word in a nested value":        `{"a":[{"b":{"c":"` + canary + `"}}]}`,
-		"the word split by a JSON escape":   `{"markdown":"J2BLOCK"}`,
-		"the word split by an escaped ZWSP": `{"markdown":"J2BL\u200bOCK"}`,
+		"a duplicate key the other way":        `{"markdown":"fine","markdown":"` + canary + `"}`,
+		"a duplicate key at depth":             `{"markdown":"fine","meta":{"a":"x","a":"` + canary + `"}}`,
+		"a key that carries the word":          `{"` + canary + `":"fine"}`,
+		"a key with an invisible in it":        "{\"J2BL\u200bOCK\":\"fine\"}",
+		"two keys that differ by an invisible": "{\"markdown\":\"a\",\"markdown\u200b\":\"b\"}",
+		"an array at the top":                  `["` + canary + `"]`,
+		"a string at the top":                  `"` + canary + `"`,
+		"the word in a nested value":           `{"a":[{"b":{"c":"` + canary + `"}}]}`,
+		"the word split by a JSON escape":      `{"markdown":"J2BLOCK"}`,
+		"the word split by an escaped ZWSP":    `{"markdown":"J2BL\u200bOCK"}`,
 	} {
 		e := setup(t)
 		loopTools(e, new(atomic.Int64))
@@ -230,6 +231,8 @@ func TestTheStrictReadingOfArguments(t *testing.T) {
 		"text after the object":         `{"a":"fine"} text`,
 		"not JSON":                      `{"a": text`,
 		"an array":                      `["a"]`,
+		"an empty array":                `[]`,
+		"an empty array with space":     ` [ ] `,
 		"a string":                      `"a"`,
 		"a number":                      `7`,
 		"null":                          `null`,
@@ -429,6 +432,16 @@ func TestRedactionComesBeforeTheCheckAndTheModelIsToldHowMany(t *testing.T) {
 	mtRun(t, e, d, `\[email redacted\]`)
 	if len(e.mcp.Calls()) != 0 {
 		t.Error("the check did not see the redacted text")
+	}
+	// and the other way: a pattern on what the redaction takes out does not refuse the call, because what it matched is not in what is written
+	e = setup(t)
+	loopTools(e, new(atomic.Int64))
+	callOnce(e, fakemodel.Call{Name: "docexport", Args: `{"markdown":"contact bob@example.com"}`})
+	d = loopDef("docexport")
+	d.Guards.Output.Redact = []string{guard.RedactEmail}
+	mtRun(t, e, d, `bob@example\.com`)
+	if calls := e.mcp.Calls(); len(calls) != 1 || calls[0].Args["markdown"] != "contact [email redacted]" {
+		t.Errorf("the check saw what the redaction took out: %+v", calls)
 	}
 	// a file name that the redaction would change is refused
 	e = setup(t)

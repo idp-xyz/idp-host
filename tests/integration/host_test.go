@@ -1253,6 +1253,13 @@ func TestHostEndToEnd(t *testing.T) {
 		if child["parentRunId"] != parent || child["depth"] != 1.0 || child["status"] != run.StatusQueued || child["releaseDigest"] != helperRel["digest"] || child["owner"] != "carol" {
 			t.Fatalf("%v", child)
 		}
+		{ // D248: a child never outlives its parent, whose credential it uses: its deadline is its own, capped by the parent's
+			pd, _ := time.Parse(time.RFC3339Nano, got["deadlineAt"].(string))
+			cd, _ := time.Parse(time.RFC3339Nano, child["deadlineAt"].(string))
+			if cd.After(pd) {
+				t.Fatalf("the child's deadline %v is after its parent's %v", cd, pd)
+			}
+		}
 		calls := e.must(200, "GET", "/v1/runs/"+parent+"/tool-calls", "carol", nil)["toolCalls"].([]any)
 		if len(calls) != 1 || calls[0].(map[string]any)["state"] != run.CallDelegated || calls[0].(map[string]any)["childRunId"] != child["runId"] {
 			t.Fatalf("%v", calls)

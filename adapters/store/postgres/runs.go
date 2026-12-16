@@ -63,7 +63,7 @@ const purgeSealed = `credential = NULL, credential_expires_at = NULL, credential
 	cmi_credential = NULL, cmi_credential_ref = NULL, cmi_renewing_until = NULL, cmi_renew_token = NULL, file_tickets = NULL`
 
 // SetTestHook sets a function the store calls at a few points of its transactions, with the point and the run: "sweep:locked" (the sweeper holds the
-// run's row), "finish:locked" and "decide:locked" (Finish and the owner's decision hold it). A test blocks in it to make a race happen in the order it
+// run's row), "sweep:listed" (the sweeper is about to deal with a run it listed), "finish:locked" and "decide:locked" (Finish and the owner's decision hold it). A test blocks in it to make a race happen in the order it
 // wants, or returns an error (a deadlock, say) to see what the caller does with it. nil is no hook, which is how production runs.
 func (s *Store) SetTestHook(fn func(point, runID string) error) {
 	s.hookMu.Lock()
@@ -1600,6 +1600,7 @@ func (s *Store) Sweep(ctx context.Context) (run.SweepResult, error) {
 			return res, ctx.Err()
 		}
 		var outcome string
+		_ = s.hook("sweep:listed", d.id) // (a test moves the run between the list and the transaction)
 		err := withDeadlockRetry(func() error {
 			return s.InTenant(ctx, d.tenant, func(tx pgx.Tx) (e error) { outcome, e = s.sweepOne(ctx, tx, d.tenant, d.id); return e })
 		})

@@ -2941,3 +2941,80 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 | 事件读主候选的计划 | 读取到的全部图 | TestTheUnopenableEventCountsWhatThePrimaryCandidateWasNotShown |
 | 去图重试不说已显示 | 后缀写成已显示 | TestTheRetryAfterAnImage400SaysNothingIsShown |
 | 子 agent 运行不写事件 | 不看 `ParentRunID` | TestAChildRunWritesNoUnopenableEvent |
+
+## 成员文本与凭据，第一批（D236–D252；设计见 docs/adr/member-text-and-credentials-design.md §9.2，修订见 §9.4；迁移 0021）
+
+**以下全部为"决策人委托维护方决定"。** §9.2 及其修订 §9.4 优先于该文件 §1–§8。第二批（§9.3，B）不在本批。
+
+**A 部分：给成员看的文字，在写任何东西之前先判**
+
+- **D236 文字永不被改写。** 只拿掉格式字符（Unicode Cf：零宽、双向控制、软连字符、字节序标记、tag 字符）；NFKC 只是用来检查的一种形式，不是交付的形式（全角标点原样交付）。`guard.StripInvisible`、`guard.Fold`、`Output.Check` 看三种形式：原文、去格式字符、NFKC。
+- **D237 先判后写。** 一步里的每个调用在事件、消息、记录写下之前由 `precheckCalls` 判定；被拒的调用参数写成 `{"withheld":"member_text_blocked"}`，状态 DENIED，不问确认。判定不依赖调用后来的状态：第 9 个调用（超出每步上限）、已被循环止损撤下的工具、从未提供的工具都一样。从未提供的工具名写成 `unknown_tool`，其参数按成员文字判，干净则原样保留。兜底（salvage）在校验调用之前先判导出文件，不通过的文件不查看、不导出、不记录。
+- **D238 参数严格读取。** 空或空白 = `{}`；最外层必须是对象；任意深度不得重复键；对象之后只能有空白；允许前后空白。键也要去格式字符、也要检查，去掉格式字符后变成同一个键的两个键被拒。harness-worker 适配器同样校验（原来只校验 JSON 有效）。数字保留写法，规范形式是写下的形式。
+- **D239 文件名。** 终名 `f(x)=safeName(NFKC(safeName(stripCf(x))))`，只有 `f(a)==a` 且非空才算名字，否则拒绝；`name` 缺省时从 `path` 派生，同样处理；`document_export` 还检查加 `.pdf` 之后的名字。写进调用的是终名。idp-sandbox 对齐：`SafeName` 去 Cf，`sandbox_export_file` 在字符过滤会改变名字（含从 path 派生的名字）时拒绝交付（sandbox D41）。
+- **D240 顺序：规范化 → 脱敏 → 检查。** 检查的是脱敏之后真正会写下的文字；脱敏会改变的文件名被拒绝（不脱敏成另一个名字）。
+- **D241 告知与流式。** 模型会读到"[HOST] N items in the text of this call were redacted by the policy"（`agui.AdviceRedacted`，不在不可信内容里）。流式回答的检查在完整文本上做：原文、去格式字符、NFKC 三个缓冲，NFKC 用 `norm.NFKC.Append` 随到随补（每个字节只规范化一次，不是尾部窗口）。
+- **D242 调用方的工具（N4）本批不判。** 宿主不检查调用方（frontend）工具的参数；见残留。
+- **D243 执行时的第二次检查保留**（`memberTextRefusal` 用同一个 `textHit`），作为第二道线。
+
+**C 部分：休眠的运行与密封列**
+
+- **D244 迁移 0021 没有 CHECK。** 加列 `runs.wait_until`、两个部分索引、按租户逐个回填（`set_config('app.tenant_id', …, true)`，与 0017 一样，FORCE RLS 下可用）：等待决定的运行写入未决确认的最早到期时间，已结束的运行清掉 11 个密封列。"终态运行不持有密封列"的 CHECK 放在之后的迁移，等没有旧二进制在跑再加（RUNBOOK）；本版本的集成测试对每个临时库加上这条 CHECK（`scratchDB`），用以证明本版本的代码合规。
+- **D245 `wait_until`。** 运行进入 AWAITING_INPUT 时由 `Finish` 在同一条语句里写入；领取、决定、重新排队时清空；NULL 表示"现在就到期"（升级前就在等的行由清扫自己的事务判断，必要时补写）。
+- **D246 清扫是独立的 goroutine，一次一个运行一个事务。** `Worker.sweepLoop`（每进程一个，`SweepEvery` 默认 5 秒），不再挂在领取循环里。选取按"到期"而不是按年龄：等待的运行按 `wait_until`（NULL 最先），其余按 `deadline_at`，每类最多 200 个，所以 200 个长等待的运行遮不住一个到期的。单个运行出错只计入 `SweepResult.Failed`，不拖累下一个。
+- **D247 共享的清除。** 11 列（credential、credential_expires_at、credential_refresh、credential_ref、credential_renewing_until、credential_renew_token、cmi_credential、cmi_credential_ref、cmi_renewing_until、cmi_renew_token、file_tickets）是一个常量 `purgeSealed`，`Finish`、`endResting`（取消与超时共用）、清扫、擦除都用它，且与终态在同一条 UPDATE 里。
+- **D248 清扫结束过期的静止运行。** QUEUED / AWAITING_INPUT / AWAITING_SUBAGENT，或租约已过期的 RUNNING，一旦过了 `deadline_at`，由清扫直接置 FAILED `RUN_TIMEOUT`（`fencing_epoch`+1，lease 清空，`started_at` 不动，其未决调用 EXPIRED，其活动的子运行一并结束，事件 `idp.host/run.swept` 与 RUN_ERROR）。子运行的截止时间取自身与父运行二者较早者（`CreateChildRun`），子运行不会比父运行活得久。
+- **D249 事务内重读，父先子后。** 清扫在锁住运行行之后重读状态、截止时间、租约，租约仍有效就跳过（工作进程的回合自己失败它）；先锁父运行再锁子运行，与 `Finish`、取消同序。清扫与 `Finish` 都包在 `withDeadlockRetry` 里（40P01 重试）。确认与清扫的竞争由行锁决定：一方先到，另一方在锁后重读看到结果（`decide:locked`、`sweep:locked` 测试钩子可使两种次序确定地复现）。
+- **D250 `ExpireConfirmations` 语义改变。** 现在是 `Sweep` 的薄封装；确认的有效期与运行同长（D35），所以一小时后过期的确认所在的运行已过截止时间，由清扫直接置 FAILED RUN_TIMEOUT（原来是排队后由工作进程失败）；运行时间之内到期的确认仍按 D35 置 EXPIRED 并重新排队。`host_test.go` 的 confirmation-and-deadline 因此改了断言。
+- **D251 事件名 `idp.host/run.swept` 与测试钩子名是维护方的选择。** 钩子点：`sweep:listed`、`sweep:locked`、`finish:locked`、`decide:locked`；生产不设钩子。
+
+**测试（均先看到红）：** 
+A：`TestARefusedMemberTextCallLeavesNoTraceAnywhere`、`TestAMemberTextCallIsJudgedWhateverTheStateItEndsIn`（第 9 个调用、撤下的工具、未知工具）、`TestMalformedOrDuplicateKeyArgumentsAreRefusedAndNotShown`、`TestTheStrictReadingOfArguments`、`TestLookalikesAndInvisiblesAreFoldedInMemberText`（`J2BL"OCK`、`out/J2BL"OCK.docx`、`J2BL`+U+200B+`OCK`、か+U+200B+U+3099 对"が"、全角标点原样）、`TestAFileNameIsCheckedAsItWillBeDelivered`、`TestRedactionComesBeforeTheCheckAndTheModelIsToldHowMany`、`TestSalvageDeliversNothingThatFailsTheCheck`、`TestAStreamedAnswerIsCheckedWholeAcrossPiecesAndInvisibles`、guard 的 `TestALongDistancePatternIsCaughtInAStreamedAnswer`、`TestAStreamedFullWidthWordIsCaught`、`TestTheNormalisationOfAStreamIsLinear`，harness-worker 的 `TestTheArgumentsOfAWorkersCallAreValidated`。
+C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSweeperWhateverItsConcurrency`、`TestAFailingSweepIsTriedAgain`；集成的 `TestARunPastItsDeadlineIsEndedAndPurgedBySweep`、`TestAWaitingRunWithNoWaitUntilIsJudgedByItsOwnTransaction`、`TestUnexpiredRunsDoNotHideAnExpiredOne`、`TestOneBadRunDoesNotStopTheSweep`、`TestADeadlinePastParentThatWaitsEndsWithItsChildrenInEitherOrder`、`TestTheSweepAndFinishBothCompleteWhenTheirTransactionsCross`、`TestAConfirmationRacingTheSweepNeverBoth`、`TestAHundredConfirmationsRacingTheSweepNeverEndBoth`（-race）、`TestARunThatComesToRestWaitingHasItsWaitUntil`、`TestNoTerminalPathLeavesASealedColumn`、`TestTheDatabaseRefusesATerminalRunWithASealedColumn`、`TestMigration21BackfillsUnderForcedRowLevelSecurity`（非超级用户属主，FORCE RLS）、`TestHostEndToEnd`（子运行的截止时间不晚于父运行）。
+
+**移除行（D236–D251）——每一行都跑过（去掉后变红，恢复后变绿）：**
+
+| 防御 | 移除 | 变红的测试 |
+|---|---|---|
+| 先判后写 | 不调 `precheckCalls` | TestARefusedMemberTextCallLeavesNoTraceAnywhere、TestAMemberTextCallIsJudged…、TestMalformedOrDuplicate… |
+| 占位参数 | 被拒的调用仍写原参数 | TestARefused…、TestMalformedOrDuplicate… |
+| 不许重复键 | 去掉 | TestMalformedOrDuplicate…、TestTheStrictReadingOfArguments |
+| 最外层必须是对象 | 去掉 | TestTheStrictReadingOfArguments（`[]`） |
+| 对象之后不许有数据 | 去掉 | TestTheStrictReadingOfArguments |
+| 键也检查 | 去掉 | TestMalformedOrDuplicate…、TestLookalikes… |
+| 去格式字符后同名的两个键 | 去掉 | TestMalformedOrDuplicate… |
+| 检查看 NFKC 形式 | `Output.Check` 不看 | TestLookalikesAndInvisiblesAreFolded、…InMemberText |
+| 去格式字符 | `isInvisible` 恒假 | TestLookalikes…、TestAFileNameIsChecked…、TestAStreamedAnswer… |
+| 未知工具名占位 | 保留原名 | TestAMemberTextCallIsJudged…、TestARefused… |
+| 名字须为不动点 | 不查 | TestAFileNameIsCheckedAsItWillBeDelivered |
+| 从 path 派生的名字 | 不查 | TestAFileNameIsChecked… |
+| 脱敏会改变的名字被拒 | 去掉 | TestRedactionComesBefore…、TestAFileNameIsChecked… |
+| 先脱敏后检查 | 先检查后脱敏 | TestRedactionComesBeforeTheCheckAndTheModelIsToldHowMany |
+| 告知脱敏条数 | 不记录 | 同上 |
+| 兜底先判 | 不判 | TestSalvageDeliversNothingThatFailsTheCheck |
+| 流式 NFKC 随到随补 | 用未规范化的缓冲 | TestAStreamedFullWidthWordIsCaught |
+| harness-worker 校验参数 | 去掉 | TestTheArgumentsOfAWorkersCallAreValidated |
+| 按到期选取 | 按创建时间选 200 个 | TestUnexpiredRunsDoNotHideAnExpiredOne |
+| NULL = 现在到期 | 要求非 NULL | TestAWaitingRunWithNoWaitUntil…、TestAHundredConfirmations… |
+| 租约有效则跳过 | 去掉 | TestARunPastItsDeadlineIsEndedAndPurgedBySweep（选取之后被领走的运行） |
+| 清扫结束过期运行 | 一律不过期 | TestARunPastItsDeadline…、TestADeadlinePastParent…、TestAWaitingRunWithNoWaitUntil… |
+| 子运行截止时间封顶 | 去掉 | TestHostEndToEnd |
+| `Finish` 清除密封列 | 去掉 | TestNoTerminalPathLeavesASealedColumn、TestHostEndToEnd（CHECK） |
+| `endResting` 清除密封列 | 去掉 | TestNoTerminalPath…、TestARunPastItsDeadline… |
+| 擦除清除密封列 | 去掉 | TestH6…（CHECK） |
+| 清扫的 40P01 重试 / `Finish` 的 40P01 重试 | 各去掉 | TestTheSweepAndFinishBothCompleteWhenTheirTransactionsCross |
+| `Finish` 先锁父运行 | 去掉 `FOR UPDATE` | 同上（子运行在清扫持有父运行时已锁住自己的行） |
+| 清扫在锁内重读 | 不加 `FOR UPDATE` | TestAConfirmationRacingTheSweepNeverBoth、TestAHundredConfirmations…、TestTheSweepAndFinish… |
+| `Finish` 写 `wait_until` | 去掉 | TestARunThatComesToRestWaitingHasItsWaitUntil |
+| 迁移按租户绑定 | 不 `set_config` | TestMigration21BackfillsUnderForcedRowLevelSecurity |
+| 迁移清除已结束运行的密封列 / 回填 `wait_until` | 各去掉 | 同上 |
+
+"第 9 个调用"没有单独的一行：它被"先判后写"那一行覆盖（去掉判断才会把它写成原样；只改变它的拒绝原因文字的改动没有测试）。
+
+**残留（明确列出）：**
+1. 调用方（frontend）工具的参数宿主不判（N4，D242）。
+2. 终态运行的刷新令牌没有吊销（C7）：本批只清掉库里的密封列，不通知网关吊销。
+3. **待决定人回答：** 其他工具（不是成员文字、不交付文件的工具）的参数与结果要不要同样遮蔽，目前原样写入。
+4. 升级前已写入的被拒文字仍留在 `run_events` 里，本批不回溯清理。
+5. RUNBOOK：CHECK（`runs_terminal_purged`）在之后的迁移里加，等不再有旧二进制运行。
+6. 去格式字符会损伤交付文字里合法的 ZWJ/ZWNJ（设计如此，§9.4 第 1 项）。

@@ -102,3 +102,15 @@ func TestTheNormalisationOfAStreamIsLinear(t *testing.T) {
 		t.Fatalf("%d bytes went through NFKC for %d bytes of text: the whole text is normalised again at every delta", got, total)
 	}
 }
+
+// D241: the NFKC form of a stream is made as the pieces arrive, so a word written in full-width letters and spread over pieces is the word.
+func TestAStreamedFullWidthWordIsCaught(t *testing.T) {
+	o := outputOf(t, "ABC")
+	s := o.NewStream()
+	if s.Add("\uff21\uff22") != "" {
+		t.Fatal("early")
+	}
+	if s.Add("\uff23") == "" {
+		t.Fatal("a full-width word split over two pieces was not caught")
+	}
+}

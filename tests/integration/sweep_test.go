@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -201,6 +202,22 @@ func TestARunPastItsDeadlineIsEndedAndPurgedBySweep(t *testing.T) {
 	res := e.sweep()
 	if got := e.row(id); got.Status != run.StatusRunning || len(e.sealedLeft(id)) != len(sealedColumns) || res.Ended != 0 {
 		t.Fatalf("%+v %+v", got, res)
+	}
+	// a run whose lease was expired when it was listed and was taken before the sweeper's transaction (a worker claimed it): read again under the lock, it is left
+	id = e.newRun("claimed-meanwhile")
+	e.setState(id, "RUNNING", `now() - interval '1 minute'`)
+	e.exec(`UPDATE runs SET lease_owner = 'dead', lease_until = now() - interval '30 seconds' WHERE id = $1`, id)
+	e.seal(id)
+	e.store.SetTestHook(func(point, runID string) error {
+		if point == "sweep:listed" && runID == id {
+			e.exec(`UPDATE runs SET lease_owner = 'taken', lease_until = now() + interval '1 minute', fencing_epoch = fencing_epoch + 1 WHERE id = $1`, id)
+		}
+		return nil
+	})
+	e.sweep()
+	e.store.SetTestHook(nil)
+	if got := e.row(id); got.Status != run.StatusRunning || got.LeaseOwner != "taken" || len(e.sealedLeft(id)) != len(sealedColumns) {
+		t.Fatalf("a run that a worker took after it was listed was ended: %+v", got)
 	}
 	// a run within its deadline and with nothing to expire is left as it is
 	id = e.newRun("within")
@@ -405,10 +422,14 @@ func TestTheSweepAndFinishBothCompleteWhenTheirTransactionsCross(t *testing.T) {
 		SELECT tenant_id, $2, thread_id, agent_id, release_id, release_digest, owner, 'RUNNING', 'dl-child-k', 'x', input, now() + interval '1 hour', id, 1, 'cw', now() + interval '1 minute', 3 FROM runs WHERE id = $1`, p, c)
 	e.exec(`UPDATE runs SET `+sealAll+` WHERE id = $1`, c)
 	held, release := make(chan struct{}), make(chan struct{})
+	var childLocked atomic.Bool
 	e.store.SetTestHook(func(point, runID string) error {
 		if point == "sweep:locked" && runID == p {
 			close(held)
 			<-release
+		}
+		if point == "finish:locked" && runID == c {
+			childLocked.Store(true)
 		}
 		return nil
 	})
@@ -429,6 +450,9 @@ func TestTheSweepAndFinishBothCompleteWhenTheirTransactionsCross(t *testing.T) {
 	case <-finished:
 		t.Fatal("the child finished while the sweeper held its parent: the order of the locks is not parent first")
 	case <-time.After(300 * time.Millisecond):
+	}
+	if childLocked.Load() {
+		t.Fatal("Finish took the child's row before its parent's: it can deadlock with a sweeper that holds the parent and wants the child")
 	}
 	close(release)
 	done := make(chan struct{})
@@ -558,6 +582,22 @@ func TestAHundredConfirmationsRacingTheSweepNeverEndBoth(t *testing.T) {
 			t.Fatalf("%d: a run within its time was failed: %+v", i, got)
 		}
 		e.exec(`UPDATE runs SET status = 'COMPLETED', `+clearAll+` WHERE id = $1`, id) // (the tenant's limit of runs that are not over is ten)
+	}
+}
+
+// D245: when a run comes to rest waiting for a decision, the time it is next due is written with the state, so that the sweeper selects it by that.
+func TestARunThatComesToRestWaitingHasItsWaitUntil(t *testing.T) {
+	e := newEnv(t)
+	id := e.newRun("rest-wait")
+	e.exec(`UPDATE runs SET status = 'RUNNING', lease_owner = 'w', lease_until = now() + interval '1 minute', fencing_epoch = 5 WHERE id = $1`, id)
+	e.addCall(id, "c1", "PENDING_CONFIRMATION", `now() + interval '40 minutes'`)
+	e.addCall(id, "c2", "PENDING_CONFIRMATION", `now() + interval '15 minutes'`)
+	if err := e.store.Finish(context.Background(), &run.Claim{TenantID: e.tenantA, RunID: id, WorkerID: "w", Epoch: 5}, run.StatusAwaitingInput, "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	got := e.row(id)
+	if got.Wait == nil || time.Until(*got.Wait) < 14*time.Minute || time.Until(*got.Wait) > 16*time.Minute {
+		t.Fatalf("%+v", got)
 	}
 }
 
