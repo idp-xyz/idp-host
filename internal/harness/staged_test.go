@@ -544,16 +544,118 @@ func TestTheFormsOfOrdinaryFilesAreNeverRefused(t *testing.T) {
 		t.Errorf("a real mobile number was not refused: %q", reason)
 	}
 	// and the forms of the corpus built by the sandbox's generator: the golden file of the sandbox is a copy in testdata, byte for byte
-	golden := corpusForms(t)
-	if len(golden) < 50 {
-		t.Errorf("only %d forms in the golden file", len(golden))
+	checkCorpus(t, corpusForms(t))
+}
+
+// corpusOutput is the check of the corpus: the patterns and the three redactions, less the kind that is left out ("" leaves none out).
+func corpusOutput(t tester, without string) *guard.Output {
+	t.Helper()
+	var redact []string
+	for _, k := range []string{guard.RedactEmail, guard.RedactPhone, guard.RedactCard} {
+		if k != without {
+			redact = append(redact, k)
+		}
 	}
-	for _, f := range golden {
-		if reason := checkSegments(o, f.full); reason != "" {
-			t.Errorf("%s was refused: %s", f.name, reason)
+	o, err := guard.NewOutput([]string{`\d{17}[\dXx]`}, nil, redact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return o
+}
+
+// checkCorpus holds the forms to what the golden file says of each (design v2, appendix 3): a form with no `expect` is delivered with every redaction on; one
+// with "refused:email", "refused:phone" or "refused:card" is refused as member_text_blocked, and is not refused when that one kind is off and the others stay
+// on (so the refusal is that kind's). An expectation that is not one of these fails, and the file must have a form of each kind of refusal.
+func checkCorpus(t tester, forms []corpusForm) {
+	t.Helper()
+	if len(forms) < 50 {
+		t.Errorf("only %d forms in the golden file", len(forms))
+	}
+	all := corpusOutput(t, "")
+	seen := map[string]int{}
+	for _, f := range forms {
+		switch {
+		case f.expect == "":
+			if reason := checkSegments(all, f.full); reason != "" {
+				t.Errorf("%s was refused: %s", f.name, reason)
+			}
+		case f.expect == "refused:email" || f.expect == "refused:phone" || f.expect == "refused:card":
+			kind := strings.TrimPrefix(f.expect, "refused:")
+			seen[kind]++
+			if reason := checkSegments(all, f.full); reason != "member_text_blocked" {
+				t.Errorf("%s: expected to be refused (%s), got %q", f.name, f.expect, reason)
+			}
+			if reason := checkSegments(corpusOutput(t, kind), f.full); reason != "" {
+				t.Errorf("%s: expected to be refused only by the %s redaction, and it is refused with it off: %s", f.name, kind, reason)
+			}
+		default:
+			t.Errorf("%s: an expectation that is not known: %q", f.name, f.expect)
+		}
+	}
+	for _, kind := range []string{"email", "phone", "card"} {
+		if seen[kind] == 0 {
+			t.Errorf("the golden file has no form that is refused for its %s: the refusals are not shown to be that kind's", kind)
 		}
 	}
 }
+
+// the rules of checkCorpus, on a corpus made by hand (not the golden file)
+func TestTheCorpusCheckHonoursExpect(t *testing.T) {
+	plain := func(n int) []corpusForm {
+		var out []corpusForm
+		for i := 0; i < n; i++ {
+			out = append(out, corpusForm{name: fmt.Sprintf("plain-%d", i), full: "a plain report" + segSep + fmt.Sprint("page ", i)})
+		}
+		return out
+	}
+	refused := []corpusForm{
+		{name: "mail", full: "see" + segSep + "mailto:a@example.com", expect: "refused:email"},
+		{name: "phone", full: "call" + segSep + "138 0013 8000", expect: "refused:phone"},
+		{name: "card", full: "pay" + segSep + "4111 1111 1111 1111", expect: "refused:card"},
+	}
+	good := append(plain(50), refused...)
+	if failures(t, good) != 0 {
+		t.Error("a corpus that says what it is was held to something else")
+	}
+	for name, c := range map[string][]corpusForm{
+		"an unknown expectation":             append(plain(50), append(refused, corpusForm{name: "x", full: "x", expect: "refused:passport"})...),
+		"no form refused for its email":      append(plain(50), refused[1:]...),
+		"no form refused for its phone":      append(plain(50), append(refused[:1:1], refused[2:]...)...),
+		"no form refused for its card":       append(plain(50), refused[:2]...),
+		"a form that is not refused as said": append(good, corpusForm{name: "fine", full: "nothing here", expect: "refused:email"}),
+		"a refusal that is another kind's":   append(good, corpusForm{name: "mislabelled", full: "call" + segSep + "138 0013 8000", expect: "refused:email"}),
+		"an ordinary form that is refused":   append(good, corpusForm{name: "mail", full: "write a@example.com"}),
+		"too few forms":                      good[40:],
+	} {
+		if failures(t, c) == 0 {
+			t.Errorf("%s: the corpus check let it pass", name)
+		}
+	}
+}
+
+// tester is what checkCorpus needs of a *testing.T, so that a corpus that is meant to fail can be run on a recorder.
+type tester interface {
+	Helper()
+	Errorf(string, ...any)
+	Fatal(...any)
+}
+
+// failures runs checkCorpus on a recorder, so that a corpus that is meant to fail does not fail this test.
+func failures(t *testing.T, forms []corpusForm) int {
+	t.Helper()
+	rec := &recordingT{}
+	func() {
+		defer func() { _ = recover() }()
+		checkCorpus(rec, forms)
+	}()
+	return rec.n
+}
+
+type recordingT struct{ n int }
+
+func (r *recordingT) Helper()               {}
+func (r *recordingT) Errorf(string, ...any) { r.n++ }
+func (r *recordingT) Fatal(...any)          { r.n++; panic("fatal") }
 
 // ---- the failures
 
@@ -909,7 +1011,7 @@ func TestADirectModeDeliveryIsCountedAsUnchecked(t *testing.T) {
 
 // ---- helpers shared by the corpus test
 
-type corpusForm struct{ name, full string }
+type corpusForm struct{ name, full, expect string }
 
 // corpusForms reads the forms the sandbox's corpus generator wrote as JSON, when they are in the repository: {"forms": [{"name": ..., "full": ...}]} in
 // testdata/corpus_forms.json. The file is the sandbox side's to provide (design 8.1); with none, the forms built by hand above are all there is.
@@ -922,8 +1024,9 @@ func corpusForms(t *testing.T) []corpusForm {
 	}
 	var doc struct {
 		Forms []struct {
-			Name string `json:"name"`
-			Full string `json:"full"`
+			Name   string `json:"name"`
+			Full   string `json:"full"`
+			Expect string `json:"expect"`
 		} `json:"forms"`
 	}
 	if err := json.Unmarshal(b, &doc); err != nil {
@@ -931,7 +1034,7 @@ func corpusForms(t *testing.T) []corpusForm {
 	}
 	var out []corpusForm
 	for _, f := range doc.Forms {
-		out = append(out, corpusForm{f.Name, f.Full})
+		out = append(out, corpusForm{f.Name, f.Full, f.Expect})
 	}
 	return out
 }
