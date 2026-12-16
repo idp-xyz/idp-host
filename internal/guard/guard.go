@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // Input modes (D27).
@@ -211,18 +213,87 @@ func NewOutput(tenantPatterns, releasePatterns, redact []string) (*Output, error
 // Active reports whether the filter does anything.
 func (o *Output) Active() bool { return o != nil && (len(o.patterns) > 0 || len(o.redact) > 0) }
 
-// Check returns the name of the first blocked pattern text matches ("" = none).
+// StripInvisible removes the characters that are not shown: every format character (Unicode category Cf), which covers the zero-width characters, the
+// bidirectional controls, the soft hyphen, the word joiner, the byte order mark and the tag characters (D236). It is what the text of a call for the
+// member is delivered as: nothing else of it is changed.
+func StripInvisible(s string) string {
+	if !strings.ContainsFunc(s, isInvisible) {
+		return s
+	}
+	return strings.Map(func(r rune) rune {
+		if isInvisible(r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+func isInvisible(r rune) bool { return unicode.Is(unicode.Cf, r) }
+
+// Fold is the form the patterns are checked in besides the text itself: without the characters that are not shown, in NFKC. It is a form to look
+// at and never a form to deliver: NFKC changes full-width punctuation and more.
+func Fold(s string) string { return norm.NFKC.String(StripInvisible(s)) }
+
+// Check returns the name of the first blocked pattern text matches ("" = none). The text is looked at as it is, without the characters that are not
+// shown, and in NFKC form (D236): a word spread by an invisible character, or written in full-width letters, is the word.
 func (o *Output) Check(text string) string {
-	if o == nil {
+	if o == nil || len(o.patterns) == 0 {
 		return ""
 	}
-	for _, p := range o.patterns {
-		if p.re.MatchString(text) {
-			return p.name
+	forms := []string{text}
+	if stripped := StripInvisible(text); stripped != text {
+		forms = append(forms, stripped)
+	}
+	last := forms[len(forms)-1]
+	if folded := norm.NFKC.String(last); folded != last {
+		forms = append(forms, folded)
+	}
+	for _, f := range forms {
+		for _, p := range o.patterns {
+			if p.re.MatchString(f) {
+				return p.name
+			}
 		}
 	}
 	return ""
 }
+
+// Stream checks an answer as it arrives (D241). It keeps the whole text in the three forms Check looks at, and the NFKC form is made by adding each
+// piece to it, so that every byte is normalised once; the form is the NFKC form of the whole text at every moment, a character split across two
+// pieces included. A tail of the text would weaken a pattern that spans the answer, so the patterns see all of it.
+type Stream struct {
+	o          *Output
+	raw        []byte
+	stripped   []byte
+	folded     []byte
+	normalised int
+}
+
+// NewStream starts the check of one answer.
+func (o *Output) NewStream() *Stream { return &Stream{o: o} }
+
+// Add takes the next piece of the answer and returns the name of the blocked pattern the text so far matches ("" = none).
+func (s *Stream) Add(piece string) string {
+	if s.o == nil || len(s.o.patterns) == 0 {
+		return ""
+	}
+	s.raw = append(s.raw, piece...)
+	st := StripInvisible(piece)
+	s.stripped = append(s.stripped, st...)
+	s.folded = norm.NFKC.Append(s.folded, []byte(st)...)
+	s.normalised += len(st)
+	for _, form := range [][]byte{s.raw, s.stripped, s.folded} {
+		for _, p := range s.o.patterns {
+			if p.re.Match(form) {
+				return p.name
+			}
+		}
+	}
+	return ""
+}
+
+// NormalisedBytes is how many bytes have been given to the normaliser (for the test that it is linear).
+func (s *Stream) NormalisedBytes() int { return s.normalised }
 
 var (
 	emailRE = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}`)

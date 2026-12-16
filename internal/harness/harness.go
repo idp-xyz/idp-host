@@ -316,6 +316,8 @@ type turn struct {
 	learnedThinks  map[string]bool                      // candidates that refused a request as one that thinks (D198)
 	endText        string                               // the words a dead-ended run ends with, said in an earlier message (D174)
 	extraRaw       float64                              // the raw estimate of the reasoning the request in flight carries (D174)
+	mtRefused      map[string]bool                      // the calls of a step that were refused before they were written (D237): by id; true when it was member text that was refused
+	mtRedacted     map[string]int                       // the calls whose text the release's redactions changed: by id, how many things (D241)
 	img            *imageRun                            // the images of this claim (D202)
 	resumed        bool                                 // the run had taken steps before this claim: image.shown says so
 	lastImages     *imageUsage                          // what the request that was answered carried of images, for the usage event
@@ -1519,6 +1521,12 @@ func (t *turn) settleOutcome(tc run.ToolCall, o callOutcome) (bool, error) {
 		events = append(events, agui.Custom(agui.CustomAuthorizationRequired, map[string]any{"toolCallId": tc.ID, "tool": tc.Tool, "connection": o.authConn}))
 	}
 	events = append(events, t.loopObserve(tc, &o)...) // D152: the call has run; what it came to is counted and the advice follows its result
+	if n := t.mtRedacted[tc.ID]; n > 0 && o.ok {      // D241: the model is told what was redacted, outside what is untrusted
+		o.advice = strings.TrimSpace(o.advice + "\n" + redactionAdvice(n))
+		if o.adviceKind == "" && !strings.Contains(o.advice, "\n") {
+			o.adviceKind = agui.AdviceRedacted
+		}
+	}
 	var err error
 	if o.web != nil && o.ok {
 		err = t.answerWeb(tc, o, events)
@@ -1637,6 +1645,7 @@ type streamer struct {
 	started    bool
 	buf        strings.Builder
 	full       strings.Builder // everything streamed so far (output guard, D28)
+	chk        *guard.Stream   // the output guard's check of it, kept as the text grows (D241)
 	out        *guard.Output
 	strict     bool   // release nothing before the final checks
 	structured bool   // the answer is structured output (D130): nothing is streamed, and what was received does not count as sent
@@ -1685,7 +1694,10 @@ func (s *streamer) delta(d model.Delta) {
 		return
 	}
 	s.full.WriteString(d.Text)
-	if rule := s.out.Check(s.full.String()); rule != "" {
+	if s.chk == nil {
+		s.chk = s.out.NewStream() // D241: the whole text, in every form, and each byte normalised once
+	}
+	if rule := s.chk.Add(d.Text); rule != "" {
 		s.blocked = rule
 		s.buf.Reset()
 		s.cancel()
@@ -1908,6 +1920,7 @@ func (t *turn) loop() error {
 			resp.Message.ToolCalls = nil
 			events = append(events, agui.Custom(agui.CustomModelCutOff, map[string]any{"step": step, "finishReason": model.StopLength, "toolCalls": cutCalls, "tools": names}))
 		}
+		resp.Message.ToolCalls = t.precheckCalls(resp.Message.ToolCalls) // D237: before anything of the calls is written or shown
 		for _, call := range resp.Message.ToolCalls {
 			events = append(events, agui.ToolCallStart(call.ID, call.Function.Name, resp.Message.ID), agui.ToolCallArgs(call.ID, call.Function.Arguments), agui.ToolCallEnd(call.ID))
 		}
@@ -2718,7 +2731,16 @@ func (t *turn) classify(step int, msg agui.Message) ([]run.ToolCall, []agui.Even
 		}
 		digest, _ := canonical.Digest(json.RawMessage(canon))
 		tc := run.ToolCall{RunID: t.rc.Run.ID, ID: call.ID, Step: step, MessageID: msg.ID, Tool: call.Function.Name, Arguments: string(canon), ArgumentsSHA256: digest, CreatedAt: now}
+		_, refusedBefore := t.mtRefused[call.ID]
 		switch {
+		case refusedBefore:
+			// D237: judged before the step was written, whatever the call would have come to; no confirmation is asked of a call that is refused
+			tc.State, tc.Result = run.CallDenied, refusalMemberText
+			reason := "member_text_blocked"
+			if !t.mtRefused[call.ID] {
+				tc.Result, reason = "tool not available to this agent", "tool not available to this agent"
+			}
+			events = append(events, agui.Custom(agui.CustomToolDenied, map[string]any{"toolCallId": tc.ID, "tool": tc.Tool, "reason": reason}))
 		case i >= t.def.Limits.MaxToolCallsPerStep:
 			tc.State, tc.Result = run.CallDenied, "too many tool calls in one step"
 			events = append(events, agui.Custom(agui.CustomToolDenied, map[string]any{"toolCallId": tc.ID, "tool": tc.Tool, "reason": tc.Result}))
@@ -3042,7 +3064,7 @@ func (t *turn) guardedMessages() ([]agui.Message, error) {
 			}
 			m.Content = "error: " + wrapped
 		}
-		if m.Role == agui.RoleTool && m.Host != nil && m.Host.Advice != "" && (m.Host.AdviceKind != agui.AdviceProgress || m.Host.Run == t.rc.Run.ID) { // D211: the progress advice is for the run that earned it
+		if m.Role == agui.RoleTool && m.Host != nil && m.Host.Advice != "" && (m.Host.AdviceKind == "" || m.Host.Run == t.rc.Run.ID) { // D211: the progress advice is for the run that earned it
 			// D157: the HOST's advice is read after the result and outside what is untrusted, so that no result can write it
 			if m.Content == "" && m.Error != "" {
 				m.Content = "error: " + m.Error

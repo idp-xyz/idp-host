@@ -82,6 +82,10 @@ type HostMeta struct {
 // AdviceProgress is the HostMeta.AdviceKind of the progress check.
 const AdviceProgress = "progress"
 
+// AdviceRedacted is the HostMeta.AdviceKind of the note that the release's redactions changed the text of a call (D241); like the progress advice it is read
+// only in the run that wrote it.
+const AdviceRedacted = "redacted"
+
 // HostImage is what the thread keeps of an image attached to a run.
 type HostImage struct {
 	Name      string `json:"name"`

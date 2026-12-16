@@ -174,3 +174,36 @@ func TestTheHostsNoteIsNotSentToTheWorker(t *testing.T) {
 		}
 	}
 }
+
+// D238: the arguments of a call are validated as the OpenAI-compatible adapter validates them: white space alone is the empty object, and what is not one
+// JSON object is not a call.
+func TestTheArgumentsOfAWorkersCallAreValidated(t *testing.T) {
+	ask := func(arguments string) (*model.Response, error) {
+		line, _ := json.Marshal(map[string]any{"type": "tool_call", "id": "c1", "name": "sum", "arguments": arguments})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			for _, l := range []string{string(line), `{"type":"done","stopReason":"tool_calls"}`} {
+				_, _ = w.Write([]byte("data: " + l + "\n\n"))
+			}
+		}))
+		defer srv.Close()
+		hc, _ := model.NewHTTPClient(5*time.Second, "")
+		p, _ := New(Config{Name: "w", Endpoint: srv.URL, APIKey: "k", HTTP: hc})
+		return p.Complete(context.Background(), model.Request{Model: "m", Messages: []agui.Message{{ID: "u1", Role: "user", Content: "x"}}}, nil)
+	}
+	for _, ok := range []string{"", "   ", "\n\t", `{}`, ` { "a" : 1 } `, "{\"a\":1}\n"} {
+		resp, err := ask(ok)
+		if err != nil || len(resp.Message.ToolCalls) != 1 {
+			t.Errorf("%q: %v", ok, err)
+			continue
+		}
+		if strings.TrimSpace(ok) == "" && resp.Message.ToolCalls[0].Function.Arguments != "{}" {
+			t.Errorf("%q: %q", ok, resp.Message.ToolCalls[0].Function.Arguments)
+		}
+	}
+	for _, bad := range []string{`[1]`, `"text"`, `7`, `null`, `true`, `{"a":1} {"a":2}`, `{"a":`, `not json`, `{"a":1} extra`} {
+		if _, err := ask(bad); err == nil {
+			t.Errorf("%q was accepted", bad)
+		}
+	}
+}

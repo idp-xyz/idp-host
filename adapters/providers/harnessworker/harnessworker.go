@@ -189,10 +189,11 @@ func (p *Provider) Complete(ctx context.Context, req model.Request, onDelta func
 				return nil, &model.Error{Code: "decode"}
 			}
 			args := ev.Arguments
-			if args == "" {
-				args = "{}"
+			if strings.TrimSpace(args) == "" {
+				args = "{}" // white space alone is the empty object (as the OpenAI-compatible adapter reads it)
 			}
-			if !json.Valid([]byte(args)) {
+			// D238: one JSON object and nothing after it; the HOST judges the text of it later, and reads it by the same rule
+			if !json.Valid([]byte(args)) || !strings.HasPrefix(strings.TrimSpace(args), "{") {
 				return nil, &model.Error{Code: "decode"}
 			}
 			out.Message.ToolCalls = append(out.Message.ToolCalls, agui.ToolCall{ID: ev.ID, Type: "function", Function: agui.FunctionCall{Name: ev.Name, Arguments: args}})

@@ -19,7 +19,9 @@ import (
 type Store interface {
 	Claim(ctx context.Context, workerID string, lease time.Duration) (*run.Claim, error)
 	Heartbeat(ctx context.Context, c *run.Claim, lease time.Duration) error
-	ExpireConfirmations(ctx context.Context) (int, error)
+	// Sweep ends the runs that are past their deadline at rest and expires the confirmations that are past theirs (D245); it is called by the worker's
+	// sweeper, not by a worker that serves runs.
+	Sweep(ctx context.Context) (run.SweepResult, error)
 }
 
 // Runner drives one claimed run's turn; the harness is the one in production.
@@ -40,6 +42,8 @@ type Worker struct {
 	Concurrency int
 	Lease       time.Duration
 	Poll        time.Duration
+	// SweepEvery is how often the sweeper runs (default 5 s).
+	SweepEvery time.Duration
 	// StopGrace is how long the runs in progress may go on after Run's context ends (D47): the worker stops claiming at
 	// once, and the harness's calls, a tool call among them, are let finish so that a stop does not interrupt them; after
 	// StopGrace they are cut short, and whoever resumes the run handles a call still EXECUTING as D47 says. It must be
@@ -92,27 +96,45 @@ func (w *Worker) Run(ctx context.Context) {
 		cancelHard()
 	}()
 	var wg sync.WaitGroup
+	if w.SweepEvery == 0 {
+		w.SweepEvery = 5 * time.Second
+	}
+	// D246: one sweeper for the process, in a goroutine of its own: a worker that serves a run for as long as its deadline does not stop it
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		w.sweepLoop(ctx)
+	}()
 	for i := 0; i < w.Concurrency; i++ {
 		wg.Add(1)
-		go func(n int) {
+		go func() {
 			defer wg.Done()
-			w.loop(ctx, hard, n == 0)
-		}(i)
+			w.loop(ctx, hard)
+		}()
 	}
 	wg.Wait()
 }
 
-func (w *Worker) loop(ctx, hard context.Context, sweeper bool) {
-	lastSweep := time.Time{}
+// sweepLoop ends the runs that are past their deadline at rest, expires the confirmations that are past theirs and says so (D245): once at the start
+// and then every SweepEvery, whatever the workers are doing. A pass that fails is logged and made again at the next time.
+func (w *Worker) sweepLoop(ctx context.Context) {
 	for ctx.Err() == nil {
-		if sweeper && time.Since(lastSweep) > 5*time.Second {
-			if n, err := w.Store.ExpireConfirmations(ctx); err != nil && ctx.Err() == nil {
-				w.Log.Warn("confirmation sweep failed", "error", err)
-			} else if n > 0 {
-				w.Log.Info("expired confirmations requeued runs", "runs", n)
-			}
-			lastSweep = time.Now()
+		res, err := w.Store.Sweep(ctx)
+		switch {
+		case err != nil && ctx.Err() == nil:
+			w.Log.Warn("sweep failed", "error", err)
+		case res.Ended+res.Requeued+res.Failed+res.Repaired > 0:
+			w.Log.Info("sweep", "ended", res.Ended, "requeued", res.Requeued, "repaired", res.Repaired, "failed", res.Failed)
 		}
+		for _, e := range res.Errors {
+			w.Log.Warn("sweep: a run could not be dealt with", "error", e)
+		}
+		sleep(ctx, w.SweepEvery)
+	}
+}
+
+func (w *Worker) loop(ctx, hard context.Context) {
+	for ctx.Err() == nil {
 		c, err := w.Store.Claim(ctx, w.ID, w.Lease)
 		if err != nil {
 			if ctx.Err() == nil {

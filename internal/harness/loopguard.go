@@ -542,11 +542,9 @@ func (t *turn) memberTextRefusal(tc run.ToolCall) string {
 	var texts []string
 	allStrings(args, &texts)
 	for _, text := range texts {
-		for _, form := range append([]string{text}, renderedForms(text)...) {
-			if t.output.Check(form) != "" {
-				t.guardMetric("member_text", "blocked")
-				return refusalMemberText
-			}
+		if t.textHit(text) { // as written, in NFKC form and rendered (D28, D161, D236)
+			t.guardMetric("member_text", "blocked")
+			return refusalMemberText
 		}
 	}
 	return ""

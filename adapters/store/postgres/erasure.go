@@ -539,8 +539,7 @@ func (e *Eraser) barrier(ctx context.Context, tx pgx.Tx, tenant string, sc scope
 			failure_code = CASE WHEN status IN `+terminalStatuses+` THEN failure_code ELSE 'ERASED' END,
 			failure_message = NULL, finished_at = coalesce(finished_at, $3),
 			fencing_epoch = fencing_epoch + 1, lease_owner = NULL, lease_until = NULL, cancel_requested = false,
-			credential = NULL, credential_expires_at = NULL, credential_refresh = NULL, credential_ref = NULL, credential_renewing_until = NULL, credential_renew_token = NULL,
-			cmi_credential = NULL, cmi_credential_ref = NULL, cmi_renewing_until = NULL, cmi_renew_token = NULL, file_tickets = NULL,
+			wait_until = NULL, `+purgeSealed+`,
 			input = NULL, idempotency_key = NULL, request_sha256 = NULL, request_raw_sha256 = NULL, trace_id = NULL, traceparent = NULL, execution_ref = NULL, context_package_id = NULL,
 			owner = CASE WHEN $4 THEN $5 ELSE owner END,
 			erased_at = $3, erased_kind = $6, erased_by = $7

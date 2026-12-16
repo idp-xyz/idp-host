@@ -16,6 +16,7 @@ import (
 type claimsOnce struct {
 	handed atomic.Bool
 	asked  atomic.Int32
+	sweeps atomic.Int32
 }
 
 func (s *claimsOnce) Claim(context.Context, string, time.Duration) (*run.Claim, error) {
@@ -26,7 +27,10 @@ func (s *claimsOnce) Claim(context.Context, string, time.Duration) (*run.Claim, 
 	return nil, nil
 }
 func (s *claimsOnce) Heartbeat(context.Context, *run.Claim, time.Duration) error { return nil }
-func (s *claimsOnce) ExpireConfirmations(context.Context) (int, error)           { return 0, nil }
+func (s *claimsOnce) Sweep(context.Context) (run.SweepResult, error) {
+	s.sweeps.Add(1)
+	return run.SweepResult{}, nil
+}
 
 // slowRun is a run turn that works until `finish` is closed, noting whether its context was cut short first.
 type slowRun struct {
@@ -202,4 +206,64 @@ func TestAPanicInARunFailsThatRunAndNotTheProcess(t *testing.T) {
 	if !strings.Contains(logs.String(), "boom") || !strings.Contains(logs.String(), "goroutine") {
 		t.Errorf("no stack in the log: %s", logs.String())
 	}
+}
+
+// D246: the sweep of the runs that wait has a goroutine of its own: while every worker is busy with a run (one that goes on for as long as its deadline),
+// the sweep goes on, and a process has one sweeper whatever its concurrency.
+func TestTheSweepRunsWhileEveryWorkerIsBusy(t *testing.T) {
+	st, r := &claimsOnce{}, newSlowRun()
+	w := &Worker{ID: "w", Store: st, Harness: r, Concurrency: 1, Lease: time.Minute, Poll: 5 * time.Millisecond, SweepEvery: 10 * time.Millisecond, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); w.Run(ctx) }()
+	<-r.started // the only worker is serving the run, and is for the rest of the test
+	before := st.sweeps.Load()
+	deadline := time.After(3 * time.Second)
+	for st.sweeps.Load() < before+3 {
+		select {
+		case <-deadline:
+			t.Fatalf("the sweep stopped while the worker was busy: %d sweeps", st.sweeps.Load())
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	close(r.finish)
+	cancel()
+	<-done
+}
+
+func TestAProcessHasOneSweeperWhateverItsConcurrency(t *testing.T) {
+	st := &claimsOnce{}
+	w := &Worker{ID: "w", Store: st, Harness: newSlowRun(), Concurrency: 4, Lease: time.Minute, Poll: time.Hour, SweepEvery: 50 * time.Millisecond, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	ctx, cancel := context.WithTimeout(context.Background(), 520*time.Millisecond)
+	defer cancel()
+	w.Run(ctx)
+	// a pass at the start and one every 50 ms: about ten, not forty
+	if n := st.sweeps.Load(); n < 5 || n > 14 {
+		t.Fatalf("%d sweeps in 520 ms at one every 50 ms", n)
+	}
+}
+
+// a sweep that fails is logged and tried again; it never ends the worker
+func TestAFailingSweepIsTriedAgain(t *testing.T) {
+	st := &failingSweep{}
+	w := &Worker{ID: "w", Store: st, Harness: newSlowRun(), Concurrency: 1, Lease: time.Minute, Poll: time.Hour, SweepEvery: 10 * time.Millisecond, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	w.Run(ctx)
+	if st.sweeps.Load() < 5 {
+		t.Fatalf("%d sweeps", st.sweeps.Load())
+	}
+}
+
+type failingSweep struct {
+	claimsOnce
+	sweeps atomic.Int32
+}
+
+func (s *failingSweep) Claim(context.Context, string, time.Duration) (*run.Claim, error) {
+	return nil, nil
+}
+func (s *failingSweep) Sweep(context.Context) (run.SweepResult, error) {
+	s.sweeps.Add(1)
+	return run.SweepResult{}, context.DeadlineExceeded
 }

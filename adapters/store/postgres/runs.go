@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -53,6 +54,32 @@ const runCols = `tenant_id::text, id, thread_id, agent_id::text, release_id::tex
 
 // activeStatuses are the statuses of a run that holds its thread and a place in the tenant's concurrency.
 const activeStatuses = `('QUEUED', 'RUNNING', 'AWAITING_INPUT', 'AWAITING_SUBAGENT')`
+
+// purgeSealed is the clause that clears everything a run holds sealed: the gateway credential and its refresh token, the reference to another run's
+// credential and the renewal lease on it, the same for the member's CMI credential, and the file tickets (D247). It is one fragment, used by every
+// path that ends a run (Finish, cancelResting, the sweeper, the erasure) and put in the same UPDATE that sets the end state: a constraint that says an
+// ended run holds none of them is checked per statement.
+const purgeSealed = `credential = NULL, credential_expires_at = NULL, credential_refresh = NULL, credential_ref = NULL, credential_renewing_until = NULL, credential_renew_token = NULL,
+	cmi_credential = NULL, cmi_credential_ref = NULL, cmi_renewing_until = NULL, cmi_renew_token = NULL, file_tickets = NULL`
+
+// SetTestHook sets a function the store calls at a few points of its transactions, with the point and the run: "sweep:locked" (the sweeper holds the
+// run's row), "finish:locked" and "decide:locked" (Finish and the owner's decision hold it). A test blocks in it to make a race happen in the order it
+// wants, or returns an error (a deadlock, say) to see what the caller does with it. nil is no hook, which is how production runs.
+func (s *Store) SetTestHook(fn func(point, runID string) error) {
+	s.hookMu.Lock()
+	s.testHook = fn
+	s.hookMu.Unlock()
+}
+
+func (s *Store) hook(point, runID string) error {
+	s.hookMu.Lock()
+	fn := s.testHook
+	s.hookMu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	return fn(point, runID)
+}
 
 func scanRun(row pgx.Row) (*run.Run, error) {
 	var r run.Run
@@ -528,6 +555,9 @@ func (s *Store) DecideToolCall(ctx context.Context, tenant, owner, runID, callID
 		if r.Status != run.StatusAwaitingInput {
 			return fail("CONFLICT", "run is %s, not awaiting input", r.Status)
 		}
+		if err := s.hook("decide:locked", runID); err != nil {
+			return err
+		}
 		c, err := scanCall(tx.QueryRow(ctx, `SELECT `+callCols+` FROM tool_calls WHERE run_id = $1 AND id = $2 FOR UPDATE`, runID, callID))
 		if err != nil {
 			return err
@@ -552,7 +582,7 @@ func (s *Store) DecideToolCall(ctx context.Context, tenant, owner, runID, callID
 			return err
 		}
 		if pending == 0 {
-			if _, err := tx.Exec(ctx, `UPDATE runs SET status = 'QUEUED' WHERE id = $1`, runID); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE runs SET status = 'QUEUED', wait_until = NULL WHERE id = $1`, runID); err != nil {
 				return err
 			}
 			events = append(events, agui.RunStarted(r.ThreadID, runID))
@@ -609,17 +639,29 @@ func (s *Store) CancelRun(ctx context.Context, tenant, owner, runID string) (*ru
 // cancelResting cancels a run that no worker holds, cascades to its active sub-agent runs (a running
 // child is asked to stop) and tells its own parent, if any, that it ended.
 func (s *Store) cancelResting(ctx context.Context, tx pgx.Tx, tenant string, r *run.Run, reason string) error {
-	if _, err := tx.Exec(ctx, `UPDATE tool_calls SET state = 'REJECTED', decided_by = $2, decided_at = now() WHERE run_id = $1 AND state = 'PENDING_CONFIRMATION'`, r.ID, "cancel"); err != nil {
+	return s.endResting(ctx, tx, tenant, r, run.StatusCanceled, "CANCELED", reason, "the parent run was canceled")
+}
+
+// endResting ends a run that no worker holds (queued, waiting for its owner or for its children) in the transaction that holds its row: its pending
+// confirmations are closed, the run gets its end state and loses every sealed column in the same statement (D247), its active sub-agent runs are ended
+// with it (a running child is asked to stop), and its own parent is told. status and code say how it ended; childReason is what the children are told.
+func (s *Store) endResting(ctx context.Context, tx pgx.Tx, tenant string, r *run.Run, status, code, message, childReason string) error {
+	decided, state := "cancel", "REJECTED"
+	if code == run.FailTimeout {
+		decided, state = "sweep", "EXPIRED"
+	}
+	if _, err := tx.Exec(ctx, `UPDATE tool_calls SET state = $3, decided_by = $2, decided_at = now() WHERE run_id = $1 AND state = 'PENDING_CONFIRMATION'`, r.ID, decided, state); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE runs SET status = 'CANCELED', failure_code = 'CANCELED', failure_message = $2, finished_at = now(), lease_owner = NULL, lease_until = NULL, credential = NULL, credential_refresh = NULL, credential_ref = NULL, cmi_credential = NULL, cmi_credential_ref = NULL, file_tickets = NULL WHERE id = $1`, r.ID, reason); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE runs SET status = $3, failure_code = $4, failure_message = $2, finished_at = now(), fencing_epoch = fencing_epoch + 1,
+		lease_owner = NULL, lease_until = NULL, wait_until = NULL, `+purgeSealed+` WHERE id = $1`, r.ID, message, status, code); err != nil {
 		return err
 	}
-	if err := appendEvents(ctx, tx, tenant, r.ID, []agui.Event{agui.RunError(reason, "CANCELED")}); err != nil {
+	if err := appendEvents(ctx, tx, tenant, r.ID, []agui.Event{agui.RunError(message, code)}); err != nil {
 		return err
 	}
 	if r.Purpose == run.PurposeEvaluation {
-		if err := evaluationRunEnded(ctx, tx, r, run.StatusCanceled, "CANCELED"); err != nil {
+		if err := evaluationRunEnded(ctx, tx, r, status, code); err != nil {
 			return err
 		}
 	}
@@ -638,7 +680,7 @@ func (s *Store) cancelResting(ctx context.Context, tx pgx.Tx, tenant string, r *
 	}
 	rows.Close()
 	for _, c := range children {
-		if c.Status == run.StatusRunning {
+		if c.Status == run.StatusRunning && c.LeaseUntil.After(s.now()) {
 			if !c.CancelRequested {
 				if _, err := tx.Exec(ctx, `UPDATE runs SET cancel_requested = true WHERE id = $1`, c.ID); err != nil {
 					return err
@@ -649,11 +691,11 @@ func (s *Store) cancelResting(ctx context.Context, tx pgx.Tx, tenant string, r *
 			}
 			continue
 		}
-		if err := s.cancelResting(ctx, tx, tenant, c, "the parent run was canceled"); err != nil {
+		if err := s.endResting(ctx, tx, tenant, c, run.StatusCanceled, "CANCELED", childReason, childReason); err != nil {
 			return err
 		}
 	}
-	return childEnded(ctx, tx, tenant, r, run.StatusCanceled, "CANCELED")
+	return childEnded(ctx, tx, tenant, r, status, code)
 }
 
 // childEnded is called in the transaction that ends a run with a parent: it tells the parent's event
@@ -699,7 +741,7 @@ func (s *Store) Claim(ctx context.Context, workerID string, lease time.Duration)
 			WHERE status = 'QUEUED' OR (status = 'RUNNING' AND lease_until <= now())
 			ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED)
 			UPDATE runs r SET status = 'RUNNING', fencing_epoch = r.fencing_epoch + 1, lease_owner = $1, lease_until = now() + $2::interval,
-			  started_at = coalesce(r.started_at, now())
+			  started_at = coalesce(r.started_at, now()), wait_until = NULL
 			FROM cand WHERE r.tenant_id = cand.tenant_id AND r.id = cand.id
 			RETURNING r.tenant_id::text, r.id, r.fencing_epoch`, workerID, lease.String()).Scan(&tenant, &id, &epoch)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1109,6 +1151,11 @@ func (s *Store) Release(ctx context.Context, c *run.Claim) error {
 // Finish ends the worker's turn: a terminal status, or AWAITING_INPUT. The lease is released and
 // the final events are appended in the same transaction.
 func (s *Store) Finish(ctx context.Context, c *run.Claim, status, failureCode, failureMessage string, events []agui.Event) error {
+	// D249: a transaction the database ends to resolve a deadlock (the sweeper holds a row this one wants while it wants one the sweeper has) is made again
+	return withDeadlockRetry(func() error { return s.finish(ctx, c, status, failureCode, failureMessage, events) })
+}
+
+func (s *Store) finish(ctx context.Context, c *run.Claim, status, failureCode, failureMessage string, events []agui.Event) error {
 	return s.InTenant(ctx, c.TenantID, func(tx pgx.Tx) error {
 		// a sub-agent run's parent is locked first, as a cancel of the parent locks it before its children (childEnded takes it later
 		// anyway); the parent id never changes, so reading it unlocked is safe
@@ -1120,6 +1167,9 @@ func (s *Store) Finish(ctx context.Context, c *run.Claim, status, failureCode, f
 		}
 		r, err := s.owned(ctx, tx, c)
 		if err != nil {
+			return err
+		}
+		if err := s.hook("finish:locked", c.RunID); err != nil {
 			return err
 		}
 		if status == run.StatusAwaitingSubagent {
@@ -1140,14 +1190,16 @@ func (s *Store) Finish(ctx context.Context, c *run.Claim, status, failureCode, f
 			msg = failureMessage
 		}
 		finished := run.Terminal(status)
-		if _, err := tx.Exec(ctx, `UPDATE runs SET status = $2, failure_code = $3, failure_message = $4, lease_owner = NULL, lease_until = NULL,
-			finished_at = CASE WHEN $5 THEN now() ELSE finished_at END WHERE id = $1`, c.RunID, status, code, msg, finished); err != nil {
-			return err
-		}
+		// one statement sets the end state, the wait_until of a run that waits for a decision (the earliest expiry of its pending confirmations, D245) and, when
+		// the run ends, clears every sealed column (D247): the constraint that no ended run holds one is checked per statement
+		set := `status = $2, failure_code = $3, failure_message = $4, lease_owner = NULL, lease_until = NULL,
+			finished_at = CASE WHEN $5 THEN now() ELSE finished_at END,
+			wait_until = CASE WHEN $2 = 'AWAITING_INPUT' THEN (SELECT min(confirmation_expires_at) FROM tool_calls WHERE run_id = $1 AND state = 'PENDING_CONFIRMATION') END`
 		if finished {
-			if _, err := tx.Exec(ctx, `UPDATE runs SET credential = NULL, credential_refresh = NULL, credential_ref = NULL, cmi_credential = NULL, cmi_credential_ref = NULL, file_tickets = NULL WHERE id = $1`, c.RunID); err != nil {
-				return err
-			}
+			set += ", " + purgeSealed
+		}
+		if _, err := tx.Exec(ctx, `UPDATE runs SET `+set+` WHERE id = $1`, c.RunID, status, code, msg, finished); err != nil {
+			return err
 		}
 		if err := appendEvents(ctx, tx, c.TenantID, c.RunID, events); err != nil {
 			return err
@@ -1272,6 +1324,9 @@ func (s *Store) CreateChildRun(ctx context.Context, c *run.Claim, in run.ChildRu
 			}
 			inputRaw, _ := json.Marshal(input)
 			deadline := s.now().Add(time.Duration(doc.Definition.Limits.RunTimeoutSeconds) * time.Second)
+			if !parent.DeadlineAt.IsZero() && parent.DeadlineAt.Before(deadline) {
+				deadline = parent.DeadlineAt // D248: a child never outlives its parent: its credential is the parent's too
+			}
 			var trace, execRef, traceparent any
 			if parent.TraceID != "" {
 				trace = parent.TraceID
@@ -1492,62 +1547,173 @@ func (s *Store) FileTickets(ctx context.Context, c *run.Claim) (*run.FileTickets
 	return out, err
 }
 
-// ExpireConfirmations turns pending confirmations past their expiry into EXPIRED and queues the
-// runs that no longer wait; it returns how many runs were queued.
+// ExpireConfirmations is what the sweeper did before there was one of its own: a pass of Sweep, reported as the number of runs it dealt with.
 func (s *Store) ExpireConfirmations(ctx context.Context) (int, error) {
+	res, err := s.Sweep(ctx)
+	return res.Ended + res.Requeued, err
+}
+
+// sweepBatch is how many runs one pass looks at of each kind.
+const sweepBatch = 200
+
+// Sweep is one pass of the sweeper (D245, D246): it ends the runs at rest that are past their deadline and expires the confirmations that are past
+// theirs. The runs it looks at are chosen by what is due, not by age: the waiting runs whose wait_until has come (NULL is due now: a run that waited
+// before the column existed), and the runs that are not over whose deadline has come, the oldest due first, so that two hundred runs that wait for
+// a long time do not hide one that is due. Each run is dealt with in a transaction of its own (a deadlock the database ends is made again, and any
+// other failure is counted and passed over: the next run is not kept waiting by it).
+func (s *Store) Sweep(ctx context.Context) (run.SweepResult, error) {
 	type ref struct{ tenant, id string }
-	var waiting []ref
+	var due []ref
+	var res run.SweepResult
 	err := s.inWorker(ctx, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT tenant_id::text, id FROM runs WHERE status = 'AWAITING_INPUT' ORDER BY created_at LIMIT 200`)
+		now := s.now()
+		rows, err := tx.Query(ctx, `
+			(SELECT tenant_id::text, id, coalesce(wait_until, 'epoch'::timestamptz) AS due FROM runs
+				WHERE status = 'AWAITING_INPUT' AND (wait_until IS NULL OR wait_until <= $1) ORDER BY 3 LIMIT `+fmt.Sprint(sweepBatch)+`)
+			UNION
+			(SELECT tenant_id::text, id, deadline_at FROM runs
+				WHERE deadline_at <= $1 AND (status IN ('QUEUED', 'AWAITING_INPUT', 'AWAITING_SUBAGENT') OR (status = 'RUNNING' AND lease_until <= $1)) ORDER BY 3 LIMIT `+fmt.Sprint(sweepBatch)+`)
+			ORDER BY 3`, now)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
+		seen := map[string]bool{}
 		for rows.Next() {
 			var r ref
-			if err := rows.Scan(&r.tenant, &r.id); err != nil {
+			var d time.Time
+			if err := rows.Scan(&r.tenant, &r.id, &d); err != nil {
 				return err
 			}
-			waiting = append(waiting, r)
+			if !seen[r.id] {
+				seen[r.id] = true
+				due = append(due, r)
+			}
 		}
 		return rows.Err()
 	})
 	if err != nil {
-		return 0, err
+		return res, err
 	}
-	n := 0
-	for _, w := range waiting {
-		err := s.InTenant(ctx, w.tenant, func(tx pgx.Tx) error {
-			r, err := scanRun(tx.QueryRow(ctx, `SELECT `+runCols+` FROM runs WHERE id = $1 FOR UPDATE`, w.id))
-			if se := new(Error); errors.As(err, &se) && se.Code == "NOT_FOUND" {
-				return nil // erased since it was listed (H6)
-			}
-			if err != nil || r.Status != run.StatusAwaitingInput {
-				return err
-			}
-			tag, err := tx.Exec(ctx, `UPDATE tool_calls SET state = 'EXPIRED', decided_at = now() WHERE run_id = $1 AND state = 'PENDING_CONFIRMATION' AND confirmation_expires_at <= $2`, w.id, s.now())
-			if err != nil || tag.RowsAffected() == 0 {
-				return err
-			}
-			var pending int
-			if err := tx.QueryRow(ctx, `SELECT count(*) FROM tool_calls WHERE run_id = $1 AND state = 'PENDING_CONFIRMATION'`, w.id).Scan(&pending); err != nil {
-				return err
-			}
-			events := []agui.Event{agui.Custom(agui.CustomConfirmationDecided, map[string]any{"decision": "expired", "expired": tag.RowsAffected()})}
-			if pending == 0 {
-				if _, err := tx.Exec(ctx, `UPDATE runs SET status = 'QUEUED' WHERE id = $1`, w.id); err != nil {
-					return err
-				}
-				events = append(events, agui.RunStarted(r.ThreadID, w.id))
-				n++
-			}
-			return appendEvents(ctx, tx, w.tenant, w.id, events)
+	for _, d := range due {
+		if ctx.Err() != nil {
+			return res, ctx.Err()
+		}
+		var outcome string
+		err := withDeadlockRetry(func() error {
+			return s.InTenant(ctx, d.tenant, func(tx pgx.Tx) (e error) { outcome, e = s.sweepOne(ctx, tx, d.tenant, d.id); return e })
 		})
-		if err != nil {
-			return n, err
+		switch {
+		case err != nil:
+			res.Failed++
+			if len(res.Errors) < 20 {
+				res.Errors = append(res.Errors, "run "+d.id+": "+err.Error())
+			}
+		case outcome == "ended":
+			res.Ended++
+		case outcome == "requeued":
+			res.Requeued++
+		case outcome == "repaired":
+			res.Repaired++
+		default:
+			res.Skipped++
 		}
 	}
-	return n, nil
+	return res, nil
+}
+
+// sweepOne deals with one run in the transaction that holds its row. Everything it decides is decided again here, under the lock: the status, the
+// deadline and the lease are read after it is taken, so that a decision that was made, a claim that was taken or a run that ended between the
+// selection and this moment are seen. A sub-agent run's parent is locked first, as Finish and the cancel lock it.
+func (s *Store) sweepOne(ctx context.Context, tx pgx.Tx, tenant, id string) (string, error) {
+	var parent *string
+	if err := tx.QueryRow(ctx, `SELECT parent_run_id FROM runs WHERE id = $1`, id).Scan(&parent); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "skipped", nil // erased since it was listed (H6)
+		}
+		return "", err
+	}
+	if parent != nil && *parent != "" {
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM runs WHERE id = $1 FOR UPDATE`, *parent); err != nil {
+			return "", err
+		}
+	}
+	r, err := scanRun(tx.QueryRow(ctx, `SELECT `+runCols+` FROM runs WHERE id = $1 FOR UPDATE`, id))
+	if se := new(Error); errors.As(err, &se) && se.Code == "NOT_FOUND" {
+		return "skipped", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if err := s.hook("sweep:locked", id); err != nil {
+		return "", err
+	}
+	now := s.now()
+	late := run.Overdue(r.DeadlineAt, now)
+	switch r.Status {
+	case run.StatusRunning:
+		if r.LeaseUntil.After(now) || !late {
+			return "skipped", nil // a worker holds it (its turn fails it at its deadline), or it is not due and will be claimed
+		}
+	case run.StatusQueued, run.StatusAwaitingSubagent:
+		if !late {
+			return "skipped", nil
+		}
+	case run.StatusAwaitingInput:
+		if !late {
+			return s.sweepConfirmations(ctx, tx, tenant, r, now)
+		}
+	default:
+		return "skipped", nil // over, or not a run at rest
+	}
+	// D248: at rest and past its deadline: ended here, in this transaction, with the credentials cleared and without a worker having to take it
+	if err := appendEvents(ctx, tx, tenant, id, []agui.Event{agui.Custom("idp.host/run.swept", map[string]any{"reason": "deadline", "was": r.Status})}); err != nil {
+		return "", err
+	}
+	if err := s.endResting(ctx, tx, tenant, r, run.StatusFailed, run.FailTimeout, "the run exceeded its time limit", "the parent run exceeded its time limit"); err != nil {
+		return "", err
+	}
+	return "ended", nil
+}
+
+// sweepConfirmations is D35 for a run that waits within its time: a confirmation past its expiry is expired (the run is not over: the model is told
+// the call was not decided), the run goes on when none is left, and otherwise it waits for the earliest of the rest.
+func (s *Store) sweepConfirmations(ctx context.Context, tx pgx.Tx, tenant string, r *run.Run, now time.Time) (string, error) {
+	var wait *time.Time
+	if err := tx.QueryRow(ctx, `SELECT wait_until FROM runs WHERE id = $1`, r.ID).Scan(&wait); err != nil {
+		return "", err
+	}
+	tag, err := tx.Exec(ctx, `UPDATE tool_calls SET state = 'EXPIRED', decided_at = now() WHERE run_id = $1 AND state = 'PENDING_CONFIRMATION' AND confirmation_expires_at <= $2`, r.ID, now)
+	if err != nil {
+		return "", err
+	}
+	var pending int
+	var next *time.Time
+	if err := tx.QueryRow(ctx, `SELECT count(*), min(confirmation_expires_at) FROM tool_calls WHERE run_id = $1 AND state = 'PENDING_CONFIRMATION'`, r.ID).Scan(&pending, &next); err != nil {
+		return "", err
+	}
+	var events []agui.Event
+	if tag.RowsAffected() > 0 {
+		events = append(events, agui.Custom(agui.CustomConfirmationDecided, map[string]any{"decision": "expired", "expired": tag.RowsAffected()}))
+	}
+	if pending == 0 { // nothing is left to wait for (what expired, or a run that waited for nothing): the run goes on
+		if _, err := tx.Exec(ctx, `UPDATE runs SET status = 'QUEUED', wait_until = NULL WHERE id = $1`, r.ID); err != nil {
+			return "", err
+		}
+		events = append(events, agui.RunStarted(r.ThreadID, r.ID))
+		return "requeued", appendEvents(ctx, tx, tenant, r.ID, events)
+	}
+	outcome := "skipped"
+	if wait == nil || !wait.Equal(*next) {
+		if _, err := tx.Exec(ctx, `UPDATE runs SET wait_until = $2 WHERE id = $1`, r.ID, *next); err != nil {
+			return "", err
+		}
+		outcome = "repaired"
+	}
+	if len(events) > 0 {
+		return outcome, appendEvents(ctx, tx, tenant, r.ID, events)
+	}
+	return outcome, nil
 }
 
 // contextItems is how many context entries the CMI contributed at the tail of the context, read from the resolved event:

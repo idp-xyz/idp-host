@@ -86,6 +86,16 @@ func scratchDB(t *testing.T) (ownerURL, serviceURL string) {
 	if merr != nil {
 		t.Fatal(merr)
 	}
+	// D250: the constraint of a later migration is on in every scratch database, so that every test of this release proves that the code clears the sealed
+	// columns of a run that ends
+	if oc, err := pgx.Connect(ctx, ownerURL); err != nil {
+		t.Fatal(err)
+	} else {
+		if _, err := oc.Exec(ctx, terminalCheck); err != nil {
+			t.Fatal(err)
+		}
+		oc.Close(ctx)
+	}
 	// the login roles are the cluster's, not the database's: one of its own per scratch database, so that test processes can run side by side
 	svc := roleOf(ownerURL, "svc")
 	if err := postgres.EnsureLogin(ctx, ownerURL, svc, "it-service-password"); err != nil {
@@ -533,7 +543,8 @@ func TestHostEndToEnd(t *testing.T) {
 			t.Fatalf("%v", msgs)
 		}
 
-		// expiry
+		// expiry: the confirmation of a run lasts as long as the run (D35), so an hour on, the run is past its deadline too, and the sweeper ends it (D248) with its
+		// pending call expired and its credentials cleared; a confirmation that expires inside the run's time is TestAWaitingRunWithNoWaitUntilIsJudgedByItsOwnTransaction's
 		r = e.must(202, "POST", "/v1/agents/assistant/runs", "carol", runBody("thr-4", "echo more"), "Idempotency-Key", "c3")
 		e.drive()
 		e.store.Now = func() time.Time { return time.Now().Add(time.Hour) }
@@ -544,9 +555,9 @@ func TestHostEndToEnd(t *testing.T) {
 		}
 		e.drive()
 		got = e.must(200, "GET", "/v1/runs/"+r["runId"].(string), "carol", nil)
-		msgs = e.must(200, "GET", "/v1/threads/thr-4/messages", "carol", nil)["messages"].([]any)
-		if got["status"] != run.StatusCompleted || !strings.Contains(msgs[len(msgs)-1].(map[string]any)["content"].(string), "expired") {
-			t.Fatalf("%v %v", got, msgs)
+		calls = e.must(200, "GET", "/v1/runs/"+r["runId"].(string)+"/tool-calls", "carol", nil)["toolCalls"].([]any)
+		if got["status"] != run.StatusFailed || got["failureCode"] != run.FailTimeout || len(calls) != 1 || calls[0].(map[string]any)["state"] != run.CallExpired || len(e.sealedLeft(r["runId"].(string))) != 0 {
+			t.Fatalf("%v %v", got, calls)
 		}
 	})
 

@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -45,6 +46,9 @@ type Store struct {
 	Pool *pgxpool.Pool
 	Box  *credential.Box  // encrypts run credentials; nil means runs cannot carry credentials
 	Now  func() time.Time // injectable clock (tests)
+
+	hookMu   sync.Mutex
+	testHook func(point, runID string) error // see SetTestHook
 }
 
 // Open connects as the service role and verifies that RLS applies to it.

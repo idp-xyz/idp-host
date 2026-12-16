@@ -195,6 +195,15 @@ func (t *turn) salvage() (int, error) {
 		if delivered >= salvageMaxDeliver || checked >= salvageMaxChecks || run.Overdue(t.rc.Run.DeadlineAt, t.h.Now()) {
 			break
 		}
+		exportArgs := map[string]any{
+			"workspaceId": ws,
+			"path":        p,
+			"target":      "output",
+			"name":        path.Base(p),
+		}
+		if _, allowed := t.salvageJudge(t.toolNamed("sandbox_export_file"), exportArgs); !allowed {
+			continue // D240: a file whose name fails the check is not looked at, not exported, and nothing of it is written down
+		}
 		if check, _ := salvageable(p); check != "" {
 			checked++
 			ok, res, err = t.salvageCall(t.toolNamed("sandbox_run"), map[string]any{
@@ -210,12 +219,7 @@ func (t *turn) salvage() (int, error) {
 				continue
 			}
 		}
-		ok, res, err = t.salvageCall(t.toolNamed("sandbox_export_file"), map[string]any{
-			"workspaceId": ws,
-			"path":        p,
-			"target":      "output",
-			"name":        path.Base(p),
-		})
+		ok, res, err = t.salvageCall(t.toolNamed("sandbox_export_file"), exportArgs)
 		if err != nil || !ok {
 			return delivered, err
 		}
@@ -309,7 +313,12 @@ func (t *turn) salvageCall(name string, args map[string]any) (bool, *mcpclient.C
 	if err != nil {
 		return false, nil, err
 	}
-	canon, err := canonical.Canonical(json.RawMessage(raw))
+	// D240: the salvage makes its calls through the same judgement as the model's, and what it writes is what the judgement made of them
+	judged, ok := t.salvageJudge(name, args)
+	if !ok {
+		return false, nil, nil
+	}
+	canon, err := canonical.Canonical(json.RawMessage(judged))
 	if err != nil {
 		canon = raw
 	}
@@ -329,8 +338,8 @@ func (t *turn) salvageCall(name string, args map[string]any) (bool, *mcpclient.C
 		return false, nil, err
 	}
 	t.messages = append(t.messages, msg)
-	ok, err := t.execute(tc)
-	return ok, t.lastResult, err
+	done, err := t.execute(tc)
+	return done, t.lastResult, err
 }
 
 func listedFiles(res *mcpclient.CallResult) []string {

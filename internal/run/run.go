@@ -412,3 +412,15 @@ type Claim struct {
 	WorkerID string
 	Epoch    int64
 }
+
+// SweepResult is what one pass of the sweeper did (D245): the runs it ended (past their deadline, at rest), the runs it queued again because a
+// confirmation expired inside the run's time, the runs it could not deal with (an error in the run's own transaction: it goes on to the next), and the
+// runs it left because a worker holds them.
+type SweepResult struct {
+	Ended    int
+	Requeued int
+	Repaired int // a waiting run whose wait_until was not set (a run from before the column), set from its pending calls
+	Skipped  int
+	Failed   int
+	Errors   []string // one line per run that failed, without any content of the run
+}
