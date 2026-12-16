@@ -3084,7 +3084,7 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 | 给定名字里的 ASCII 分隔符被拒 | 不拒 | TestANameRefusedForItsShapeIsNotABlockedWord |
 | `exportName` 反复应用 | 只一遍 | TestOrdinaryNames… |
 
-## 交给成员的文件，两段交付（第 2 批的 HOST 一侧，D268–D281；设计 docs/adr/delivered-files-design-v2.md，是唯一的依据；契约 1.17.0 → 1.18.0）
+## 交给成员的文件，两段交付（第 2 批的 HOST 一侧，D268–D278；设计 docs/adr/delivered-files-design-v2.md，是唯一的依据；契约 1.17.0 → 1.18.0）
 
 **以下全部为"决策人委托维护方决定"。** 沙箱一侧由另一位工程师做（idp-sandbox 分支），两边只通过 v2 的工具 Schema 和 `stagedDelivery` 的形状联系。v2 没有写明的接口细节由本节选定，并在下面逐条列出。
 
@@ -3093,7 +3093,7 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 - **D270 提供什么、不提供什么。** `planDeliveries` 在每一轮 `tools/list` 之后按配置核对：(a) 带 `idp-delivery-commit` 或 `idp-delivery-discard` 标记的工具，加上配置的提交与丢弃工具，**任何模式**都不进 `t.visible` 和工具表，发布件允许 `sandbox__*` 也一样；模型调用它们得到 `unknown_tool` 的 DENIED，不发出。(b) 两段模式（配了 `deliveries`）：有 `idp-delivery` 属性却不是"就绪服务"的暂存工具的，不提供（日志与 `idp_host_delivery_tool_dropped_total`）；自称只读（`readOnlyHint`）的暂存工具不提供，免得进并行组。(c) 一个服务"就绪"当且仅当本轮的列表里有它的提交工具与丢弃工具、且 Schema 对：提交工具恰好四个属性 `stage`（`idp-delivery-commit`）、`sha256`、`name`、`target`（`idp-delivery`），不是 `additionalProperties: true`；丢弃工具恰好一个属性 `stage`（`idp-delivery-discard`）。不就绪就不提供它的暂存工具（失败即关闭，模型的调用是 `unknown_tool`）。
 - **D271 写票据只给提交工具。** 暂存调用里 `target` 必须是字面量 `output`，`fileArguments` 对暂存工具什么也不换；两段模式里任何别的带 `idp-delivery` 的工具被拒（"this tool is not available to this run"，防御纵深：已记录并确认的老调用）；写票据只放进提交调用，参数恰好是 `{stage, sha256, name, target}`。直接模式照旧换票据。
 - **D272 逐段检查，预算 60 秒，同时两个文件。** 把 `forms.full` 按 U+001E 切开，每一段做 `Output.Check`（原文、去不显示字符、NFKC，D236）和 `Redact(StripInvisible(段))`；命中任何一个 → 拒绝（`member_text_blocked`，同 D151、D258），HOST 调丢弃；脱敏命中不改写。不做大写、连行、Markdown 渲染这些形式（v2 §2.4 第 6 项）。预算 60 秒（`Harness.CheckBudget`）从收到暂存结果算起，包括等检查位；超了 → `check_timeout`，调丢弃。每个 HOST 进程同时最多检查 2 个文件（`acquireCheck`，等待随 context 结束）。
-- **D273 `stagedDelivery` 的严格读取（接口选择，v2 没有写明的列在后面）。** `parseStaged`：不收未知字段（含 `forms` 里），对象之后不许有数据；`verdict` 在固定的九个里；`detail` 若有，形如 `[A-Za-z0-9._-]{1,64}`（v2 的例子 `docx.field.DDEAUTO` 有大写）。`verdict == ok`：`stage` 是 32 位小写十六进制、`sha256` 是 64 位、`name` 等于 HOST 传的最终名字、`mediaType`（去掉参数）等于扩展名的类型（pdf、docx、xlsx、pptx、md、txt、csv、png、jpg/jpeg 白名单）、`checked` 是 text、partial、image；非图片必须有 `forms.full`（≤ 4 MiB），图片不许有 `forms`。`verdict != ok`：不许有 `forms`，`stage` 可以没有（服务已经丢弃，没有可提交的）。形状不对 → `stage_malformed`，能取出 `stage` 的就丢弃。
+- **D273 `stagedDelivery` 的严格读取（接口选择，v2 没有写明的列在后面）。** `parseStaged`：不收未知字段（含 `forms` 里），对象之后不许有数据；`verdict` 在固定的九个里；`detail` 若有，形如 `[A-Za-z0-9._-]{1,64}`（v2 的例子 `docx.field.DDEAUTO` 有大写）。`verdict == ok`：`stage` 是 32 位小写十六进制、`sha256` 是 64 位、`name` 等于 HOST 传的最终名字、`mediaType`（去掉参数）等于扩展名的类型（pdf、docx、xlsx、pptx、md、txt、csv、png、jpg/jpeg 白名单）、`checked` 是 text、partial、image；非图片必须有 `forms.full`（≤ 4 MiB），图片不许有 `forms`。`verdict != ok`：不许有 `forms`；`stage` 可以有也可以没有，有就必须是 32 位十六进制（服务已经丢弃，用不上，HOST 不提交也不丢弃它）；`sha256` 要么是 64 位十六进制，要么不出现，空串不行（D281 改）。形状不对 → `stage_malformed`，能取出 `stage` 的就丢弃。
 - **D274 模型读到的由 HOST 写，只有固定的词。** `fileRefusalTexts` 按原因给出固定的文字，不带文件里的字、不带名字、不带服务自己的文字、不带暂存号：active_content、unreadable、encrypted、not_allowed、too_large、check_oom、check_timeout、check_failed、member_text_blocked（就是 `refusalMemberText`）、stage_gone、busy、capacity、rate_limited、stage_malformed、stage_mismatch、no_delivery、commit_refused、commit_failed、delivery_unknown。成功是 `delivered NAME (N bytes) to the member`。每个失败写事件 `idp.host/file.withheld {toolCallId, reason}`（不带名字和文字）与 `idp_host_file_withheld_total{reason}`。工具消息的信号：暂时性的（check_timeout、check_failed、stage_gone、busy、capacity、rate_limited）是 `transient:<reason>`，其余是 `host:file_refused:<reason>`；loop guard 因此照旧数（B1 拒绝按失败键，暂时性的连续 8 次撤下）。提交的错误：工具的 `errorCode` 在表里的用表里的，不在表里的是 `commit_failed`（服务自己的文字不进模型）；网关拒绝提交（RPC 或 HTTP 错误，不是暂时性的）→ `commit_refused`，并把这个服务的暂存工具在本轮撤下；暂时性的传输错误、超时 → `delivery_unknown`（可能已经交出，不重试）；凭据失效按 D38 结束运行。
 - **D275 数的是提交结果。** 提交成功时 `callOutcome.res` 是 HOST 拼的结果，带提交返回的 `deliveredFile`；于是 `exportSucceeded`、`delivered()`、`stepLimitMessage` 数的是提交成功的文件。`file.delivered` 事件加可选的 `checked`。提交结果的 `sha256`、`size`、`name` 与暂存不同：文件已交出，事件照实记（用提交返回的值），另记 ERROR 日志与 `idp_host_delivery_mismatch_total`。**已处理**：`sandboxState` 和 `undelivered` 把信号是 `host:file_refused:*` 的 `sandbox_export_file` 调用算"已处理"（B1、B2 拒绝的文件，收尾不再催、兜底不再试）；`transient:*` 的不算（check_timeout、stage_gone、capacity、busy 兜底还会试）。兜底交付遇到被两段拒绝的文件接着试下一个，不是整个兜底停下（`turn.stageWithheld`）。D41 的兜底走同一个 `execute`，所以走同一个流程。
 - **D276 契约 `idp.telos.host` 1.18.0。** 只有向后兼容的新增：`$defs/StagedDelivery`（含 `forms.full` 与边界规则；`run.StagedDelivery` 是它的 Go 形状，examples 里有 ok 文字、ok 图片、被拒各一个，都由 Go 值生成并过 schema）；工具输入 format 的登记写在契约的描述里：`idp-delivery-commit`、`idp-delivery-discard`，以及第 1 批引入而一直没登记的 `idp-file-name`、`idp-pdf-name`；事件 `idp.host/file.withheld`；`file.delivered` 的可选 `checked`；配置行 `gateways[].deliveries` 与 `toolTimeoutSeconds`（不属于 schema）。OpenAPI 的 `idp.host/delivery` 说明同步。idp-contracts 里的平台副本以后做。
@@ -3101,7 +3101,7 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 - **D278 误拒检查。** `TestTheFormsOfOrdinaryFilesAreNeverRefused` 用邮箱、电话、卡号脱敏全开加禁用模式 `\d{17}[\dXx]` 逐段跑；用手工按 v2 语料清单搭的形式（报告、表格、幻灯片、带数字表格的 PDF、目录、页眉页脚），以及沙箱的语料库生成器写出的 `internal/harness/testdata/corpus_forms.json`（格式 `{"forms":[{"name":"…","full":"…"}]}`，沙箱一侧提供；没有这个文件时测试只跑手搭的）。零误拒是验收条件。基准：4 MiB、20 条 `(?i)` 模式、三种脱敏，本机 2.4 秒（v2 的目标是 2 秒；时间几乎都在 Go 的 regexp 里；测试的上限放在 5 秒，`BenchmarkCheckFourMiBAgainstTwentyPatterns` 记下数字）。
 
 **v2 没有写明、本节选定的接口细节：**
-1. 被拒的暂存（verdict 不是 ok）：`stage` 可以没有，`forms` 一定没有，`name`、`sha256`、`size`、`mediaType` 可以有；结果的 `isError` 是 true 或 false 都接受，只要有 `stagedDelivery`。有 `isError: true` 而没有 `stagedDelivery` 的，按今天的失败处理（工具自己的文字给模型）；没有 `isError` 也没有 `stagedDelivery` 的是 `stage_malformed`。
+1. 被拒的暂存（verdict 不是 ok）：`stage` 可以有（有就是 32 位十六进制）也可以没有，`forms` 一定没有，`name`、`sha256`、`size`、`mediaType` 可以有；结果的 `isError` 是 true 或 false 都接受，只要有 `stagedDelivery`。有 `isError: true` 而没有 `stagedDelivery` 的，按今天的失败处理（工具自己的文字给模型）；没有 `isError` 也没有 `stagedDelivery` 的是 `stage_malformed`。
 2. `detail` 的字符集（见 D273）；`checked` 在 ok 时必须有。
 3. `mediaType` 比较前去掉参数（`; charset=…`）并转小写。
 4. 提交失败的 `errorCode` 词表就是 `fileRefusalTexts` 的键；不在里面的一律 `commit_failed`。`member_text_blocked` 不是提交会给的码。
@@ -3151,3 +3151,41 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 9. K38 的"子智能体借文件洗白"：子运行走同一个 `execute`，没有单独的测试。
 
 **RUNBOOK 文字（BOM 里写）：** 升级顺序见 v2 §9：HOST 1.18.0 先上，不配 `deliveries`，与旧沙箱照常工作；再上新沙箱（开关关着）；然后一个窗口里做完：打开交互沙箱的开关 → 目录漂移，`driftAction: block` 挡住这个 target，**期间沙箱 target 的所有工具都不可用，不只是交付**；重新发现、四眼批准；按确切名字把提交、丢弃授给 HOST 的角色；网关 `hostOnlyTools` 加 `sandbox__sandbox_delivery_*`；HOST 配 `deliveries` 和 `toolTimeoutSeconds`（不小于 55，或不配），滚动重启。窗口里交付都失败，不会漏。回滚：先去掉 HOST 的 `deliveries`，再关沙箱开关，重新发现、批准。
+
+
+## 交给成员的文件，评审之后（D279–D286；设计 docs/adr/delivered-files-design-v2.md 的"附二"；修订 D268、D272、D273、D274、D275）
+
+**以下全部为"决策人委托维护方决定"。** 评审用沙箱真实的语料黄金文件跑 HOST 真实的脱敏规则，4 个正常文件被拒；以下是附二的决定在 HOST 一侧的实现。
+
+- **D279 文件用"精确档"脱敏（附二.1）。** 聊天里命中脱敏只是遮住，文件里命中是整份拒绝，所以交付的文件用 `guard.Output.FileRedactHits`，聊天的 `Redact` 不变。邮箱不变。**电话**只认三种，且两边紧挨着的不能是数字：带 `+` 和国家码（共 8–17 位数字，中间可以有空格、连字符、点、括号）；大陆手机号 11 位 `1[3-9]…`，**任何用空格或连字符的分组都算**（附二写的是 3-4-4，评审的要求是 `13800 138000` 这种 5-6 分组也必须被拒，所以放宽了）；大陆固话 `0\d{2,3}-\d{7,8}`，连字符必须有，且前面不是字母、连字符或下划线（`INV-0123-45678901` 是发票号）。**卡号**四个条件都要：13–19 位，连写或每 4 位一组（最后一组 1–4 位，运通 4-6-5）；发卡行号段是银联 62、Visa 4、万事达 51–55 和 2221–2720、运通 34 和 37、JCB 3528–3589、Discover 6011 和 65；通过 Luhn；两边不是数字。数字串按"用一个空格或连字符连起来的数字组"取，在组里按整组的窗口找，所以夹在订单号后面的卡号也找得到。`checkSegmentsCtx` 对每段先 `Check` 再 `FileRedactHits`。**剩余风险**：没有 `+` 的外国本地号码、号段不认识的卡号，在聊天里会被遮住，但可以进到文件里；大陆手机号的宽分组会让形如 `1xx` 开头、恰好 11 位数字、用空格或连字符隔开的数字串被拒。测试 `TestTheRedactionsOfAFileAreAsPreciseAsTheDesignSays`（必须命中：+86、138-0013-8000、13800 138000、010-12345678、银联、Visa、万事达（含 2 开头）、运通 4-6-5、JCB、Discover、夹在订单号后的卡号；必须不命中：日期、订单号 20261216-0001、版本 2052-12.1.0.17827、9–15 位金额、IIN 不认识但 Luhn 通过的数、IIN 对但 Luhn 不过的数、5-5-5 分组、发票号）。
+- **D280 黄金文件，缺了就失败（附二.3）。** 沙箱的 `tests/corpus/forms/corpus_forms.json` 逐字节复制为 `internal/harness/testdata/corpus_forms.json`；`TestTheFormsOfOrdinaryFilesAreNeverRefused` 在文件缺失时失败，不再跳过，并断言至少 50 份、一行真实手机号必须被拒。沙箱的暂存结果黄金文件 `tests/corpus/stage_results.json` 将复制为 `internal/run/testdata/stage_results.json`，`TestTheStagedDeliveriesTheSandboxReallyGivesAreValidAgainstTheSchema` 逐条按 schema 验证，缺了同样失败（文件里的暂存结果可以是列表、带名字的列表、整个工具结果或对象，`stagedDeliveriesIn` 都能取出）。**这两个文件的新版在沙箱那边重新生成之前**：旧版里只有 KSOProductBuildVer 那一份（`pptx_two_paragraphs.pptx`）仍被拒；`stage_results.json` 还没有，对应的测试在文件到来之前是红的。
+- **D281 契约 1.18.0 的修订（附二.4）。** `StagedDelivery` 的拒绝分支只禁止 `forms`，`stage` 允许（服务已经丢弃，HOST 不会提交也不会丢弃它）；`sha256` 要么是 64 位十六进制，要么不出现（空串不行，schema 的 pattern 与 `parseStaged` 都拒）；examples 里加一个带 stage 的拒绝；契约描述同步。
+- **D282 检查不能被拖垮（附二.6）。** (a) **代价上限**：检查之前先估 字节数 × (模式数 + 3 个脱敏) × 不同的形式数（原文、去不显示字符、NFKC，相同的不算），超过 `checkCostLimit` = 4 亿就以 `too_large` 拒（"拆小"，丢弃暂存）。实测：故意写得慢的模式（`(?i)` 交替加字符类）64 + 64 条，本机在上限允许的最大文本（约 0.96 MB，三种形式都不同）上 9.4 秒；4 MiB × 128 条、两种形式不在内（超限，当场拒）；评审用的 4 MiB × 128 × 3 形式测到 19.5 秒，现在被拒。普通情形（4 MiB、20 条、一种形式）远在上限内。(b) **goroutine 加 select**：`boundedCheck` 先取检查名额，在 goroutine 里跑，按预算 select；超时返回 `check_timeout`（丢弃暂存），名额一直占到 goroutine 真正结束（单个很长的段落里的正则不能被打断，所以 goroutine 可能比预算活得久，并发上限 2 管着）。(c) 与前一种形式相同的形式不再扫：`Output.Check` 本来就如此（D236），`TestAPlainStreamIsScanned…` 管着流式一侧。(d) **CI**：`make test-timing`（不带 `-race`）跑 `TestCheckingFourMiB…` 和 `TestTheWorstCaseThatTheBoundAllows…`；`make test` 与 `.github/workflows/ci.yml` 各有一步，因为带 `-race` 时这两个测试跳过。基准 `BenchmarkCheckFourMiBAgainstSixtyFourPlusSixtyFourPatterns`。
+- **D283 check_oom 与图片（附二.5、8）。** `check_oom` 是已处理，不重试，文字改为"文件太复杂，检查不了，请拆小"。`checked: image` 当且仅当扩展名是 png、jpg、jpeg：别的类型报 image、图片报 text 或 partial 都是 `stage_malformed`。
+- **D284 撤下、打断、提交与日志（附二.9）。** 提交被网关拒绝（`commit_refused`）之后，`execute` 与兜底交付都不再暂存（两道，各自够用）；下一轮从线程重建这个撤下（信号 `host:file_refused:commit_refused`）。检查被运行的截止时间或取消打断时，暂存立刻被丢弃，丢弃用本轮已有的凭据、不等运行的锁。提交用 `context.WithoutCancel` 加工具超时：运行被截断时文件可能已经交出，提交按自己的超时结束。`commit_refused` 记 WARN 与网关给的码（JSON-RPC 码与 HTTP 状态，不记它的话）；提交返回 `stage_mismatch` 记 ERROR 并计 `idp_host_delivery_mismatch_total`。
+- **D285 `isDeliveryServiceTool` 先解码 schema。** 在任何深度、任何关键字（`properties`、`items`、`anyOf`、`$defs`……）下的 `format` 取值是 `idp-delivery-commit` 或 `idp-delivery-discard` 才算；描述或默认值里提到这个词不算；读不懂的 schema 按文字判（不信任它说自己不是）。
+- **D286 测试要真的跑到。** `TestAWithheldFileIsNotAskedForAgainAndATransientFailureIsNudged`：被扣下的文件（B1、成员文字、check_oom）不再催收尾，暂时失败（check_timeout、stage_gone）仍催；评审去掉 `undelivered` 里 D268 那一段时整个套件还是绿的，现在会红。转义键的测试用例原来没有转义（`\u0044`），现在有。加了真实拒绝形状的行（`isError:false`，带 stage）。ADR 与 `staged.go` 抬头的编号现在是 D268–D278（第一部分）、D279–D286（本节）。
+
+**测试（先红，再绿）：** `internal/guard/fileredact_test.go`；`internal/harness/staged_fix_test.go`（`TestACheckOfAFileUsesThePreciseRedactions`、`TestACheckThatWouldCostTooMuchIsRefusedBeforeItRunsAndDiscarded`、`TestTheWorstCaseThatTheBoundAllowsStaysNearTenSeconds`、`TestACheckThatOutlastsTheBudgetIsACheckTimeoutAndItsSlotIsHeldUntilItEnds`、`TestAnImageIsCheckedAsAnImageAndNothingElseIs`、`TestACheckOomIsHandledAndTheTextSaysToSplit`、`TestARefusalWithAStageAndNoErrorIsAcceptedAndNeedsNoDiscard`、`TestACheckThatIsInterruptedByTheRunsDeadlineDiscardsItsStage`、`TestACommitIsNotCutShortByTheRunsContext`、`TestTheGatewaysCodeIsLoggedForARefusedCommitAndAMismatchIsAnError`、`TestAfterTheWithdrawalNothingIsStagedAndTheNextTurnKnowsIt`、`TestAToolIsAServiceToolByItsSchemaAndNotByItsWords`、`TestAWithheldFileIsNotAskedForAgainAndATransientFailureIsNudged`）；`internal/run/contract_test.go`（`TestContractStagedDeliveryRules` 改，`TestTheStagedDeliveriesTheSandboxReallyGives…`、`TestTheStagedDeliveriesAreFoundWhateverTheyAreWrappedIn`）。
+
+**移除行（D279–D286）——每一行都跑过：**
+
+| 防御 | 移除 | 变红的测试 |
+|---|---|---|
+| 文件用精确档 | 用聊天的 `Redact` | TestACheckOfAFileUses…、TestTheFormsOfOrdinary… |
+| 卡号要已知发卡行；要 Luhn；要发卡行的分组 | 各去掉 | TestTheRedactionsOfAFile…（各一行） |
+| 固话不是发票号；手机号任意分组；`+` 号码的位数 | 各去掉 | 同上（各一行） |
+| 检查代价上限 | 不限 | TestACheckThatWouldCostTooMuch… |
+| goroutine 加 select | 等检查结束 | TestACheckThatOutlasts… |
+| 名额占到 goroutine 结束 | 先释放 | 同上 |
+| 图片当且仅当扩展名是图片 | 去掉 | TestAnImageIsChecked… |
+| 拒绝里的 stage 与 sha256 要形状对 | 不看 | TestARefusalWithAStage… |
+| check_oom 的文字 | 旧文字 | TestACheckOom… |
+| 被打断的检查丢弃暂存 | 不丢弃 | TestACheckThatIsInterrupted… |
+| 提交不被运行的 context 切断 | 用 ctx | TestACommitIsNotCutShort… |
+| 记网关的码；stage_mismatch 记 ERROR | 去掉 | TestTheGatewaysCode… |
+| 撤下之后兜底与 `execute` 不再暂存 | 两道都去掉（单去一道仍绿，各自够用） | TestAfterTheWithdrawal…；下一轮重建：去掉后红 |
+| 按解码后的 schema 判服务工具 | 按文字 | TestAToolIsAServiceTool… |
+| 被扣下的文件不再催；暂时失败仍催 | 去掉；全不算暂时 | TestAWithheldFileIsNotAskedFor… |
+| 拒绝分支允许 stage | 又禁止 | TestContractStagedDeliveryRules |
+| 黄金文件缺了就失败 | 缺文件（手动：移走文件，测试红） | TestTheFormsOfOrdinaryFilesAreNeverRefused |

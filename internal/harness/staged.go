@@ -1,6 +1,6 @@
 package harness
 
-// D268-D281: files are delivered in two stages. A staging tool of the delivery service keeps the file and says what is in it (stagedDelivery); the HOST
+// D268-D286: files are delivered in two stages. A staging tool of the delivery service keeps the file and says what is in it (stagedDelivery); the HOST
 // checks every segment of that text against the release's patterns and redactions, and only then calls the service's commit tool with the write ticket,
 // or its discard tool. The write ticket goes to the commit tool and nowhere else. The model reads only what the HOST writes: a fixed text per reason, never a
 // word of the file and never the stage number. The design is docs/adr/delivered-files-design-v2.md (section 2).
@@ -16,7 +16,9 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/text/unicode/norm"
 	"idp-host/internal/agui"
+
 	"idp-host/internal/guard"
 	"idp-host/internal/mcpclient"
 	"idp-host/internal/run"
@@ -73,12 +75,14 @@ func parseStaged(raw json.RawMessage, wantName string) (*run.StagedDelivery, err
 		return nil, errors.New("a detail that is not a word of the closed list")
 	}
 	if sd.Verdict != "ok" {
-		if sd.Forms != nil {
-			return nil, errors.New("forms of a refused file")
+		// a refused file: the service dropped it (its stage, if it says one, is of no use), and it has no text; a stage or a hash that is there is what it is
+		if sd.Forms != nil || sd.Stage != "" && !hex32RE.MatchString(sd.Stage) || sd.SHA256 != "" && !hex64RE.MatchString(sd.SHA256) {
+			return nil, errors.New("a refusal that is not shaped as one")
 		}
 		return &sd, nil
 	}
 	ext := strings.ToLower(extOf(wantName))
+	image := ext == ".png" || ext == ".jpg" || ext == ".jpeg"
 	switch {
 	case !hex32RE.MatchString(sd.Stage), !hex64RE.MatchString(sd.SHA256), sd.Size < 0:
 		return nil, errors.New("a stage, a hash or a size that is not")
@@ -88,6 +92,8 @@ func parseStaged(raw json.RawMessage, wantName string) (*run.StagedDelivery, err
 		return nil, errors.New("a media type that is not the extension's")
 	case sd.Checked != "text" && sd.Checked != "partial" && sd.Checked != "image":
 		return nil, errors.New("checked is not text, partial or image")
+	case (sd.Checked == "image") != image:
+		return nil, errors.New("checked is image for an image and only for an image") // design v2, appendix 8
 	case sd.Checked == "image" && sd.Forms != nil:
 		return nil, errors.New("forms of an image")
 	case sd.Checked != "image" && (sd.Forms == nil || sd.Forms.Full == nil):
@@ -118,7 +124,7 @@ var fileRefusalTexts = map[string]string{
 	"encrypted":           "the file was not delivered: it is encrypted; export it without a password",
 	"not_allowed":         "the file was not delivered: only pdf, docx, xlsx, pptx, md, txt, csv, png and jpg files are delivered",
 	"too_large":           "the file was not delivered: it is too large, or has too much text to check; split it into several smaller files",
-	"check_oom":           "the file was not delivered: it is too complex to check (it needs too much memory); make it simpler",
+	"check_oom":           "the file was not delivered: it is too complex to check; split it into several smaller files",
 	"check_timeout":       "the file could not be checked in time; make it smaller or simpler, and try again",
 	"check_failed":        "the file could not be checked now; try again later",
 	"member_text_blocked": refusalMemberText,
@@ -167,6 +173,64 @@ func checkSegments(o *guard.Output, full string) string {
 	return r
 }
 
+// runCheck is how a file is checked; a test puts a slower or a blocked one in its place.
+var runCheck = checkSegmentsCtx
+
+// checkCostLimit bounds the work of checking a file: bytes of text times the patterns (and the three redactions) times the forms of the text that differ
+// (as written, without the characters that are not shown, in NFKC). Measured: the worst this lets through takes about ten seconds on the development machine
+// (TestTheWorstCaseThatTheBoundAllowsStaysNearTenSeconds); a file over it is refused as too large with "split it" (design v2, appendix 6).
+const checkCostLimit = 400_000_000
+
+const redactionCostUnits = 3 // the three redactions count as three patterns
+
+// checkCostOver estimates the work of checking a text, and says whether it is over the bound.
+func checkCostOver(o *guard.Output, full string) (bool, int64) {
+	forms := int64(1)
+	stripped := guard.StripInvisible(full)
+	if stripped != full {
+		forms++
+	}
+	if !norm.NFKC.IsNormalString(stripped) {
+		forms++
+	}
+	cost := int64(len(full)) * int64(o.PatternCount()+redactionCostUnits) * forms
+	return cost > checkCostLimit, cost
+}
+
+// boundedCheck checks the text in a goroutine of its own, within the budget: the caller is answered when the budget ends, whether the check has or not, and
+// the place the check holds is given back only when the goroutine really ends (design v2, appendix 6): a check that does not end holds its place, and cannot
+// be piled up on.
+func (t *turn) boundedCheck(ctx context.Context, full string) (string, error) {
+	bctx, cancel := context.WithTimeout(ctx, t.h.checkBudget())
+	defer cancel()
+	release, err := t.h.acquireCheck(bctx)
+	if err != nil {
+		return "", err
+	}
+	type result struct {
+		reason string
+		err    error
+	}
+	done := make(chan result, 1)
+	check, output := runCheck, t.output // (read here, not in the goroutine, which may outlive the call)
+	go func() {
+		defer release()
+		r, e := check(bctx, output, full)
+		done <- result{r, e}
+	}()
+	select {
+	case r := <-done:
+		return r.reason, r.err
+	case <-bctx.Done():
+		select {
+		case r := <-done:
+			return r.reason, r.err
+		default:
+			return "", bctx.Err()
+		}
+	}
+}
+
 func checkSegmentsCtx(ctx context.Context, o *guard.Output, full string) (string, error) {
 	for _, seg := range strings.Split(full, segmentBoundary) {
 		if err := ctx.Err(); err != nil {
@@ -178,7 +242,7 @@ func checkSegmentsCtx(ctx context.Context, o *guard.Output, full string) (string
 		if o.Check(seg) != "" {
 			return "member_text_blocked", nil
 		}
-		if _, n := o.Redact(guard.StripInvisible(seg)); n > 0 {
+		if o.FileRedactHits(guard.StripInvisible(seg)) > 0 { // the precise rules of a file: a refused file costs more than a masked message (D279)
 			return "member_text_blocked", nil
 		}
 	}
@@ -264,8 +328,35 @@ func openToMore(schema json.RawMessage) bool {
 // isDeliveryServiceTool reports whether the schema belongs to a commit or a discard tool, whatever the operator configured: such a tool is never offered to a
 // model, in any mode (design 2.3 item 3).
 func isDeliveryServiceTool(schema json.RawMessage) bool {
-	s := string(schema)
-	return strings.Contains(s, formatDeliveryCommit) || strings.Contains(s, formatDeliveryDiscard)
+	var v any
+	if json.Unmarshal(schema, &v) != nil {
+		s := string(schema) // a schema that cannot be read is not trusted to say it is not one: the words decide
+		return strings.Contains(s, formatDeliveryCommit) || strings.Contains(s, formatDeliveryDiscard)
+	}
+	return hasServiceFormat(v)
+}
+
+// hasServiceFormat looks for the formats as a value of "format", at any depth and under any keyword ($defs, anyOf, items, properties ...): the schema is
+// decoded, so a word in a description or a default is not a format.
+func hasServiceFormat(v any) bool {
+	switch x := v.(type) {
+	case map[string]any:
+		if f, ok := x["format"].(string); ok && (f == formatDeliveryCommit || f == formatDeliveryDiscard) {
+			return true
+		}
+		for _, e := range x {
+			if hasServiceFormat(e) {
+				return true
+			}
+		}
+	case []any:
+		for _, e := range x {
+			if hasServiceFormat(e) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // planDeliveries reads the gateway's delivery services against what tools/list gave this turn: which staging tools may be offered (the service has a
@@ -320,15 +411,32 @@ func (t *turn) serviceCall(ctx context.Context, name string, args json.RawMessag
 	return res, err
 }
 
-// discard drops a stage the HOST refused; what comes of it does not matter (the service drops it at its TTL anyway).
+// discard drops a stage the HOST refused or whose check was cut short; what comes of it does not matter (the service drops it at its TTL anyway). It must work
+// when the run's context is already cancelled (the deadline, a cancel), so it takes the credential the turn already has, without the lock that waits on the run.
 func (t *turn) discard(svc *Delivery, stage string) {
 	if !hex32RE.MatchString(stage) {
 		return
 	}
+	bearer := t.gateway.StaticBearer
+	if bearer == "" {
+		if t.credMu.lock(context.Background()) == nil {
+			if t.cred != nil && (t.cred.ExpiresAt.IsZero() || t.h.Now().Before(t.cred.ExpiresAt)) {
+				bearer = t.cred.AccessToken
+			}
+			t.credMu.unlock()
+		}
+	}
+	if bearer == "" {
+		b, err := t.gatewayBearer()
+		if err != nil {
+			return
+		}
+		bearer = b
+	}
 	args, _ := json.Marshal(map[string]string{"stage": stage})
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.callCtx), 10*time.Second)
 	defer cancel()
-	_, _ = t.serviceCall(ctx, svc.Discard, args)
+	_, _ = t.gateway.Client.CallTool(ctx, t.gateway.Endpoint, bearer, svc.Discard, args)
 }
 
 // withheld is the outcome of a call whose file was not delivered, for a reason of the table.
@@ -369,18 +477,18 @@ func (t *turn) stageOutcome(ctx context.Context, tc run.ToolCall, svc *Delivery,
 	}
 	reason := ""
 	if sd.Forms != nil {
-		bctx, cancel := context.WithTimeout(ctx, t.h.checkBudget())
-		release, err := t.h.acquireCheck(bctx)
-		if err == nil {
-			reason, err = checkSegmentsCtx(bctx, t.output, *sd.Forms.Full)
-			release()
-		}
-		cancel()
-		if err != nil {
-			if t.callCtx.Err() != nil {
-				return callOutcome{interrupted: true}, true
+		if over, _ := checkCostOver(t.output, *sd.Forms.Full); over {
+			reason = "too_large" // refused before it is run: the work would be more than a check may take
+		} else {
+			var err error
+			reason, err = t.boundedCheck(ctx, *sd.Forms.Full)
+			if err != nil {
+				if t.callCtx.Err() != nil {
+					t.discard(svc, sd.Stage) // the run was cut short while the file was being checked: the stage is dropped at once
+					return callOutcome{interrupted: true}, true
+				}
+				reason = "check_timeout"
 			}
-			reason = "check_timeout"
 		}
 	}
 	if reason != "" {
@@ -395,22 +503,27 @@ func (t *turn) stageOutcome(ctx context.Context, tc run.ToolCall, svc *Delivery,
 		return t.withheld(tc, "no_delivery"), true
 	}
 	commit, _ := json.Marshal(map[string]string{"stage": sd.Stage, "sha256": sd.SHA256, "name": sd.Name, "target": t.tickets.Write})
-	cres, err := t.serviceCall(ctx, svc.Commit, commit)
+	cres, err := t.serviceCall(context.WithoutCancel(ctx), svc.Commit, commit) // the file may be out when the run is cut short: the commit ends on its own timeout
 	if err != nil {
 		var failure *run.Failure
 		switch {
-		case errors.Is(err, errInterrupted), t.callCtx.Err() != nil:
+		case errors.Is(err, errInterrupted):
 			return callOutcome{interrupted: true}, true
 		case errors.As(err, &failure):
 			return callOutcome{failure: err}, true // the credential cannot be used: the run ends with it (D38)
-		case strings.HasPrefix(signalForError(err, errors.Is(err, context.DeadlineExceeded)), "transient:"):
+		case strings.HasPrefix(signalForError(err, errors.Is(err, context.DeadlineExceeded)), "transient:"), t.callCtx.Err() != nil:
 			return t.withheld(tc, "delivery_unknown"), true // the commit may have been done: it is not made again
 		}
+		t.h.Log.Warn("the gateway refused a commit", "run", t.claim.RunID, "tool", svc.Commit, "gateway", t.gateway.Name, "code", gatewayCode(err))
 		t.withdrawService(svc) // the gateway refused it (no grant, a catalogue that moved): no more files this run
 		return t.withheld(tc, "commit_refused"), true
 	}
 	if cres.IsError {
 		code := errorCodeOf(cres)
+		if code == "stage_mismatch" { // the service says the commit is not the stage: an alarm, on both sides
+			t.h.Log.Error("a commit does not match its stage", "run", t.claim.RunID, "tool", svc.Commit, "code", code)
+			t.deliveryEvent("mismatch", "")
+		}
 		if _, known := fileRefusalTexts[code]; !known || code == "member_text_blocked" {
 			code = "commit_failed"
 		}
@@ -430,6 +543,19 @@ func (t *turn) stageOutcome(ctx context.Context, tc run.ToolCall, svc *Delivery,
 	text := fmt.Sprintf("delivered %s (%d bytes) to the member", file.Name, file.Size)
 	return callOutcome{state: run.CallDone, result: text, ok: true, deliver: &ev,
 		res: &mcpclient.CallResult{Content: []mcpclient.ContentBlock{{Type: "text", Text: text}}, StructuredContent: structured}}, true
+}
+
+// gatewayCode is the code a gateway gave for a refusal, to be logged: the JSON-RPC code and the HTTP status, never its words.
+func gatewayCode(err error) string {
+	var rpc *mcpclient.RPCError
+	var he *mcpclient.HTTPError
+	switch {
+	case errors.As(err, &rpc):
+		return fmt.Sprintf("rpc %d http %d", rpc.Code, rpc.HTTPStatus)
+	case errors.As(err, &he):
+		return fmt.Sprintf("http %d", he.Status)
+	}
+	return "error"
 }
 
 // withdrawService stops the turn from offering the staging tools of a service whose gateway refused the commit.

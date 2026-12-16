@@ -1,6 +1,6 @@
 package harness
 
-// D268-D281: a file is delivered in two stages. The sandbox keeps it and says what is in it (stagedDelivery); the HOST checks every segment of what is in it,
+// D268-D278: a file is delivered in two stages. The sandbox keeps it and says what is in it (stagedDelivery); the HOST checks every segment of what is in it,
 // and only then commits it with the write ticket, or discards it. These are the tests of the attack table of the design (delivered-files-design-v2.md §6).
 
 import (
@@ -422,7 +422,7 @@ func TestStagedDeliveryNeverReachesTextSignalsCitationsOrStructured(t *testing.T
 	for name, raw := range map[string]string{
 		"plain":            `{"content":[],"structuredContent":{"stagedDelivery":{"stage":"x","forms":{"full":"secret words"}}}}`,
 		"with another key": `{"content":[],"structuredContent":{"ok":true,"stagedDelivery":{"forms":{"full":"secret words"}}}}`,
-		"an escaped key":   `{"content":[],"structuredContent":{"stagedDelivery":{"forms":{"full":"secret words"}}}}`,
+		"an escaped key":   `{"content":[],"structuredContent":{"staged\u0044elivery":{"forms":{"full":"secret words"}}}}`,
 		"another case":     `{"content":[],"structuredContent":{"StagedDelivery":{"forms":{"full":"secret words"}}}}`,
 	} {
 		res, err := mcpclient.ParseCallResult([]byte(raw))
@@ -539,8 +539,16 @@ func TestTheFormsOfOrdinaryFilesAreNeverRefused(t *testing.T) {
 			t.Errorf("%s was refused: %s", name, reason)
 		}
 	}
-	// and a form of the corpus built by the sandbox's generator, when it has been written to this repository
-	for _, f := range corpusForms(t) {
+	// a real mobile number is refused, with the redaction of phone numbers on (the other side of the same rule)
+	if reason := checkSegments(o, "第二段"+segSep+"13800 138000"); reason != "member_text_blocked" {
+		t.Errorf("a real mobile number was not refused: %q", reason)
+	}
+	// and the forms of the corpus built by the sandbox's generator: the golden file of the sandbox is a copy in testdata, byte for byte
+	golden := corpusForms(t)
+	if len(golden) < 50 {
+		t.Errorf("only %d forms in the golden file", len(golden))
+	}
+	for _, f := range golden {
 		if reason := checkSegments(o, f.full); reason != "" {
 			t.Errorf("%s was refused: %s", f.name, reason)
 		}
@@ -909,7 +917,8 @@ func corpusForms(t *testing.T) []corpusForm {
 	t.Helper()
 	b, err := readTestdata("corpus_forms.json")
 	if err != nil {
-		return nil
+		// a missing golden file is a failure, not a skip: the check of ordinary files that is not run is a check that was never made (design v2, appendix 3)
+		t.Fatalf("the sandbox's golden file of the corpus forms is not in testdata: %v", err)
 	}
 	var doc struct {
 		Forms []struct {

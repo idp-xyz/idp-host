@@ -219,6 +219,9 @@ func (t *turn) salvage() (int, error) {
 				continue
 			}
 		}
+		if t.lg != nil && t.lg.isWithdrawn(t.toolNamed("sandbox_export_file")) {
+			return delivered, nil // D268: the delivery service was withdrawn (its commit was refused): the salvage stages nothing more
+		}
 		ok, res, err = t.salvageCall(t.toolNamed("sandbox_export_file"), exportArgs)
 		if err != nil || !ok && !t.stageWithheld {
 			return delivered, err // (a file the two stages did not deliver is that file's end: the next one is tried, D268)

@@ -953,6 +953,18 @@
         "size": 48213,
         "verdict": "active_content"
       }
+    },
+    {
+      "definition": "StagedDelivery",
+      "value": {
+        "detail": "zip.overlap",
+        "mediaType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "name": "report.docx",
+        "sha256": "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a",
+        "size": 48213,
+        "stage": "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+        "verdict": "unreadable"
+      }
     }
   ]
 }

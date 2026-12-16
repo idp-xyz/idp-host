@@ -557,7 +557,7 @@
     },
     "StagedDelivery": {
       "title": "StagedDelivery",
-      "description": "1.18.0（D268）：交付服务的暂存工具对它保管的文件说的话。生产者 idp-sandbox，消费者 HOST；在暂存调用结果的 structuredContent.stagedDelivery 里，HOST 解码时就取出它，不给模型、事件、日志和线程看。verdict 不是 ok 时文件已被服务丢弃，没有 stage、没有 forms；是 ok 时 stage、sha256、name、mediaType、checked 都必须有，name 等于 HOST 传的最终名字，mediaType 是扩展名的类型。forms.full 是 UTF-8 文字，被 U+001E 分成段（边界规则：段与段之间永远不拼，消费者必须逐段检查；文件里本来的 U+001E 由生产者换成空格），原文 ≤ 4 MiB（JSON Schema 的 maxLength 数字符不数字节，大小由 HOST 按字节判）；图片没有 forms。detail 是生产者的固定词表里的一项，不是文件里的名字或字。",
+      "description": "1.18.0（D268）：交付服务的暂存工具对它保管的文件说的话。生产者 idp-sandbox，消费者 HOST；在暂存调用结果的 structuredContent.stagedDelivery 里，HOST 解码时就取出它，不给模型、事件、日志和线程看。verdict 不是 ok 时文件已被服务丢弃：没有 forms，可以带 stage（已经没有用，HOST 不会提交也不会丢弃它）；sha256 要么是 64 位十六进制，要么不出现（不会是空串）；是 ok 时 stage、sha256、name、mediaType、checked 都必须有，name 等于 HOST 传的最终名字，mediaType 是扩展名的类型。forms.full 是 UTF-8 文字，被 U+001E 分成段（边界规则：段与段之间永远不拼，消费者必须逐段检查；文件里本来的 U+001E 由生产者换成空格），原文 ≤ 4 MiB（JSON Schema 的 maxLength 数字符不数字节，大小由 HOST 按字节判）；图片没有 forms。detail 是生产者的固定词表里的一项，不是文件里的名字或字。",
       "x-idp-telos-owner": "idp.telos.host",
       "type": "object",
       "additionalProperties": false,
@@ -576,7 +576,7 @@
       "allOf": [
         {"if": {"properties": {"verdict": {"const": "ok"}}, "required": ["verdict"]},
          "then": {"required": ["stage", "sha256", "name", "mediaType", "checked"]},
-         "else": {"not": {"anyOf": [{"required": ["forms"]}, {"required": ["stage"]}]}}},
+         "else": {"not": {"required": ["forms"]}}},
         {"if": {"properties": {"checked": {"const": "image"}}, "required": ["checked"]},
          "then": {"not": {"required": ["forms"]}},
          "else": {"if": {"properties": {"verdict": {"const": "ok"}}, "required": ["verdict"]}, "then": {"required": ["forms"]}}}

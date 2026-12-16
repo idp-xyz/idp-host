@@ -1529,6 +1529,9 @@ func (t *turn) execute(tc run.ToolCall) (bool, error) {
 	if t.gateway == nil {
 		return false, t.answer(tc, run.CallFailed, "", "no gateway configured")
 	}
+	if t.stageSvc[tc.Tool] != nil && t.lg != nil && t.lg.isWithdrawn(tc.Tool) {
+		return false, t.answerDenied(tc, t.withdrawnText()) // D268: the service was withdrawn: nothing stages again, the salvage included
+	}
 	args, delivers, refusal, err := t.fileArguments(tc)
 	if err != nil {
 		return false, err

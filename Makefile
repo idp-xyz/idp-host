@@ -2,7 +2,7 @@
 PG_IMAGE ?= ghcr.io/idp-xyz/mirror:public.ecr.aws__docker__library__postgres__17-alpine
 PG_NAME  ?= idp-host-test-pg
 
-.PHONY: build test vet test-integration pg-up pg-down
+.PHONY: build test test-timing vet test-integration pg-up pg-down
 
 build:
 	go build -o bin/ ./cmd/...
@@ -12,6 +12,12 @@ vet:
 
 test: vet
 	go test -race ./...
+	$(MAKE) test-timing
+
+# The timing tests of the check of a delivered file (D279-D281): they are skipped under the race detector, which makes the regular expressions twenty times
+# slower, so they run here without it. CI runs this step on its own as well.
+test-timing:
+	go test -count=1 -run 'TestCheckingFourMiB|TestTheWorstCaseThatTheBoundAllows' ./internal/harness
 
 # Starts a throwaway PostgreSQL on a random loopback port, runs the integration tests against it and
 # removes it again.

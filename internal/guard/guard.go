@@ -211,6 +211,14 @@ func NewOutput(tenantPatterns, releasePatterns, redact []string) (*Output, error
 	return o, nil
 }
 
+// PatternCount is how many blocked patterns the filter has (the cost of checking a text grows with it).
+func (o *Output) PatternCount() int {
+	if o == nil {
+		return 0
+	}
+	return len(o.patterns)
+}
+
 // Active reports whether the filter does anything.
 func (o *Output) Active() bool { return o != nil && (len(o.patterns) > 0 || len(o.redact) > 0) }
 

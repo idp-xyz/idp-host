@@ -1,0 +1,228 @@
+{
+ "forms": [
+  {
+   "name": "docx_report.docx",
+   "full": "2026 年第四季度经营分析报告\u001e本报告汇总了各业务线的收入、成本与利润情况。联系人：张经理，部门邮箱以公司通讯录为准。\u001e业务线\u001e收入（万元）\u001e成本（万元）\u001e利润（万元）\u001e华东\u001e1,280.50\u001e960.25\u001e320.25\u001e华南\u001e980.00\u001e720.40\u001e259.60\u001e合计\u001e2,260.50\u001e1,680.65\u001e579.85\u001e同比增长 12.5%，环比增长 3.2%。\u001e页码：1\u001e示例公司\u001e季度经营分析\u001e财务部\u001e财务部\u001e第 1 页，共 3 页\u001e内部资料"
+  },
+  {
+   "name": "docx_toc.docx",
+   "full": "目录\u001e第一章 概述\u001e正文内容。\u001e第二章 方案\u001e1 跳转到第二章\u001e带目录的文档\u001e办公助手\u001e办公助手"
+  },
+  {
+   "name": "docx_date_field.docx",
+   "full": "报告日期：2026年12月16日\u001e创建日期：2026-12-16\u001e编号：1\u001e日期域"
+  },
+  {
+   "name": "docx_paraids.docx",
+   "full": "带段落编号的段落。\u001e第二段，编号只在属性里，不在文字里。\u001e段落编号"
+  },
+  {
+   "name": "docx_m365_comments.docx",
+   "full": "需要核对的句子。\u001e批注\u001e张三\u001eZS\u001e这里的数字需要核对。\u001e张三\u001e李四"
+  },
+  {
+   "name": "docx_svg_icon.docx",
+   "full": "Graphic 1\u001e信息图标\u001eGraphic 1\u001e图标示例：\u001e图标"
+  },
+  {
+   "name": "docx_sensitivity.docx",
+   "full": "内部：本文件带有敏感度标签。\u001e敏感度标签"
+  },
+  {
+   "name": "docx_wps.docx",
+   "full": "由 WPS 文字保存的文档。\u001e1\u001eWPS 文档\u001e用户\u001e用户\u001e2052-12.1.0.17827\u001eF3A9C1D27B8E4A6F9C0D5E71B2A34C86"
+  },
+  {
+   "name": "docx_forms.docx",
+   "full": "请输入姓名\u001e填写姓名\u001e姓名帮助\u001e张三\u001e项目名称\u001e示例项目\u001e脚注引用\u001e表单\u001e这是一条脚注。"
+  },
+  {
+   "name": "docx_card_like_table.docx",
+   "full": "季度\u001eA\u001eB\u001eC\u001eD\u001eQ1\u001e4111\u001e1111\u001e1111\u001e1111\u001eQ2\u001e13800\u001e13800\u001e138\u001e00\u001eQ3\u001e6222\u001e0202\u001e0001\u001e2345\u001e以上为分栏数字，不是证件号。\u001e数字表"
+  },
+  {
+   "name": "docx_image.docx",
+   "full": "图 2\u001e折线图\u001echart.png\u001e插图：\u001e带图\u001eMatplotlib version3.9.0, https://matplotlib.org/"
+  },
+  {
+   "name": "docx_hyperlinks.docx",
+   "full": "https://www.example.com/a?b=1&c=2\u001e官网\u001e公司官网\u001e内部跳转\u001e示例链接\u001ehttps://www.example.com/\u001e链接"
+  },
+  {
+   "name": "xlsx_sum_if.xlsx",
+   "full": "Sheet1\u001e季度收入\u001e财务部\u001e财务部\u001e业务线\u001e收入\u001e评价\u001e华东\u001e华南\u001e合计\u001e联系电话（数字格式）\u001e元\u001e达标\u001e未达标\u001e达标\u001e达标\u001e未达标\u001e未达标\u001e内部资料\u001e第  页，共  页"
+  },
+  {
+   "name": "xlsx_amp_formula.xlsx",
+   "full": "Sheet1\u001e拼接公式\u001e项目一\u001e项目二\u001e元\u001e合计：\u001e合计：350\u001e第\u001e行 | 备注:\u001e#,##0\u001e第4行 | 备注:350"
+  },
+  {
+   "name": "xlsx_hyperlink.xlsx",
+   "full": "Sheet1\u001e链接\u001e网址\u001e报告\u001e元\u001ehttps://www.example.com/report?id=7\u001e打开报告\u001e打开报告\u001e官网\u001e打开官网\u001e回到顶部\u001ehttps://www.example.com/"
+  },
+  {
+   "name": "xlsx_header_codes.xlsx",
+   "full": "Sheet1\u001e打印\u001e打印设置\u001e元\u001e机密\u001e第页"
+  },
+  {
+   "name": "xlsx_number_formats.xlsx",
+   "full": "Sheet1\u001e数字格式\u001e18 位编号\u001e占比\u001e元"
+  },
+  {
+   "name": "xlsx_comments_vml.xlsx",
+   "full": "Sheet1\u001e批注\u001e张三\u001e张三:请核对此处。\u001e批注文字\u001e第二行\u001e带批注的单元格\u001e元"
+  },
+  {
+   "name": "xlsx_table.xlsx",
+   "full": "Sheet1\u001e表格\u001e产品\u001e销量\u001e含税\u001e苹果\u001e香蕉\u001e合计\u001e元\u001eTable1\u001eTable1\u001e产品\u001e销量\u001e含税"
+  },
+  {
+   "name": "xlsx_names_lambda.xlsx",
+   "full": "Sheet1\u001eADD2\u001e税率\u001e_xlnm.Print_Area\u001e命名公式\u001e输入\u001e元\u001e,"
+  },
+  {
+   "name": "xlsx_chart.xlsx",
+   "full": "Sheet1\u001e图表\u001e销量对比\u001e销量\u001e苹果\u001e香蕉\u001e图表 1\u001e销量柱状图\u001e产品\u001e销量\u001e苹果\u001e香蕉\u001e元"
+  },
+  {
+   "name": "xlsx_inline_rich.xlsx",
+   "full": "Sheet1\u001e多种类型\u001e普通\u001e元\u001e行内字符串\u001e富文本"
+  },
+  {
+   "name": "xlsx_validation_cf.xlsx",
+   "full": "Sheet1\u001e校验\u001e进行中\u001e元\u001e无\u001e无\u001e错误\u001e请选择列表中的值\u001e提示\u001e选择状态\u001e进行中,已完成,暂停"
+  },
+  {
+   "name": "pptx_notes.pptx",
+   "full": "年度回顾\u001e战略部\u001e战略部\u001e备注占位符 1\u001e演讲备注：先讲背景，再讲数据，联系电话以名片为准。\u001e标题占位符 1\u001e单击此处编辑母版标题样式\u001e标题 1\u001e2026 年度回顾\u001e内容占位符 2\u001e收入增长 12.5%\u001e利润率 25.6%\u001e客户满意度 98%"
+  },
+  {
+   "name": "pptx_creation_id.pptx",
+   "full": "创建编号\u001e标题占位符 1\u001e单击此处编辑母版标题样式\u001e标题 1\u001e保存时带创建编号"
+  },
+  {
+   "name": "pptx_hyperlinks.pptx",
+   "full": "链接\u001e标题占位符 1\u001e单击此处编辑母版标题样式\u001e链接\u001e官网\u001e官网\u001e下一页\u001e下一页\u001ehttps://www.example.com/"
+  },
+  {
+   "name": "pptx_table.pptx",
+   "full": "表格\u001e标题占位符 1\u001e单击此处编辑母版标题样式\u001e标题 1\u001e数据表\u001e表格 3\u001e季度\u001e4111\u001eQ1\u001e1111"
+  },
+  {
+   "name": "pptx_comments.pptx",
+   "full": "评论\u001e王五\u001e这一页的图需要更新。\u001e标题占位符 1\u001e单击此处编辑母版标题样式\u001e标题 1\u001e带评论的幻灯片"
+  },
+  {
+   "name": "pptx_picture.pptx",
+   "full": "图片\u001e标题占位符 1\u001e单击此处编辑母版标题样式\u001e标题 1\u001e带图的幻灯片\u001e图片 4\u001e公司标志\u001eCreated with python-pptx"
+  },
+  {
+   "name": "pptx_two_paragraphs.pptx",
+   "full": "多段\u001e标题占位符 1\u001e单击此处编辑母版标题样式\u001e文本框 1\u001e第一段的两个片段\u001e第二段 13800 138000"
+  },
+  {
+   "name": "pdf_matplotlib.pdf",
+   "full": "Matplotlib v3.9.0, https://matplotlib.org\u001eMatplotlib pdf backend v3.9.0"
+  },
+  {
+   "name": "pdf_number_table.pdf",
+   "full": "Number table\u001eReportLab PDF Library - www.reportlab.com\u001eQuarter\u001eA\u001eB\u001eC\u001eQ1\u001e4111\u001e1111\u001e1111\u001eQ2\u001e13800\u001e13800\u001e138\u001eQ3\u001e2260.50\u001e1680.65\u001e579.85\u001eQ4\u001e110105\u001e19491231\u001e002X"
+  },
+  {
+   "name": "pdf_report.pdf",
+   "full": "Quarterly report\u001eFinance\u001emd2pdf\u001eQuarterly report 2026 Q4\u001eRevenue grew 12.5% over the previous quarter.\u001eContact the finance department for details.\u001ePage 1 of 1"
+  },
+  {
+   "name": "pdf_outline_links.pdf",
+   "full": "Links\u001eReportLab PDF Library\u001e第一章\u001ehttps://www.example.com/a?b=1\u001eChapter one\u001eSee the website."
+  },
+  {
+   "name": "pdf_pages_labels.pdf",
+   "full": "Page one text\u001ePage two text"
+  },
+  {
+   "name": "pdf_xmp.pdf",
+   "full": "Report\u001eLaTeX with hyperref\u001epdfTeX-1.40.25\u001eReport\u001eLaTeX with hyperref\u001eDocument with XMP"
+  },
+  {
+   "name": "pdf_form.pdf",
+   "full": "Form\u001ename\u001eZhang\u001ename\u001eForm with a text field"
+  },
+  {
+   "name": "pdf_text_annotation.pdf",
+   "full": "Please check the figures.\u001eReviewer\u001eA note is attached."
+  },
+  {
+   "name": "pdf_linearized.pdf",
+   "full": "A linearized (fast web view) document"
+  },
+  {
+   "name": "md_report.md",
+   "full": "# 季度报告\u001e本季度收入 **1,280.50** 万元，同比增长 12.5%。\u001e| 渠道 | 价格 | 数量 |\u001e|---|---:|---:|\u001e| 空运 | 12.5 | 4111 |\u001e| 海运 | 8.2 | 1111 |\u001e- 要点一：联系人张经理\u001e- 要点二：下周评审\u001e> 引用：数据来自财务部。"
+  },
+  {
+   "name": "md_html_plain.md",
+   "full": "# 说明\u001e<p align=\"center\"><b>加粗</b> 和 <i>斜体</i></p>\u001e<table><tr><td>单元格</td></tr></table>\u001e<details><summary>更多</summary>内容</details>\u001e[官网](https://www.example.com/a?b=1) 与 [锚点](#top)\u001e![内嵌图](data:image/png;base64,iVBORw0KGgo=)\u001e![本地图](images/a.png)"
+  },
+  {
+   "name": "md_code.md",
+   "full": "# 代码示例\u001e```python\u001eprint('hello')\u001ex = 1 + 1\u001e```\u001e行内 `code` 与 <script> 的转义写法。"
+  },
+  {
+   "name": "md_numbers.md",
+   "full": "# 数据\u001e| 季度 | A | B | C |\u001e|---|---|---|---|\u001e| Q1 | 4111 | 1111 | 1111 |\u001e| Q2 | 13800 | 13800 | 138 |\u001e订单号 20261216-0001。"
+  },
+  {
+   "name": "md_front_matter.md",
+   "full": "---\u001etitle: 季度报告\u001eauthor: 办公助手\u001e---\u001e# 正文\u001e第一段。\u001e第二段。"
+  },
+  {
+   "name": "md_links_refs.md",
+   "full": "# 参考\u001e见 [官网][site] 与 [文档][docs]。\u001e[site]: https://www.example.com/\u001e[docs]: https://docs.example.com/guide \"指南\""
+  },
+  {
+   "name": "txt_notes.txt",
+   "full": "会议记录\u001e时间：2026年12月16日\u001e地点：三楼会议室\u001e议题一：预算\u001e议题二：排期"
+  },
+  {
+   "name": "txt_crlf.txt",
+   "full": "第一行\u001e第二行\u001e第四行"
+  },
+  {
+   "name": "txt_bom.txt",
+   "full": "带字节顺序标记的文本\u001e第二行"
+  },
+  {
+   "name": "txt_numbers.txt",
+   "full": "订单 20261216-0001\u001e金额 1,280.50\u001e编号 4111 1111"
+  },
+  {
+   "name": "txt_wide.txt",
+   "full": "很长的一行：内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容内容"
+  },
+  {
+   "name": "csv_basic.csv",
+   "full": "名称\u001e数量\u001e单价\u001e苹果\u001e10\u001e3.5\u001e香蕉\u001e20\u001e2.25"
+  },
+  {
+   "name": "csv_bom_negative.csv",
+   "full": "项目\u001e金额\u001e备注\u001e收入\u001e1,280.50\u001e含税, 已核对\u001e支出\u001e-960.25\u001ex-y\u001e差额\u001e+320.25\u001e他说\"好\""
+  },
+  {
+   "name": "csv_quoted_newline.csv",
+   "full": "编号\u001e说明\u001e1\u001e第一行\n第二行\u001e2\u001e普通"
+  },
+  {
+   "name": "csv_numbers.csv",
+   "full": "季度\u001eA\u001eB\u001eC\u001eQ1\u001e4111\u001e1111\u001e1111\u001eQ2\u001e13800\u001e13800\u001e138\u001eQ3\u001e-5\u001e-1234.50\u001e+1.2e3\u001eQ4\u001e12%\u001e-3.5%\u001e-"
+  },
+  {
+   "name": "csv_dates.csv",
+   "full": "日期\u001e事件\u001e2026-12-16\u001e发布\u001e2026/12/17\u001e复盘"
+  },
+  {
+   "name": "csv_semicolon_text.csv",
+   "full": "a;b\u001eplain text; more text"
+  }
+ ]
+}

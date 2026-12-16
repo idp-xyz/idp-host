@@ -416,6 +416,9 @@ func (t *turn) loopRebuild() {
 			}
 			kind, f := loopOutcome(c.tool, t.openWorldTool(c.tool), c.args, m.Content, m.Error, m.Host.Signal)
 			g.observe(c.step, kind, c.tool, f)
+			if m.Host.Signal == fileRefusedPrefix+"commit_refused" && t.stageSvc[c.tool] != nil {
+				t.withdrawService(t.stageSvc[c.tool]) // D268: a gateway that refused the commit is not asked again by the next turn of the run
+			}
 		}
 	}
 }

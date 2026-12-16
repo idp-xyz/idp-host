@@ -273,6 +273,7 @@ func buildExamples(t *testing.T) []byte {
 		MediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", Forms: &run.StagedForms{Full: &fullText}, Checked: "text"})
 	add("StagedDelivery", run.StagedDelivery{Stage: strings.Repeat("c4", 16), SHA256: strings.Repeat("5d", 32), Name: "photo.png", Size: 90210, Verdict: "ok", MediaType: "image/png", Checked: "image"})
 	add("StagedDelivery", run.StagedDelivery{Size: 48213, Verdict: "active_content", Detail: "docx.field.DDEAUTO", Name: "季度报告.docx", SHA256: strings.Repeat("3b", 32), MediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"})
+	add("StagedDelivery", run.StagedDelivery{Stage: strings.Repeat("e5", 16), Size: 48213, Verdict: "unreadable", Detail: "zip.overlap", Name: "report.docx", SHA256: strings.Repeat("7a", 32), MediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"})
 	b, err := json.MarshalIndent(examplesFile{
 		Description: "idp.telos.host 1.18.0 的示例：每一个都是 idp-host 实际产出或原样接受的文档（AgentRelease 经 agent.Seal 密封，AgentRun 是 API 返回的运行记录，RunOptions 经 run.ParseOptions 解析后原样往返）。",
 		GeneratedBy: "go test ./internal/run -run TestContract -update",
@@ -876,7 +877,14 @@ func TestContractStagedDeliveryRules(t *testing.T) {
 	check("an unknown verdict", func(m map[string]any) { m["verdict"] = "fine" }, false)
 	check("a detail that is not a word", func(m map[string]any) { m["detail"] = "has a space" }, false)
 	check("a refused one with forms", func(m map[string]any) { m["verdict"] = "unreadable" }, false)
-	check("a refused one with a stage", func(m map[string]any) { delete(m, "forms"); delete(m, "checked"); m["verdict"] = "unreadable" }, false)
+	check("a refused one that carries its stage", func(m map[string]any) { delete(m, "forms"); delete(m, "checked"); m["verdict"] = "unreadable" }, true)
+	check("a refused one with an empty hash", func(m map[string]any) {
+		delete(m, "forms")
+		delete(m, "checked")
+		m["verdict"] = "unreadable"
+		m["sha256"] = ""
+	}, false)
+	check("an ok one with an empty hash", func(m map[string]any) { m["sha256"] = "" }, false)
 	check("a refused one", func(m map[string]any) {
 		for _, key := range []string{"stage", "forms", "checked"} {
 			delete(m, key)
@@ -903,5 +911,83 @@ func TestContractRegistersTheNewFormatsAndTheBoundaryRule(t *testing.T) {
 	// the version of the contract is one place in the schema, and the registry in idp-contracts follows it
 	if id, _ := k.raw["$id"].(string); id != contractID {
 		t.Errorf("$id %q", id)
+	}
+}
+
+// D280: the real results of the sandbox's staging tools (its golden file, tests/corpus/stage_results.json in idp-sandbox, copied to testdata/stage_results.json)
+// are validated against the published schema. The test fails when the file is not there: a check that is not run is a check that was never made.
+func TestTheStagedDeliveriesTheSandboxReallyGivesAreValidAgainstTheSchema(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("testdata", "stage_results.json"))
+	if err != nil {
+		t.Fatalf("the sandbox's golden file of stage results is not in testdata: %v", err)
+	}
+	staged, err := stagedDeliveriesIn(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(staged) < 4 {
+		t.Errorf("%d stage results: a text that passes, an image that passes, a file refused for its content and one that is too large are the least", len(staged))
+	}
+	k := loadContract(t)
+	verdicts := map[string]bool{}
+	for i, raw := range staged {
+		if err := k.validate("StagedDelivery", raw); err != nil {
+			t.Errorf("stage result %d: %v", i, err)
+		}
+		var sd run.StagedDelivery
+		_ = json.Unmarshal(raw, &sd)
+		verdicts[sd.Verdict] = true
+	}
+	if !verdicts["ok"] || len(verdicts) < 2 {
+		t.Errorf("verdicts in the file: %v", verdicts)
+	}
+}
+
+// stagedDeliveriesIn takes the staged deliveries out of a golden file, whatever the sandbox wrapped them in: a list or an object with a list, whose entries are
+// the stagedDelivery itself, or hold one under "stagedDelivery", or are a whole tool result with it in "structuredContent".
+func stagedDeliveriesIn(b []byte) ([]json.RawMessage, error) {
+	var top any
+	if err := json.Unmarshal(b, &top); err != nil {
+		return nil, err
+	}
+	var out []json.RawMessage
+	var walk func(v any, depth int)
+	walk = func(v any, depth int) {
+		switch x := v.(type) {
+		case []any:
+			for _, e := range x {
+				walk(e, depth+1)
+			}
+		case map[string]any:
+			if sd, ok := x["stagedDelivery"]; ok {
+				raw, _ := json.Marshal(sd)
+				out = append(out, raw)
+				return
+			}
+			if _, ok := x["verdict"]; ok {
+				raw, _ := json.Marshal(x)
+				out = append(out, raw)
+				return
+			}
+			for _, e := range x {
+				walk(e, depth+1)
+			}
+		}
+	}
+	walk(top, 0)
+	return out, nil
+}
+
+func TestTheStagedDeliveriesAreFoundWhateverTheyAreWrappedIn(t *testing.T) {
+	for name, doc := range map[string]string{
+		"a list of them":       `[{"verdict":"ok","size":1},{"verdict":"unreadable","size":2}]`,
+		"named results":        `{"results":[{"name":"a","stagedDelivery":{"verdict":"ok","size":1}},{"name":"b","stagedDelivery":{"verdict":"too_large","size":2}}]}`,
+		"whole tool results":   `[{"isError":false,"structuredContent":{"stagedDelivery":{"verdict":"ok","size":1}}},{"isError":true,"structuredContent":{"stagedDelivery":{"verdict":"too_large","size":2}}}]`,
+		"an object of results": `{"text":{"verdict":"ok","size":1},"big":{"verdict":"too_large","size":2}}`,
+	} {
+		got, err := stagedDeliveriesIn([]byte(doc))
+		if err != nil || len(got) != 2 {
+			t.Errorf("%s: %d %v", name, len(got), err)
+		}
 	}
 }
