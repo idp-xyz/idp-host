@@ -1,0 +1,71 @@
+{
+  "results": [
+    {
+      "isError": false,
+      "name": "ok_text",
+      "structuredContent": {
+        "stagedDelivery": {
+          "checked": "text",
+          "forms": {
+            "full": "季度报告\u001e第一段\u001e第二段"
+          },
+          "mediaType": "text/plain",
+          "name": "report.txt",
+          "sha256": "bbfcdf668c236abf473aa3eab20a1cd37ccee68e97b06c8f13706dae6bea3183",
+          "size": 33,
+          "stage": "00000000000000000000000000000000",
+          "verdict": "ok"
+        }
+      },
+      "text": "staged 33 bytes for checking"
+    },
+    {
+      "isError": false,
+      "name": "ok_image",
+      "structuredContent": {
+        "stagedDelivery": {
+          "checked": "image",
+          "mediaType": "image/png",
+          "name": "chart.png",
+          "sha256": "dd8c61bb0d0c314793de3d9d09ca1e6cd21c6d05b1f05b55185a03b37827f8c2",
+          "size": 73,
+          "stage": "00000000000000000000000000000000",
+          "verdict": "ok"
+        }
+      },
+      "text": "staged 73 bytes for checking"
+    },
+    {
+      "isError": false,
+      "name": "refused_content",
+      "structuredContent": {
+        "stagedDelivery": {
+          "detail": "ooxml.macro",
+          "mediaType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          "name": "report.docx",
+          "sha256": "de8bb7ed9c4f8ab879102d7d9be2a611e5f3e8f6238501a1d0cc23f97b24434a",
+          "size": 1115,
+          "stage": "00000000000000000000000000000000",
+          "verdict": "active_content"
+        }
+      },
+      "text": "the file was not accepted: active_content"
+    },
+    {
+      "isError": false,
+      "name": "too_large",
+      "structuredContent": {
+        "stagedDelivery": {
+          "detail": "other",
+          "mediaType": "text/plain",
+          "name": "big.txt",
+          "sha256": "87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7",
+          "size": 2,
+          "stage": "00000000000000000000000000000000",
+          "verdict": "too_large"
+        }
+      },
+      "text": "the file was not accepted: too_large"
+    }
+  ]
+}
