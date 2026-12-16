@@ -1,5 +1,5 @@
 {
-  "description": "idp.telos.host 1.17.0 的示例：每一个都是 idp-host 实际产出或原样接受的文档（AgentRelease 经 agent.Seal 密封，AgentRun 是 API 返回的运行记录，RunOptions 经 run.ParseOptions 解析后原样往返）。",
+  "description": "idp.telos.host 1.18.0 的示例：每一个都是 idp-host 实际产出或原样接受的文档（AgentRelease 经 agent.Seal 密封，AgentRun 是 API 返回的运行记录，RunOptions 经 run.ParseOptions 解析后原样往返）。",
   "generatedBy": "go test ./internal/run -run TestContract -update",
   "examples": [
     {
@@ -914,6 +914,44 @@
         "requestedBy": "eraser-1",
         "status": "pending",
         "updatedAt": "2026-12-02T09:00:00Z"
+      }
+    },
+    {
+      "definition": "StagedDelivery",
+      "value": {
+        "checked": "text",
+        "forms": {
+          "full": "季度报告\u001e一、概述\u001e本季度收入同比增长 12.5%。"
+        },
+        "mediaType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "name": "季度报告.docx",
+        "sha256": "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b",
+        "size": 48213,
+        "stage": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "verdict": "ok"
+      }
+    },
+    {
+      "definition": "StagedDelivery",
+      "value": {
+        "checked": "image",
+        "mediaType": "image/png",
+        "name": "photo.png",
+        "sha256": "5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d",
+        "size": 90210,
+        "stage": "c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4",
+        "verdict": "ok"
+      }
+    },
+    {
+      "definition": "StagedDelivery",
+      "value": {
+        "detail": "docx.field.DDEAUTO",
+        "mediaType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "name": "季度报告.docx",
+        "sha256": "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b",
+        "size": 48213,
+        "verdict": "active_content"
       }
     }
   ]

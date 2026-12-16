@@ -22,22 +22,31 @@ type Metrics struct {
 	memory      *observability.CounterVec
 	interrupted *observability.CounterVec // D47
 	authNeeded  *observability.CounterVec // D61
+	// the events of file delivery (D268)
+	delDropped   *observability.CounterVec
+	delUnchecked *observability.CounterVec
+	delMismatch  *observability.CounterVec
+	withheld     *observability.CounterVec
 }
 
 // NewMetrics registers the worker's instruments.
 func NewMetrics(m *observability.Metrics) *Metrics {
 	return &Metrics{
-		steps:       m.Counter("idp_host_model_steps_total", "Model calls by provider, model and outcome.", "provider", "model", "outcome"),
-		modelSec:    m.Histogram("idp_host_model_seconds", "Model call latency by provider.", observability.DurationBuckets, "provider"),
-		tokens:      m.Counter("idp_host_model_tokens_total", "Tokens by provider, model and kind (prompt, completion).", "provider", "model", "kind"),
-		tools:       m.Counter("idp_host_tool_calls_total", "Tool calls by gateway and outcome.", "gateway", "outcome"),
-		toolSec:     m.Histogram("idp_host_tool_seconds", "Tool call latency by gateway.", observability.DurationBuckets, "gateway"),
-		runs:        m.Counter("idp_host_runs_finished_total", "Run turns by resulting status.", "status"),
-		guards:      m.Counter("idp_host_guard_events_total", "Content guard decisions by kind (input, output) and outcome.", "kind", "outcome"),
-		Claims:      m.Counter("idp_host_claims_total", "Claims by result (served, fenced).", "result"),
-		authNeeded:  m.Counter("idp_host_authorization_required_total", "Tool calls that answered that the member has not authorized the third-party service (D61)."),
-		interrupted: m.Counter("idp_host_tool_interruptions_total", "Tool calls found cut short (D47) by whether they were sent again (resent) and why (worker_stopped, deadline, canceled).", "resent", "reason"),
-		memory:      m.Counter("idp_host_memory_writes_total", "Memory records written to the CMI after completed runs, by outcome (written, replayed, rejected, failed, auth_failed, no_credential).", "outcome"),
+		steps:        m.Counter("idp_host_model_steps_total", "Model calls by provider, model and outcome.", "provider", "model", "outcome"),
+		modelSec:     m.Histogram("idp_host_model_seconds", "Model call latency by provider.", observability.DurationBuckets, "provider"),
+		tokens:       m.Counter("idp_host_model_tokens_total", "Tokens by provider, model and kind (prompt, completion).", "provider", "model", "kind"),
+		tools:        m.Counter("idp_host_tool_calls_total", "Tool calls by gateway and outcome.", "gateway", "outcome"),
+		toolSec:      m.Histogram("idp_host_tool_seconds", "Tool call latency by gateway.", observability.DurationBuckets, "gateway"),
+		runs:         m.Counter("idp_host_runs_finished_total", "Run turns by resulting status.", "status"),
+		guards:       m.Counter("idp_host_guard_events_total", "Content guard decisions by kind (input, output) and outcome.", "kind", "outcome"),
+		Claims:       m.Counter("idp_host_claims_total", "Claims by result (served, fenced).", "result"),
+		authNeeded:   m.Counter("idp_host_authorization_required_total", "Tool calls that answered that the member has not authorized the third-party service (D61)."),
+		interrupted:  m.Counter("idp_host_tool_interruptions_total", "Tool calls found cut short (D47) by whether they were sent again (resent) and why (worker_stopped, deadline, canceled).", "resent", "reason"),
+		delDropped:   m.Counter("idp_host_delivery_tool_dropped_total", "Delivering tools of a gateway with a delivery service that were not offered because the operator did not configure them (D268)."),
+		delUnchecked: m.Counter("idp_host_delivery_unchecked_total", "Files delivered without the two stages: a gateway with no delivery service configured (D268)."),
+		delMismatch:  m.Counter("idp_host_delivery_mismatch_total", "Commits whose delivered file is not the stage that was committed (D268): an alarm."),
+		withheld:     m.Counter("idp_host_file_withheld_total", "Files that were not delivered, by reason (D268).", "reason"),
+		memory:       m.Counter("idp_host_memory_writes_total", "Memory records written to the CMI after completed runs, by outcome (written, replayed, rejected, failed, auth_failed, no_credential).", "outcome"),
 	}
 }
 
@@ -75,3 +84,25 @@ func (m *Metrics) MemoryWrite(outcome string) { m.memory.Inc(outcome) }
 
 // AuthorizationRequired implements the harness's authorizationMetrics (D61).
 func (m *Metrics) AuthorizationRequired() { m.authNeeded.Inc() }
+
+// withheldReasons are the reasons of idp.host/file.withheld, the words the HOST wrote; anything else is counted as "other".
+var withheldReasons = map[string]bool{"active_content": true, "unreadable": true, "encrypted": true, "not_allowed": true, "too_large": true, "check_oom": true, "check_timeout": true,
+	"check_failed": true, "member_text_blocked": true, "stage_gone": true, "busy": true, "capacity": true, "rate_limited": true, "stage_malformed": true, "stage_mismatch": true,
+	"no_delivery": true, "commit_refused": true, "commit_failed": true, "delivery_unknown": true}
+
+// DeliveryEvent implements the harness's deliveryMetrics (D268).
+func (m *Metrics) DeliveryEvent(kind, detail string) {
+	switch kind {
+	case "tool_dropped":
+		m.delDropped.Inc()
+	case "unchecked":
+		m.delUnchecked.Inc()
+	case "mismatch":
+		m.delMismatch.Inc()
+	case "withheld":
+		if !withheldReasons[detail] {
+			detail = "other"
+		}
+		m.withheld.Inc(detail)
+	}
+}

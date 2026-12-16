@@ -208,3 +208,39 @@ func TestAFullSizeReadOfIdpWebIsAccepted(t *testing.T) {
 		t.Error("the worst case of a full-size read is over a cap")
 	}
 }
+
+// D268: a delivery service's stagedDelivery is taken out of structuredContent as the result is decoded: nothing that reads the result sees it, whether the
+// result has a text block or only a structured part (whose text would be the structured part), and whatever the key is spelt like.
+func TestTheStagedDeliveryIsTakenOutWhenAResultIsDecoded(t *testing.T) {
+	staged := `{"stage":"` + strings.Repeat("a", 32) + `","forms":{"full":"secret words"}}`
+	for name, tc := range map[string]struct {
+		raw        string
+		wantStaged bool
+		structured string
+	}{
+		"only the staged part":                    {`{"content":[],"structuredContent":{"stagedDelivery":` + staged + `}}`, true, ""},
+		"with a text block":                       {`{"content":[{"type":"text","text":"staged"}],"structuredContent":{"stagedDelivery":` + staged + `}}`, true, ""},
+		"beside another member":                   {`{"content":[],"structuredContent":{"stagedDelivery":` + staged + `,"ok":true}}`, true, `{"ok":true}`},
+		"an escaped key":                          {`{"content":[],"structuredContent":{"staged\u0044elivery":` + staged + `}}`, true, ""},
+		"another case of the key":                 {`{"content":[],"structuredContent":{"StagedDelivery":` + staged + `}}`, false, ""},
+		"no staged part":                          {`{"content":[],"structuredContent":{"deliveredFile":{"ref":"f"}}}`, false, `{"deliveredFile":{"ref":"f"}}`},
+		"a structured part that is not an object": {`{"content":[],"structuredContent":[1,2]}`, false, `[1,2]`},
+	} {
+		res, err := ParseCallResult([]byte(tc.raw))
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		if strings.Contains(res.Text(1<<20), "secret words") || strings.Contains(string(res.StructuredContent), "secret") {
+			t.Errorf("%s: it is in the result: %q %s", name, res.Text(1<<20), res.StructuredContent)
+		}
+		if (len(res.Staged) > 0) != tc.wantStaged || tc.wantStaged && !strings.Contains(string(res.Staged), "secret words") {
+			t.Errorf("%s: staged %s", name, res.Staged)
+		}
+		if tc.structured != "" && string(res.StructuredContent) != tc.structured {
+			t.Errorf("%s: structured %s", name, res.StructuredContent)
+		}
+		if tc.structured == "" && len(res.StructuredContent) != 0 {
+			t.Errorf("%s: structured %s", name, res.StructuredContent)
+		}
+	}
+}

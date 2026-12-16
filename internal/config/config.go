@@ -30,7 +30,20 @@ type File struct {
 	Files       *Files       `yaml:"files"`       // which of a member's files may reach an external model (ADR-0001 D43)
 	Structured  *Structured  `yaml:"structured"`  // the HOST's own limits for structured answers (ADR-0001 D136)
 	Images      *Images      `yaml:"images"`      // what an image may be before it is shown to a model, and how many a run may have (D203)
+	// ToolTimeoutSeconds is how long one call of a gateway tool may take (default 60). A gateway with `deliveries` needs at least 55: one staging call
+	// is up to 50 seconds (queue 5, render 20, check 20, reads and writes 5) and must end before the HOST gives up on it (D268).
+	ToolTimeoutSeconds int `yaml:"toolTimeoutSeconds"`
 }
+
+// Delivery is the delivery service of a gateway (D268): the tools that stage a file, and the two that the HOST alone calls to commit or discard it.
+type Delivery struct {
+	Stage   []string `yaml:"stage"`   // the staging tools, by their exposed names (sandbox__sandbox_export_file)
+	Commit  string   `yaml:"commit"`  // the one tool that gets the write ticket
+	Discard string   `yaml:"discard"` // the tool that drops a stage the HOST refused
+}
+
+// ToolTimeout is the configured limit of one gateway tool call (zero: the harness's default).
+func (f *File) ToolTimeout() time.Duration { return time.Duration(f.ToolTimeoutSeconds) * time.Second }
 
 // Images are the limits of the images a member attaches (D203, D204). The defaults need no configuration.
 type Images struct {
@@ -638,6 +651,9 @@ type Gateway struct {
 	// call although the gateway lists them as read-only; it is not neverResendTools, which says nothing about running together.
 	ParallelCalls   int      `yaml:"parallelCalls"`
 	SequentialTools []string `yaml:"sequentialTools"`
+	// Deliveries makes the gateway a two-stage one for the files it delivers (D268). Without it the gateway delivers as before, unchecked, and the HOST says
+	// so in its log and its metrics; the direct mode is kept for the window of the change only.
+	Deliveries []Delivery `yaml:"deliveries"`
 }
 
 // GatewayAuth is how the HOST authenticates to the gateway on the user's behalf.
@@ -943,6 +959,9 @@ func Load(path string) (*File, error) {
 		default:
 			return nil, fmt.Errorf("gateway %s: auth.mode must be delegation or static", g.Name)
 		}
+		if err := validateDeliveries(g.Name, g.Deliveries); err != nil {
+			return nil, err
+		}
 		if g.ParallelCalls < 0 || g.ParallelCalls > 32 {
 			return nil, fmt.Errorf("gateway %s: parallelCalls must be within [0, 32] (0 is the default, 1 is one call at a time)", g.Name)
 		}
@@ -954,7 +973,47 @@ func Load(path string) (*File, error) {
 			}
 		}
 	}
+	if f.ToolTimeoutSeconds < 0 {
+		return nil, errors.New("toolTimeoutSeconds must not be negative")
+	}
+	for _, g := range f.Gateways {
+		if len(g.Deliveries) > 0 && f.ToolTimeoutSeconds != 0 && f.ToolTimeoutSeconds < 55 {
+			return nil, fmt.Errorf("gateway %s delivers in two stages: toolTimeoutSeconds must be at least 55 (one staging call takes up to 50 s), not %d", g.Name, f.ToolTimeoutSeconds)
+		}
+	}
 	return &f, nil
+}
+
+// validateDeliveries checks the delivery entries of a gateway (D268): every tool of an entry has the same target prefix (the part before the last "__"),
+// a name appears once in the whole gateway, and the commit and discard tools are tools of their own.
+func validateDeliveries(gateway string, ds []Delivery) error {
+	seen := map[string]bool{}
+	prefix := func(name string) string {
+		if i := strings.LastIndex(name, "__"); i > 0 && i+2 < len(name) {
+			return name[:i]
+		}
+		return ""
+	}
+	for i, d := range ds {
+		where := fmt.Sprintf("gateway %s: deliveries[%d]", gateway, i)
+		if len(d.Stage) == 0 || d.Commit == "" || d.Discard == "" {
+			return fmt.Errorf("%s: stage, commit and discard are all needed", where)
+		}
+		names := append(append([]string(nil), d.Stage...), d.Commit, d.Discard)
+		want := prefix(d.Commit)
+		for _, n := range names {
+			switch {
+			case prefix(n) == "":
+				return fmt.Errorf("%s: %q is not a tool name with a target prefix (target__tool)", where, n)
+			case prefix(n) != want:
+				return fmt.Errorf("%s: %q has another target prefix than %q: one delivery service is one target", where, n, d.Commit)
+			case seen[n]:
+				return fmt.Errorf("%s: %q is named twice", where, n)
+			}
+			seen[n] = true
+		}
+	}
+	return nil
 }
 
 func errEOF(err error) error {

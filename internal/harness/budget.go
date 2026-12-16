@@ -220,8 +220,8 @@ func (t *turn) salvage() (int, error) {
 			}
 		}
 		ok, res, err = t.salvageCall(t.toolNamed("sandbox_export_file"), exportArgs)
-		if err != nil || !ok {
-			return delivered, err
+		if err != nil || !ok && !t.stageWithheld {
+			return delivered, err // (a file the two stages did not deliver is that file's end: the next one is tried, D268)
 		}
 		if exportSucceeded(res) {
 			delivered++
@@ -278,6 +278,9 @@ func (t *turn) sandboxState() (ws string, imported, exported map[string]bool) {
 			kind[c.ID] = base
 			paths[c.ID] = workspacePath(args.Path) // ./in/a.pdf and in/a.pdf are one file
 			workspaces[c.ID] = args.WorkspaceID
+		}
+		if m.Role == "tool" && m.Error != "" && m.Host != nil && fileHandled(m.Host.Signal) && kind[m.ToolCallID] == "sandbox_export_file" && paths[m.ToolCallID] != "" {
+			exported[paths[m.ToolCallID]] = true // D268: a file refused for what it is (not for a moment) is dealt with: it is not asked for again
 		}
 		if m.Role != "tool" || m.Error != "" {
 			continue

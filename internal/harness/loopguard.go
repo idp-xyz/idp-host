@@ -577,6 +577,11 @@ func (t *turn) undelivered() bool {
 			_ = json.Unmarshal([]byte(c.Function.Arguments), &args)
 			kind[c.ID], paths[c.ID] = base, workspacePath(args.Path)
 		}
+		if m.Role == agui.RoleTool && m.Error != "" && m.Host != nil && m.Host.Run == t.rc.Run.ID && fileHandled(m.Host.Signal) && kind[m.ToolCallID] == "sandbox_export_file" {
+			delete(written, paths[m.ToolCallID]) // D268: a file refused for what it is was dealt with: the run is not nudged to deliver it again
+			ran = false
+			continue
+		}
 		if m.Role != agui.RoleTool || m.Error != "" || m.Host == nil || m.Host.Run != t.rc.Run.ID {
 			continue
 		}

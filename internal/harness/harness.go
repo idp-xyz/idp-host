@@ -106,6 +106,8 @@ type Gateway struct {
 	// even though the gateway lists them as read-only (an upstream with a rate limit, a tool whose reads share a cursor).
 	ParallelCalls   int
 	SequentialTools []string
+	// Deliveries is the gateway's delivery service, when the operator configured one (D268): the gateway delivers in two stages.
+	Deliveries []Delivery
 }
 
 // credentialLeeway: a delegated credential this close to its expiry is renewed before a gateway call.
@@ -132,12 +134,16 @@ type authorizationMetrics interface {
 
 // Harness runs claims.
 type Harness struct {
-	Store     Store
-	Providers *model.Registry
-	Gateways  map[string]*Gateway
-	Metrics   Metrics
-	Log       *slog.Logger
-	Now       func() time.Time
+	// CheckBudget is how long the HOST may take, from the staged delivery it receives to the commit it sends, to check the file (default 60 s, D268).
+	CheckBudget time.Duration
+	checkOnce   sync.Once
+	checkSem    chan struct{}
+	Store       Store
+	Providers   *model.Registry
+	Gateways    map[string]*Gateway
+	Metrics     Metrics
+	Log         *slog.Logger
+	Now         func() time.Time
 	// Classifiers are the external output classifiers of the HOST configuration, by name (D28).
 	Classifiers map[string]guard.Classifier
 	// Router orders model candidates (D29); nil means a fresh router per harness.
@@ -280,6 +286,9 @@ type turn struct {
 	waiting        bool                                 // a delegated call's child run has not ended yet
 	output         *guard.Output                        // the tenant's and the release's output filter (D28)
 	flagged        map[string]bool                      // untrusted content already reported in this turn (D27)
+	stageWithheld  bool                                 // the last call was a file that the two stages did not deliver (the salvage goes on to the next file)
+	stageSvc       map[string]*Delivery                 // staging tool -> its delivery service, for the services whose commit and discard tool this turn's list has (D268)
+	serviceOnly    map[string]bool                      // the commit and discard tools of a delivery service: never offered, never called by a model
 	nameMarks      map[string]nameMarker                // delivering tool -> the property that is its file name (D262)
 	fileProps      map[string]map[string]string         // gateway tool -> property -> fileAttachment | fileDelivery (D37)
 	cred           *credential.Token                    // the run's delegated gateway credential, as last loaded or renewed (D38)
@@ -768,9 +777,22 @@ func (t *turn) prepareTools() error {
 		if err != nil {
 			return h.fail(t.ctx, t.claim, run.FailGateway, "tools/list failed: "+sanitize(err))
 		}
+		t.planDeliveries(gw, tools) // D268: the delivery service's own tools, and the staging tools that may be offered
 		for _, tool := range tools {
 			if !t.def.Tools.Allows(tool.Name) {
 				continue
+			}
+			if t.serviceOnly[tool.Name] {
+				continue // D268: the commit and discard tools are the HOST's: no model is offered them, in any mode, whatever the release allows
+			}
+			if len(gw.Deliveries) > 0 {
+				if props := fileProperties(tool.InputSchema); hasFormat(props, fileDelivery) && (t.stageSvc[tool.Name] == nil || tool.Annotations.ReadOnlyHint) {
+					// two-stage mode: a tool that takes a file to deliver and is not a staging tool of a ready service (or says it only reads, which would put it in a
+					// parallel group) is not offered: it would be given the write ticket
+					h.Log.Warn("a delivering tool is not offered: it is not a staging tool of a delivery service", "gateway", gw.Name, "tool", tool.Name)
+					t.deliveryEvent("tool_dropped", "")
+					continue
+				}
 			}
 			if agent.Reserved(tool.Name) {
 				h.Log.Warn("gateway tool uses a reserved prefix and is ignored", "tool", tool.Name)
@@ -865,6 +887,15 @@ func (t *turn) prepareTools() error {
 }
 
 // fileProperties returns the top-level properties of a tool's input schema that take a member's file.
+func hasFormat(props map[string]string, format string) bool {
+	for _, f := range props {
+		if f == format {
+			return true
+		}
+	}
+	return false
+}
+
 func fileProperties(schema json.RawMessage) map[string]string {
 	var s struct {
 		Properties map[string]struct {
@@ -937,7 +968,13 @@ func (t *turn) fileArguments(tc run.ToolCall) (json.RawMessage, bool, string, er
 			if !in.Delivery || t.tickets == nil || t.tickets.Write == "" {
 				return nil, false, "files cannot be delivered from this request", nil
 			}
-			ticket, delivers = t.tickets.Write, true
+			if t.stageSvc[tc.Tool] != nil {
+				ticket, delivers = "output", true // D268: a staging tool is given no ticket: the commit tool gets it, after the check
+			} else if len(t.gateway.Deliveries) > 0 {
+				return nil, false, "this tool is not available to this run", nil // two-stage mode: no other tool is given a write ticket
+			} else {
+				ticket, delivers = t.tickets.Write, true
+			}
 		}
 		args[name], _ = json.Marshal(ticket)
 	}
@@ -1455,14 +1492,15 @@ type callOutcome struct {
 	authConn               string            // D61: the connection the member has not authorized, when the result says so
 	deliver                *agui.Event       // the file.delivered event of a delivering call
 	res                    *mcpclient.CallResult
-	signal                 string // D156: how the call failed, as the loop guard reads it (class[:code], or "ignored"); the HOST's note on the message
-	advice                 string // the loop guard's advice, which the model reads after the result
-	adviceKind             string // agui.AdviceProgress for the progress check's advice (D211); "" for a failure's
-	ok                     bool   // the call went through and the tool did not report an error
-	interrupted            bool   // the deadline or a cancel reached the call (D46)
-	failure                error  // the credential cannot be used (D38), or a store error from asking for it: the run ends with it
-	err                    error  // a store error before the call was sent
-	skipped                bool   // a group's call that was not started
+	signal                 string       // D156: how the call failed, as the loop guard reads it (class[:code], or "ignored"); the HOST's note on the message
+	advice                 string       // the loop guard's advice, which the model reads after the result
+	adviceKind             string       // agui.AdviceProgress for the progress check's advice (D211); "" for a failure's
+	ok                     bool         // the call went through and the tool did not report an error
+	interrupted            bool         // the deadline or a cancel reached the call (D46)
+	failure                error        // the credential cannot be used (D38), or a store error from asking for it: the run ends with it
+	err                    error        // a store error before the call was sent
+	skipped                bool         // a group's call that was not started
+	extra                  []agui.Event // events written with the call's answer (file.withheld, D268)
 }
 
 // execute runs a confirmed or automatic call: a sub-agent delegation, a resource read, or a gateway
@@ -1470,6 +1508,7 @@ type callOutcome struct {
 func (t *turn) execute(tc run.ToolCall) (bool, error) {
 	h := t.h
 	t.lastResult = nil
+	t.stageWithheld = false
 	if t.stopping() {
 		return false, errStopped // boundary 5 (D47): no call is started once the worker was told to stop; this one stays as it is
 	}
@@ -1524,6 +1563,7 @@ func (t *turn) settleOutcome(tc run.ToolCall, o callOutcome) (bool, error) {
 		}
 	}
 	var events []agui.Event
+	events = append(events, o.extra...)
 	if o.authConn != "" {
 		events = append(events, agui.Custom(agui.CustomAuthorizationRequired, map[string]any{"toolCallId": tc.ID, "tool": tc.Tool, "connection": o.authConn}))
 	}
@@ -1605,6 +1645,20 @@ func (t *turn) invoke(ctx context.Context, tc run.ToolCall, args json.RawMessage
 		}
 		return callOutcome{state: run.CallFailed, errText: "tool call failed: " + t.toolCallError(err), signal: signalForError(err, timedOut)}
 	}
+	if svc := t.stageSvc[tc.Tool]; svc != nil && delivers {
+		// D268: a staging tool: the file is checked and committed or discarded; what the model reads is what the HOST wrote of it
+		if o, handled := t.stageOutcome(ctx, tc, svc, args, res, start); handled {
+			outcome := "ok"
+			if !o.ok {
+				outcome = "tool_error"
+			}
+			if h.Metrics != nil && !o.interrupted && o.failure == nil && o.err == nil {
+				h.Metrics.ToolCall(t.gateway.Name, outcome, h.Now().Sub(start))
+			}
+			return o
+		}
+	}
+	res.Staged = nil // a result of any other call: nothing reads a staged delivery there (D268)
 	text := t.redactTickets(res.Text(t.limits.ToolResultBytes))
 	// D72: in a run that numbers citations what a tool returns cannot carry a number of its own. The text of an outward tool's result is
 	// handled when it is numbered (answerWeb); everything else - the tool that failed, the sandbox, any other gateway tool - is neutralised here.
@@ -1632,6 +1686,7 @@ func (t *turn) invoke(ctx context.Context, tc run.ToolCall, args json.RawMessage
 	if delivers {
 		if ev, ok := delivered(tc, res); ok {
 			o.deliver = &ev
+			t.deliveryEvent("unchecked", "") // D268: the direct mode: a file that was delivered without the two stages
 		}
 	}
 	// D49, D70, D71: the citations of a tool that sends content outside the enterprise become sources of this run, numbered by the HOST

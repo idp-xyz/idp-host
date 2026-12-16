@@ -32,7 +32,7 @@ var update = flag.Bool("update", false, "regenerate api/contracts/examples.json 
 
 const (
 	contractDir = "../../api/contracts"
-	contractID  = "urn:idp:telos:host:1.17.0"
+	contractID  = "urn:idp:telos:host:1.18.0"
 )
 
 type noLoader struct{}
@@ -268,8 +268,13 @@ func buildExamples(t *testing.T) []byte {
 	at := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
 	add("Erasure", postgres.Erasure{ID: "0f9a6c2e-5a3b-4f0e-9a52-2f6f7f0a1c11", Status: "pending", RequestedBy: "eraser-1", ApprovedBy: "eraser-2", ReasonDigest: strings.Repeat("ab", 32), Attempts: 1, CreatedAt: at, UpdatedAt: at,
 		Domains: map[string]postgres.Domain{"conversations": {Status: "done", Rows: 14, At: at}, "credentials": {Status: "pending"}}})
+	fullText := "季度报告\x1e一、概述\x1e本季度收入同比增长 12.5%。"
+	add("StagedDelivery", run.StagedDelivery{Stage: strings.Repeat("a1", 16), SHA256: strings.Repeat("3b", 32), Name: "季度报告.docx", Size: 48213, Verdict: "ok",
+		MediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", Forms: &run.StagedForms{Full: &fullText}, Checked: "text"})
+	add("StagedDelivery", run.StagedDelivery{Stage: strings.Repeat("c4", 16), SHA256: strings.Repeat("5d", 32), Name: "photo.png", Size: 90210, Verdict: "ok", MediaType: "image/png", Checked: "image"})
+	add("StagedDelivery", run.StagedDelivery{Size: 48213, Verdict: "active_content", Detail: "docx.field.DDEAUTO", Name: "季度报告.docx", SHA256: strings.Repeat("3b", 32), MediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"})
 	b, err := json.MarshalIndent(examplesFile{
-		Description: "idp.telos.host 1.17.0 的示例：每一个都是 idp-host 实际产出或原样接受的文档（AgentRelease 经 agent.Seal 密封，AgentRun 是 API 返回的运行记录，RunOptions 经 run.ParseOptions 解析后原样往返）。",
+		Description: "idp.telos.host 1.18.0 的示例：每一个都是 idp-host 实际产出或原样接受的文档（AgentRelease 经 agent.Seal 密封，AgentRun 是 API 返回的运行记录，RunOptions 经 run.ParseOptions 解析后原样往返）。",
 		GeneratedBy: "go test ./internal/run -run TestContract -update",
 		Examples:    out,
 	}, "", "  ")
@@ -385,7 +390,7 @@ func TestContractFieldsMatchGo(t *testing.T) {
 		"RunOptions": run.Options{}, "SubagentRef": agent.SubagentRef{}, "EmbeddedSubagent": agent.EmbeddedSubagent{}, "SkillMerge": agent.SkillMerge{}, "Resource": agent.Resource{},
 		"Guards": agent.Guards{}, "InputGuard": agent.InputGuard{}, "OutputGuard": agent.OutputGuard{}, "Evaluation": agent.Evaluation{}, "EvalCase": agent.EvalCase{}, "Expectation": agent.Expectation{},
 		"Routing": agent.Routing{}, "Output": agent.Output{}, "Candidate": agent.Candidate{}, "A2ARef": agent.A2ARef{}, "ContextPolicy": agent.ContextPolicy{},
-		"FileAttachment": run.Attachment{}, "FileDelivery": run.Delivery{}, "RunSource": run.WebSource{}, "KnowledgeSource": run.KnowledgeSource{}, "SourceLocator": run.Locator{}, "Erasure": postgres.Erasure{}, "ErasureDomain": postgres.Domain{}}
+		"FileAttachment": run.Attachment{}, "FileDelivery": run.Delivery{}, "RunSource": run.WebSource{}, "KnowledgeSource": run.KnowledgeSource{}, "SourceLocator": run.Locator{}, "Erasure": postgres.Erasure{}, "ErasureDomain": postgres.Domain{}, "StagedDelivery": run.StagedDelivery{}}
 	for def, zero := range closed {
 		d, ok := defs[def].(map[string]any)
 		if !ok {
@@ -837,5 +842,66 @@ func TestMergingAKnowledgeSourceKeepsTheFirstLocator(t *testing.T) {
 	s.Merge(&run.SourceBatch{Items: []run.Source{c}})
 	if len(s.Items) != 1 || s.Items[0].Locator == nil || s.Items[0].Locator.Page != 3 || s.Conflicts != 0 {
 		t.Errorf("%+v", s)
+	}
+}
+
+// D268: the rules of a StagedDelivery that the schema can say: what an ok verdict must have, what a refused one must not, and nothing unknown.
+func TestContractStagedDeliveryRules(t *testing.T) {
+	k := loadContract(t)
+	ok := func() map[string]any {
+		return map[string]any{"stage": strings.Repeat("a", 32), "sha256": strings.Repeat("b", 64), "name": "a.docx", "size": 10, "mediaType": "application/octet-stream",
+			"verdict": "ok", "forms": map[string]any{"full": "x\u001ey"}, "checked": "text"}
+	}
+	check := func(name string, mutate func(m map[string]any), valid bool) {
+		m := ok()
+		mutate(m)
+		raw, _ := json.Marshal(m)
+		err := k.validate("StagedDelivery", raw)
+		if (err == nil) != valid {
+			t.Errorf("%s: valid=%v, want %v: %v", name, err == nil, valid, err)
+		}
+	}
+	check("an ok one", func(m map[string]any) {}, true)
+	check("an ok image", func(m map[string]any) { delete(m, "forms"); m["checked"] = "image" }, true)
+	check("a partial text", func(m map[string]any) { m["checked"] = "partial" }, true)
+	for _, key := range []string{"stage", "sha256", "name", "mediaType", "checked", "forms", "verdict", "size"} {
+		check("an ok one without "+key, func(m map[string]any) { delete(m, key) }, false)
+	}
+	check("an image with forms", func(m map[string]any) { m["checked"] = "image" }, false)
+	check("an unknown field", func(m map[string]any) { m["extra"] = 1 }, false)
+	check("an unknown form", func(m map[string]any) { m["forms"] = map[string]any{"full": "x", "visible": "x"} }, false)
+	check("forms without full", func(m map[string]any) { m["forms"] = map[string]any{} }, false)
+	check("a stage that is not 32 hex", func(m map[string]any) { m["stage"] = "xyz" }, false)
+	check("a hash that is not 64 hex", func(m map[string]any) { m["sha256"] = "ab" }, false)
+	check("an unknown verdict", func(m map[string]any) { m["verdict"] = "fine" }, false)
+	check("a detail that is not a word", func(m map[string]any) { m["detail"] = "has a space" }, false)
+	check("a refused one with forms", func(m map[string]any) { m["verdict"] = "unreadable" }, false)
+	check("a refused one with a stage", func(m map[string]any) { delete(m, "forms"); delete(m, "checked"); m["verdict"] = "unreadable" }, false)
+	check("a refused one", func(m map[string]any) {
+		for _, key := range []string{"stage", "forms", "checked"} {
+			delete(m, key)
+		}
+		m["verdict"] = "unreadable"
+		m["detail"] = "zip.overlap"
+	}, true)
+}
+
+// D268: the formats of tool inputs that 1.18.0 registers, and the rule of the boundary, are in the published description.
+func TestContractRegistersTheNewFormatsAndTheBoundaryRule(t *testing.T) {
+	k := loadContract(t)
+	desc, _ := k.raw["description"].(string)
+	for _, want := range []string{"idp-delivery-commit", "idp-delivery-discard", "idp-file-name", "idp-pdf-name", "U+001E", "逐段检查", "idp.host/file.withheld", "stagedDelivery", "deliveries", "toolTimeoutSeconds"} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("the description of the contract does not mention %s", want)
+		}
+	}
+	defs, _ := k.raw["$defs"].(map[string]any)
+	sd, _ := defs["StagedDelivery"].(map[string]any)
+	if d, _ := sd["description"].(string); !strings.Contains(d, "U+001E") || !strings.Contains(d, "逐段检查") {
+		t.Error("StagedDelivery does not state the boundary rule")
+	}
+	// the version of the contract is one place in the schema, and the registry in idp-contracts follows it
+	if id, _ := k.raw["$id"].(string); id != contractID {
+		t.Errorf("$id %q", id)
 	}
 }

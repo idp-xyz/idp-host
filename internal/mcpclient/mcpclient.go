@@ -353,6 +353,44 @@ type CallResult struct {
 	Content           []ContentBlock  `json:"content"`
 	StructuredContent json.RawMessage `json:"structuredContent,omitempty"`
 	IsError           bool            `json:"isError,omitempty"`
+	// Staged is the stagedDelivery a delivery service's staging tool returned (D268): taken out of structuredContent as the result is decoded, so that
+	// nothing that reads the result (its text, its signal, its citations, its structured part) can see it. Only the delivery code reads it, and only
+	// for a call of a tool the operator configured as a staging tool; for any other it is dropped there.
+	Staged json.RawMessage `json:"-"`
+}
+
+// stagedKey is the member of structuredContent that carries the staged delivery (contract idp.telos.host 1.18.0).
+const stagedKey = "stagedDelivery"
+
+// stripStaged takes stagedDelivery out of a result's structuredContent. The exact key is kept as res.Staged; a key that differs from it only by case
+// is removed and ignored (no reader honours it). What is left of structuredContent is what it was, without the key; nothing left is no structured part.
+func stripStaged(res *CallResult) {
+	// (a key written with an escape, "staged\u0044elivery", is the same key to a decoder: any escape is a reason to decode)
+	if len(res.StructuredContent) == 0 || !bytes.Contains(bytes.ToLower(res.StructuredContent), []byte(strings.ToLower(stagedKey))) && !bytes.Contains(res.StructuredContent, []byte(`\`)) {
+		return
+	}
+	var m map[string]json.RawMessage
+	if json.Unmarshal(res.StructuredContent, &m) != nil {
+		return // not an object (or not JSON): nothing is read from it here, and no reader looks for the key in it
+	}
+	found := false
+	for k, v := range m {
+		if strings.EqualFold(k, stagedKey) {
+			if k == stagedKey {
+				res.Staged = v
+			}
+			delete(m, k)
+			found = true
+		}
+	}
+	if !found {
+		return
+	}
+	if len(m) == 0 {
+		res.StructuredContent = nil
+		return
+	}
+	res.StructuredContent, _ = json.Marshal(m)
 }
 
 // capped is a string builder that keeps at most max bytes (plus what finishing a rune needs) and counts all it was given, so
@@ -444,6 +482,11 @@ func (c *Client) CallTool(ctx context.Context, endpoint, bearer, name string, ar
 	if err != nil {
 		return nil, err
 	}
+	return ParseCallResult(raw)
+}
+
+// ParseCallResult decodes the result of a tools/call. The staged delivery is taken out of it here (D268), before anything reads the result.
+func ParseCallResult(raw []byte) (*CallResult, error) {
 	var out CallResult
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, errors.New("malformed tools/call result")
@@ -451,6 +494,7 @@ func (c *Client) CallTool(ctx context.Context, endpoint, bearer, name string, ar
 	if out.Content == nil {
 		out.Content = []ContentBlock{}
 	}
+	stripStaged(&out)
 	return &out, nil
 }
 

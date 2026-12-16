@@ -355,7 +355,15 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 		if err != nil {
 			return fmt.Errorf("gateway %s: %w", g.Name, err)
 		}
-		gw := &harness.Gateway{Name: g.Name, Endpoint: endpoint, ExternalTools: g.ExternalTools, ConfirmTools: g.ConfirmTools, NeverResendTools: g.NeverResendTools, ParallelCalls: g.ParallelCalls, SequentialTools: g.SequentialTools, Client: &mcpclient.Client{HTTP: mcpclient.NewHTTPClient(60*time.Second, tlsCfg), Info: mcpclient.ClientInfo{Name: "idp-host", Version: version}}}
+		var deliveries []harness.Delivery
+		for _, d := range g.Deliveries {
+			deliveries = append(deliveries, harness.Delivery{Stage: d.Stage, Commit: d.Commit, Discard: d.Discard})
+		}
+		if len(deliveries) == 0 {
+			// D268: no delivery service configured: the gateway delivers as before, without the two-stage check; the mode is for the window of the change only
+			log.Warn("gateway has no deliveries configured: a file it delivers is not checked by the HOST (direct mode, to be removed)", "gateway", g.Name)
+		}
+		gw := &harness.Gateway{Name: g.Name, Deliveries: deliveries, Endpoint: endpoint, ExternalTools: g.ExternalTools, ConfirmTools: g.ConfirmTools, NeverResendTools: g.NeverResendTools, ParallelCalls: g.ParallelCalls, SequentialTools: g.SequentialTools, Client: &mcpclient.Client{HTTP: mcpclient.NewHTTPClient(max(60*time.Second, cfg.ToolTimeout()+5*time.Second), tlsCfg), Info: mcpclient.ClientInfo{Name: "idp-host", Version: version}}}
 		auth := api.GatewayAuth{Endpoint: endpoint, Client: gw.Client} // D51: the API reads the catalogue at run creation
 		switch g.Auth.Mode {
 		case "static":
@@ -492,7 +500,7 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 	wctx, cancelWorkers := context.WithCancel(ctx)
 	defer cancelWorkers()
 	if workers > 0 {
-		h := &harness.Harness{Store: store, Providers: registry, Gateways: gateways, Classifiers: classifiers, A2A: a2aClient, CMI: cmiClient, CMIKey: cmiKey, CMIToken: cmiToken, CMIRefresh: cmiRefresh, Router: router, Remember: remember, Retry: retry, ModelContext: cfg.ModelContext(), ModelOutput: cfg.ModelOutput(), ProviderSettings: settings, Metrics: worker.NewMetrics(metrics), Log: log, ModelImages: cfg.ModelImages()}
+		h := &harness.Harness{Store: store, Providers: registry, Gateways: gateways, Classifiers: classifiers, A2A: a2aClient, CMI: cmiClient, CMIKey: cmiKey, CMIToken: cmiToken, CMIRefresh: cmiRefresh, Router: router, Remember: remember, Retry: retry, ModelContext: cfg.ModelContext(), ModelOutput: cfg.ModelOutput(), ProviderSettings: settings, Metrics: worker.NewMetrics(metrics), Log: log, ModelImages: cfg.ModelImages(), ToolTimeout: cfg.ToolTimeout()}
 		if h.Images, err = imageConfig(cfg, filePolicy); err != nil { // D202: how the images are fetched and prepared; without files.viewUrl none is shown
 			return err
 		}
