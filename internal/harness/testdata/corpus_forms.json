@@ -53,6 +53,11 @@
    "full": "带段落编号的段落。\u001e第二段，编号只在属性里，不在文字里。\u001e段落编号"
   },
   {
+   "name": "docx_pd_card_number.docx",
+   "full": "银行卡：6222 0212 3456 7894\u001e付款信息\u001e办公助手\u001e办公助手\u001e%1.\u001e%1.\u001e%1.\u001e%1.\u001e\u001e\u001e\u001e%1.\u001e",
+   "expect": "refused:card"
+  },
+  {
    "name": "docx_pd_date_field.docx",
    "full": "报告日期：2026年12月16日\u001e编号：1\u001e日期域\u001e办公助手\u001e办公助手\u001e%1.\u001e%1.\u001e%1.\u001e%1.\u001e\u001e\u001e\u001e%1.\u001e"
   },
@@ -63,6 +68,11 @@
   {
    "name": "docx_pd_hyperlinks.docx",
    "full": "参见 在线报告回到目录\u001ehttps://example.com/report?id=7&lang=zh\u001e#_Toc185402761\u001e超链接\u001e办公助手\u001e办公助手\u001e%1.\u001e%1.\u001e%1.\u001e%1.\u001e\u001e\u001e\u001e%1.\u001e"
+  },
+  {
+   "name": "docx_pd_mobile_number.docx",
+   "full": "请致电 13812345678 联系张经理。\u001e手机\u001e13912345678\u001e联系方式\u001e办公助手\u001e办公助手\u001e%1.\u001e%1.\u001e%1.\u001e%1.\u001e\u001e\u001e\u001e%1.\u001e",
+   "expect": "refused:phone"
   },
   {
    "name": "docx_pd_number_table.docx",
@@ -366,7 +376,12 @@
   },
   {
    "name": "xlsx_op_inworkbook_hyperlink.xlsx",
-   "full": "Sheet1\u001eSheet2\u001e财务部\u001e超链接\u001e财务部\u001e外部链接\u001e工作簿内的链接\u001e位置链接\u001e邮件\u001ehttps://example.com/b\u001e公式链接\u001e位置链接\u001ehttps://example.com/a?x=1&y=2\u001e#Sheet2!A1\u001emailto:a@example.com\u001e第二页"
+   "full": "Sheet1\u001eSheet2\u001e财务部\u001e超链接\u001e财务部\u001e外部链接\u001e工作簿内的链接\u001e位置链接\u001ehttps://example.com/b\u001e公式链接\u001e位置链接\u001ehttps://example.com/a?x=1&y=2\u001e#Sheet2!A1\u001e第二页"
+  },
+  {
+   "name": "xlsx_op_mailto_hyperlink.xlsx",
+   "full": "Sheet\u001e财务部\u001e邮件链接\u001e财务部\u001e联系我们\u001emailto:a@example.com",
+   "expect": "refused:email"
   },
   {
    "name": "xlsx_op_numbers.xlsx",
