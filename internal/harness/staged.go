@@ -178,7 +178,7 @@ var runCheck = checkSegmentsCtx
 
 // checkCostLimit bounds the work of checking a file: bytes of text times the patterns (and the three redactions) times the forms of the text that differ
 // (as written, without the characters that are not shown, in NFKC). Measured: the worst this lets through takes about ten seconds on the development machine
-// (TestTheWorstCaseThatTheBoundAllowsStaysNearTenSeconds); a file over it is refused as too large with "split it" (design v2, appendix 6).
+// and about seventeen on a GitHub runner; TestTheWorstCaseThatTheBoundAllowsStaysWithinHalfTheBudget asserts that it stays within half of defaultCheckBudget; a file over it is refused as too large with "split it" (design v2, appendix 6).
 const checkCostLimit = 400_000_000
 
 const redactionCostUnits = 3 // the three redactions count as three patterns

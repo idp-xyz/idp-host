@@ -73,9 +73,10 @@ func TestACheckThatWouldCostTooMuchIsRefusedBeforeItRunsAndDiscarded(t *testing.
 	}
 }
 
-// the worst case that the bound lets through takes about ten seconds here: patterns written to be slow, a text that has an invisible character and a
-// full-width letter in it so that all three forms are different
-func TestTheWorstCaseThatTheBoundAllowsStaysNearTenSeconds(t *testing.T) {
+// the worst case that the bound lets through: patterns written to be slow, a text that has an invisible character and a full-width letter in it so that
+// all three forms are different. It took about ten seconds on the development machine and about seventeen on a GitHub runner, so the test asserts
+// what the requirement is (the check ends well within the check budget: at most half of defaultCheckBudget), not an absolute time
+func TestTheWorstCaseThatTheBoundAllowsStaysWithinHalfTheBudget(t *testing.T) {
 	if raceOn {
 		t.Skip("a timing target is not asserted under the race detector")
 	}
@@ -106,8 +107,8 @@ func TestTheWorstCaseThatTheBoundAllowsStaysNearTenSeconds(t *testing.T) {
 	}
 	d := time.Since(start)
 	t.Logf("%d bytes, %d patterns: %v", len(full), 2*guard.MaxPatterns, d)
-	if d > 15*time.Second {
-		t.Errorf("the worst case the bound allows took %v", d)
+	if d > defaultCheckBudget/2 {
+		t.Errorf("the worst case the bound allows took %v, over half of the check budget (%v)", d, defaultCheckBudget)
 	}
 }
 
