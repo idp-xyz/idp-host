@@ -1141,7 +1141,9 @@ func checkingForm() (*guard.Output, string) {
 	return o, b.String()[:4<<20]
 }
 
-func TestCheckingFourMiBAgainstTwentyPatternsIsFast(t *testing.T) {
+// an ordinary maximum-size file is checked well within the check budget even when it waits for a slot: the budget starts before acquireCheck and a
+// HOST runs two checks at once, so an ordinary check may wait behind one other and then run itself (2T); threefold margin gives T <= budget/6 (D295)
+func TestCheckingFourMiBAgainstTwentyPatternsTakesASixthOfTheBudget(t *testing.T) {
 	if raceOn {
 		t.Skip("a timing target is not asserted under the race detector (it makes regexp matching twenty times slower)")
 	}
@@ -1150,10 +1152,10 @@ func TestCheckingFourMiBAgainstTwentyPatternsIsFast(t *testing.T) {
 	if reason := checkSegments(o, full); reason != "" {
 		t.Fatalf("an ordinary text was refused: %s", reason)
 	}
-	if d := time.Since(start); d > 5*time.Second {
-		t.Errorf("the check took %v", d)
-	} else {
-		t.Logf("4 MiB, 20 patterns, 3 redactions: %v", d)
+	d := time.Since(start)
+	t.Logf("4 MiB, 20 patterns, 3 redactions: %v", d)
+	if d > defaultCheckBudget/6 {
+		t.Errorf("the check took %v, over a sixth of the check budget (%v)", d, defaultCheckBudget/6)
 	}
 }
 
