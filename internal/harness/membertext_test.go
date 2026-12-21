@@ -322,6 +322,7 @@ func TestAFileNameIsCheckedAsItWillBeDelivered(t *testing.T) {
 		}
 		e.mcp.Tools = append(e.mcp.Tools, fakemcp.Tool{Name: "document_export", InputSchema: `{"type":"object","properties":{"markdown":{"type":"string","format":"idp-member-text"},"target":{"type":"string","format":"idp-delivery"},"name":{"type":"string","format":"idp-pdf-name"}}}`,
 			Handle: func(map[string]any) (string, bool) { return "exported", false }})
+		withDeliveryService(e, "sandbox_export_file", "document_export")
 		callOnce(e, fakemodel.Call{Name: tool, Args: args})
 		d := filesDef()
 		d.Tools.Allow = append(d.Tools.Allow, "document_export")
@@ -455,6 +456,7 @@ func TestRedactionComesBeforeTheCheckAndTheModelIsToldHowMany(t *testing.T) {
 	// a file name that the redaction would change is refused
 	e = setup(t)
 	sandboxTools(e.mcp)
+	withDeliveryService(e, "sandbox_export_file")
 	callOnce(e, fakemodel.Call{Name: "sandbox_export_file", Args: `{"workspaceId":"w","path":"out/a.docx","target":"output","name":"bob@example.com.docx"}`})
 	d = filesDef()
 	d.Guards.Output.Redact = []string{guard.RedactEmail}
@@ -497,6 +499,7 @@ func TestSalvageDeliversNothingThatFailsTheCheck(t *testing.T) {
 		}
 		return fakemodel.Turn{ToolCalls: []fakemodel.Call{{Name: "sandbox_create", Args: `{}`}}}
 	}
+	stageRigOn(t, e)
 	d := filesDef()
 	d.Limits.MaxSteps = 3
 	d.Tools.Allow = []string{"sandbox_create", "sandbox_run", "sandbox_list_files", "sandbox_export_file"}

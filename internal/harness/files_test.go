@@ -50,6 +50,7 @@ func filesInput() run.Input {
 func TestFilesGoThroughTicketsTheModelNeverSees(t *testing.T) {
 	e := setup(t)
 	sandboxTools(e.mcp)
+	stageRigOn(t, e) // D288: a file is delivered through a delivery service only
 	m := newMem(filesDef(), user("edit office: officecli set in.docx /body/p[1] --prop text=x && cp in.docx out.docx"), filesInput())
 	m.fileTickets = &run.FileTickets{Read: []string{readTicket}, Write: writeTicket}
 	e.h.Store = m
@@ -69,12 +70,16 @@ func TestFilesGoThroughTicketsTheModelNeverSees(t *testing.T) {
 				t.Fatalf("import: %v", c.Args)
 			}
 		case "sandbox_export_file":
-			if c.Args["target"] != writeTicket || c.Args["path"] != "out.docx" {
+			if c.Args["target"] != "output" || c.Args["path"] != "out.docx" { // the staging tool gets no ticket
 				t.Fatalf("export: %v", c.Args)
+			}
+		case "sandbox_delivery_commit":
+			if c.Args["target"] != writeTicket { // the commit tool gets the write ticket, after the check
+				t.Fatalf("commit: %v", c.Args)
 			}
 		}
 	}
-	if strings.Join(names, ",") != "sandbox_create,sandbox_import_file,sandbox_run,sandbox_export_file" {
+	if strings.Join(names, ",") != "sandbox_create,sandbox_import_file,sandbox_run,sandbox_export_file,sandbox_delivery_commit" {
 		t.Fatalf("calls %v", names)
 	}
 	// the model was told about the file and never saw a ticket; the records and events keep what it wrote
@@ -124,6 +129,7 @@ func TestFilesGoThroughTicketsTheModelNeverSees(t *testing.T) {
 func TestFileReferencesTheRunDoesNotHaveAreRefused(t *testing.T) {
 	e := setup(t)
 	sandboxTools(e.mcp)
+	stageRigOn(t, e)                                                                     // (the export tool is offered, to a run that cannot deliver: D148)
 	m := newMem(filesDef(), user("x"), run.Input{Attachments: filesInput().Attachments}) // no delivery
 	m.fileTickets = &run.FileTickets{Read: []string{readTicket}}
 	e.h.Store = m

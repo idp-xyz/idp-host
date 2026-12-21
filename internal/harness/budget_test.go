@@ -43,6 +43,7 @@ func TestLastStepsOfferOnlyDelivery(t *testing.T) {
 		offered = append(offered, strings.Join(tools, ","))
 		return fakemodel.Turn{ToolCalls: []fakemodel.Call{{Name: "sandbox_run", Args: `{"workspaceId":"w","language":"office","code":"true"}`}}}
 	}
+	stageRigOn(t, e) // D288: only a gateway with a delivery service offers a tool that delivers
 	d := filesDef()
 	d.Limits.MaxSteps = 4
 	d.Tools.Allow = []string{"sandbox_run", "sandbox_export_file"}
@@ -149,6 +150,7 @@ func TestStepLimitDeliversTheValidatedFile(t *testing.T) {
 		}
 		return fakemodel.Turn{ToolCalls: []fakemodel.Call{{Name: "sandbox_create", Args: `{}`}}}
 	}
+	stageRigOn(t, e) // D288: only a gateway with a delivery service offers a tool that delivers
 	d := filesDef()
 	d.Limits.MaxSteps = 2
 	d.Tools.Allow = []string{"sandbox_create", "sandbox_import_file", "sandbox_run", "sandbox_list_files", "sandbox_export_file"}
@@ -168,8 +170,8 @@ func TestStepLimitDeliversTheValidatedFile(t *testing.T) {
 	for _, c := range e.mcp.Calls() {
 		switch c.Name {
 		case "sandbox_export_file":
-			if c.Args["target"] != writeTicket {
-				t.Fatalf("export went out without the write ticket: %v", c.Args["target"])
+			if c.Args["target"] != "output" { // D268, D288: a staging tool is given no ticket
+				t.Fatalf("the export was given %v, not output", c.Args["target"])
 			}
 			exported = append(exported, c.Args["path"].(string))
 			if c.Args["name"] != "报价.xlsx" {
@@ -186,6 +188,7 @@ func TestStepLimitDeliversTheValidatedFile(t *testing.T) {
 	if strings.Join(exported, ",") != "out/报价.xlsx" {
 		t.Fatalf("exported %v", exported)
 	}
+	assertCommitsCarryTheTicket(t, e, 1)
 	if len(validated) != 2 || !strings.Contains(validated[0], "broken.xlsx") || !strings.Contains(validated[1], "报价.xlsx") {
 		t.Fatalf("validated %v", validated)
 	}
@@ -233,6 +236,7 @@ func TestStepLimitSkipsAFileAlreadyDelivered(t *testing.T) {
 		}
 		return fakemodel.Turn{ToolCalls: []fakemodel.Call{{Name: "sandbox_create", Args: `{}`}}}
 	}
+	stageRigOn(t, e) // D288: only a gateway with a delivery service offers a tool that delivers
 	d := filesDef()
 	d.Limits.MaxSteps = 2
 	d.Tools.Allow = []string{"sandbox_create", "sandbox_list_files", "sandbox_run", "sandbox_export_file"}
@@ -314,6 +318,7 @@ func TestStepLimitDeliversPDFAndMarkdownToo(t *testing.T) {
 		}
 		return fakemodel.Turn{ToolCalls: []fakemodel.Call{{Name: "sandbox_create", Args: `{}`}}}
 	}
+	stageRigOn(t, e) // D288: only a gateway with a delivery service offers a tool that delivers
 	d := filesDef()
 	d.Limits.MaxSteps = 2
 	d.Tools.Allow = []string{"sandbox_create", "sandbox_import_file", "sandbox_run", "sandbox_list_files", "sandbox_export_file"}
@@ -332,8 +337,8 @@ func TestStepLimitDeliversPDFAndMarkdownToo(t *testing.T) {
 	for _, c := range e.mcp.Calls() {
 		switch c.Name {
 		case "sandbox_export_file":
-			if c.Args["target"] != writeTicket {
-				t.Fatalf("export went out without the write ticket: %v", c.Args["target"])
+			if c.Args["target"] != "output" { // D268, D288: a staging tool is given no ticket
+				t.Fatalf("the export was given %v, not output", c.Args["target"])
 			}
 			exported = append(exported, c.Args["path"].(string)+" as "+c.Args["name"].(string))
 		case "sandbox_run":
@@ -343,6 +348,7 @@ func TestStepLimitDeliversPDFAndMarkdownToo(t *testing.T) {
 			checks = append(checks, c.Args["code"].(string))
 		}
 	}
+	assertCommitsCarryTheTicket(t, e, 3)
 	// what is under out/ comes first; Markdown is not run through a check
 	if got := strings.Join(exported, ", "); got != "out/报告.pdf as 报告.pdf, out/摘要.md as 摘要.md, draft.pdf as draft.pdf" {
 		t.Fatalf("exported %s", got)
@@ -426,6 +432,7 @@ func TestSalvageKeepsTheWorkspaceThatRan(t *testing.T) {
 		}
 		return fakemodel.Turn{ToolCalls: []fakemodel.Call{{Name: "sandbox_run", Args: `{"workspaceId":"` + real + `","language":"office","code":"true"}`}}}
 	}
+	stageRigOn(t, e) // D288: only a gateway with a delivery service offers a tool that delivers
 	d := filesDef()
 	d.Limits.MaxSteps = 4
 	d.Tools.Allow = []string{"sandbox_create", "sandbox_run", "sandbox_list_files", "sandbox_export_file"}
@@ -522,6 +529,7 @@ func TestTwoSalvagesOnOneThreadAndThenAPlainRunAllSucceed(t *testing.T) {
 		}
 		return fakemodel.Turn{ToolCalls: []fakemodel.Call{{Name: "sandbox_run", Args: `{"workspaceId":"` + real + `","language":"office","code":"true"}`}}}
 	}
+	stageRigOn(t, e) // D288: only a gateway with a delivery service offers a tool that delivers
 	d := filesDef()
 	d.Limits.MaxSteps = 4
 	d.Tools.Allow = []string{"sandbox_create", "sandbox_run", "sandbox_list_files", "sandbox_export_file"}
@@ -548,5 +556,24 @@ func TestTwoSalvagesOnOneThreadAndThenAPlainRunAllSucceed(t *testing.T) {
 	e.h.Store = m3
 	if err := e.h.Run(context.Background(), claim); err != nil || m3.status != run.StatusCompleted {
 		t.Fatalf("the run after two salvages: %v %s %s", err, m3.status, m3.failMessage)
+	}
+}
+
+// assertCommitsCarryTheTicket checks that the files were committed: n commits, each with the run's write ticket, and no other call of the run has it.
+func assertCommitsCarryTheTicket(t *testing.T, e *env, n int) {
+	t.Helper()
+	commits := 0
+	for _, c := range e.mcp.Calls() {
+		if c.Name == "sandbox_delivery_commit" {
+			commits++
+			if c.Args["target"] != writeTicket {
+				t.Fatalf("a commit without the write ticket: %v", c.Args)
+			}
+		} else if strings.Contains(fmt.Sprint(c.Args), writeTicket) {
+			t.Fatalf("%s was given the write ticket: %v", c.Name, c.Args)
+		}
+	}
+	if commits != n {
+		t.Fatalf("%d commits, want %d", commits, n)
 	}
 }

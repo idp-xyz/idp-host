@@ -25,6 +25,7 @@ func customTool(t *testing.T, name, schema, args string, patterns ...string) ([]
 	t.Helper()
 	e := setup(t)
 	e.mcp.Tools = append(e.mcp.Tools, fakemcp.Tool{Name: name, InputSchema: schema, Handle: func(map[string]any) (string, bool) { return "ok", false }})
+	withDeliveryService(e, name)
 	callOnce(e, fakemodel.Call{Name: name, Args: args})
 	d := filesDef()
 	d.Tools.Allow = []string{name}

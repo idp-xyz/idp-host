@@ -485,13 +485,17 @@ func (t *turn) precheckCalls(calls []agui.ToolCall) []agui.ToolCall {
 	out := make([]agui.ToolCall, len(calls))
 	for i, c := range calls {
 		if !t.knownTool(c.Function.Name) {
+			kind := refusalUnknown
+			if t.heldBack[c.Function.Name] {
+				kind = refusalHeldBack // D290: a delivering tool the HOST did not offer this turn: its name is still not written, but the answer is plain
+			}
 			c.Function.Name = unknownToolName
 			// the arguments of a tool that does not exist are judged as if they were for the member (the model can have written anything), and are
 			// written as they were when nothing in them is refused
 			if j := t.judgeAsMemberText(c.Function.Arguments); j.refused {
 				c.Function.Arguments = placeholderArgs
 			}
-			t.markRefused(c.ID, refusal{kind: refusalUnknown})
+			t.markRefused(c.ID, refusal{kind: kind})
 			out[i] = c
 			continue
 		}
@@ -542,9 +546,10 @@ type refusal struct {
 }
 
 const (
-	refusalText    = iota // the text meant for the member hit a blocked pattern, was malformed, or was redacted in a name
-	refusalUnknown        // the tool was never offered
-	refusalName           // the shape of the name of the file
+	refusalText     = iota // the text meant for the member hit a blocked pattern, was malformed, or was redacted in a name
+	refusalUnknown         // the tool was never offered
+	refusalHeldBack        // the tool delivers files, and the HOST did not offer it this turn (D290)
+	refusalName            // the shape of the name of the file
 )
 
 func (t *turn) markRefused(id string, r refusal) {

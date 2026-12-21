@@ -31,6 +31,7 @@ func deliverTool(t *testing.T, tool, args string, patterns []string, redact []st
 	}
 	e.mcp.Tools = append(e.mcp.Tools, fakemcp.Tool{Name: "document_export", InputSchema: docExportSchema,
 		Handle: func(map[string]any) (string, bool) { return "exported", false }})
+	withDeliveryService(e, "sandbox_export_file", "document_export")
 	callOnce(e, fakemodel.Call{Name: tool, Args: args})
 	d := filesDef()
 	d.Tools.Allow = append(d.Tools.Allow, "document_export")

@@ -267,10 +267,18 @@ func (h *Harness) checkBudget() time.Duration {
 	return defaultCheckBudget
 }
 
-// deliveryMetrics is implemented by a Metrics that counts the events of file delivery (D268): tool_dropped (a delivering tool the operator did not
-// configure), unchecked (a file delivered without the two stages), mismatch (a commit that is not the stage), withheld (a file not delivered, by reason).
+// deliveryMetrics is implemented by a Metrics that counts the events of file delivery (D268): tool_dropped (a delivering tool that was not offered: it is not a
+// staging tool of a ready delivery service), mismatch (a commit that is not the stage), withheld (a file not delivered, by reason).
 type deliveryMetrics interface {
 	DeliveryEvent(kind, detail string)
+}
+
+// warnDropped says once per process, per gateway and tool, that a delivering tool is not offered: the operator's to fix, and a line for every turn would flood.
+func (h *Harness) warnDropped(gw *Gateway, tool string) {
+	if _, seen := h.dropWarned.LoadOrStore(gw.Name+"\x00"+tool, true); seen {
+		return
+	}
+	h.Log.Warn("a delivering tool is not offered: it is not a staging tool of a delivery service that is ready in this tool list", "gateway", gw.Name, "tool", tool, "deliveries", len(gw.Deliveries))
 }
 
 func (t *turn) deliveryEvent(kind, detail string) {
@@ -326,7 +334,7 @@ func openToMore(schema json.RawMessage) bool {
 }
 
 // isDeliveryServiceTool reports whether the schema belongs to a commit or a discard tool, whatever the operator configured: such a tool is never offered to a
-// model, in any mode (design 2.3 item 3).
+// model (design 2.3 item 3).
 func isDeliveryServiceTool(schema json.RawMessage) bool {
 	var v any
 	if json.Unmarshal(schema, &v) != nil {
@@ -364,6 +372,7 @@ func hasServiceFormat(v any) bool {
 func (t *turn) planDeliveries(gw *Gateway, tools []mcpclient.Tool) {
 	t.stageSvc = map[string]*Delivery{}
 	t.serviceOnly = map[string]bool{}
+	t.heldBack = map[string]bool{}
 	byName := map[string]mcpclient.Tool{}
 	for _, tool := range tools {
 		byName[tool.Name] = tool

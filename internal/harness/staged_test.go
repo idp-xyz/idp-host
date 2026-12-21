@@ -55,8 +55,17 @@ func newStageRig(t *testing.T) *stageRig {
 	t.Helper()
 	e := setup(t)
 	sandboxTools(e.mcp)
+	return stageRigOn(t, e)
+}
+
+// stageRigOn gives an environment that already has the sandbox tools (sandboxTools) a delivery service: the export tool stages, and the commit and discard
+// tools are there. A gateway with no delivery service offers no tool that delivers files (D288), so a test of a run that delivers is made on one that has it.
+func stageRigOn(t *testing.T, e *env) *stageRig {
+	t.Helper()
 	r := &stageRig{t: t, e: e, kept: map[string]map[string]any{}, full: "A plain report." + segSep + "Second paragraph."}
+	have := map[string]bool{}
 	for i := range e.mcp.Tools {
+		have[e.mcp.Tools[i].Name] = true
 		if e.mcp.Tools[i].Name == "sandbox_export_file" {
 			e.mcp.Tools[i].Handle, e.mcp.Tools[i].Structured, e.mcp.Tools[i].StructuredOnError = r.stage("sandbox_export_file")
 		}
@@ -71,14 +80,16 @@ func newStageRig(t *testing.T) *stageRig {
 				return res
 			}},
 		fakemcp.Tool{Name: "sandbox_delivery_discard", InputSchema: discardSchema,
-			Handle: func(a map[string]any) (string, bool) { return "discarded", false }},
-		fakemcp.Tool{Name: "sandbox_list_files", InputSchema: `{"type":"object","properties":{"workspaceId":{"type":"string"}}}`,
+			Handle: func(map[string]any) (string, bool) { return "discarded", false }})
+	if !have["sandbox_list_files"] {
+		e.mcp.Tools = append(e.mcp.Tools, fakemcp.Tool{Name: "sandbox_list_files", InputSchema: `{"type":"object","properties":{"workspaceId":{"type":"string"}}}`,
 			Handle: func(map[string]any) (string, bool) { return "files", false },
 			Structured: func(map[string]any) any {
 				return map[string]any{"files": []map[string]any{{"path": "out/fine.docx", "size": 10}}}
 			}})
+	}
 	for i := range e.mcp.Tools {
-		if e.mcp.Tools[i].Name == "sandbox_run" {
+		if e.mcp.Tools[i].Name == "sandbox_run" && !have["sandbox_list_files"] {
 			e.mcp.Tools[i].Handle = func(map[string]any) (string, bool) { return "exit code 0", false }
 			e.mcp.Tools[i].Structured = func(map[string]any) any { return map[string]any{"exitCode": 0} }
 		}
@@ -88,11 +99,8 @@ func newStageRig(t *testing.T) *stageRig {
 }
 
 func mediaFor(name string) string {
-	switch {
-	case strings.HasSuffix(name, ".pdf"):
-		return "application/pdf"
-	case strings.HasSuffix(name, ".md"):
-		return "text/markdown"
+	if m := mediaTypes[strings.ToLower(extOf(name))]; m != "" {
+		return m
 	}
 	return docxMedia
 }
@@ -297,10 +305,10 @@ func TestTheWriteTicketReachesOnlyTheConfiguredCommitTool(t *testing.T) {
 }
 
 func TestAModelCallOfTheCommitToolIsDeniedAndNeverSent(t *testing.T) {
-	for name, direct := range map[string]bool{"two-stage mode": false, "direct mode": true} {
+	for name, none := range map[string]bool{"with a delivery service": false, "without one": true} {
 		r := newStageRig(t)
-		if direct {
-			r.e.h.Gateways["edge"].Deliveries = nil
+		if none {
+			noDeliveries(r)
 		}
 		m := r.run(stageDef("sandbox_delivery_commit", "sandbox_delivery_discard"), []string{canary}, nil,
 			fakemodel.Call{Name: "sandbox_delivery_commit", Args: `{"stage":"` + strings.Repeat("a", 32) + `","sha256":"` + strings.Repeat("b", 64) + `","name":"a.docx","target":"output"}`},
@@ -361,6 +369,11 @@ func TestNoCommitToolNoDeliveringTool(t *testing.T) {
 		}
 		if len(r.calls("sandbox_export_file")) != 0 {
 			t.Errorf("%s: a file was staged by a service that cannot commit it", name)
+		}
+		// R3: the call the model makes anyway sends no request and gives no ticket; it is answered plainly
+		noTicketAnywhere(t, r, name, "sandbox_export_file", "document_export")
+		if errs := toolErrors(m); len(errs) != 1 || errs[0].Error != withheldDeliveryText {
+			t.Errorf("%s: the model reads %+v", name, errs)
 		}
 	}
 }
@@ -952,9 +965,10 @@ func TestTheMixOfHostAndSandboxVersionsNeverDeliversUnchecked(t *testing.T) {
 	if len(r.calls("sandbox_export_file")) != 0 {
 		t.Error("old sandbox: a file was exported")
 	}
-	// new HOST without deliveries, a new sandbox with the switch on: the ticket-shaped target is refused by the sandbox (needs_staged_host)
+	// new HOST without deliveries, a new sandbox with the switch on: the export tool is not offered, so the ticket-shaped target never goes out to be refused by
+	// the sandbox (needs_staged_host): no request at all, and nothing of the staged part is read (D288)
 	r = newStageRig(t)
-	r.e.h.Gateways["edge"].Deliveries = nil
+	noDeliveries(r)
 	for i := range r.e.mcp.Tools {
 		if r.e.mcp.Tools[i].Name == "sandbox_export_file" {
 			r.e.mcp.Tools[i].StructuredOnError = true
@@ -965,15 +979,13 @@ func TestTheMixOfHostAndSandboxVersionsNeverDeliversUnchecked(t *testing.T) {
 		}
 	}
 	m := r.run(stageDef(), []string{canary}, nil, exportCall("a.docx"))
-	if c := r.calls("sandbox_export_file"); len(c) != 1 || c[0].Args["target"] != writeTicket {
-		t.Errorf("direct mode gives the ticket to the export tool as it did: %v", c)
-	}
+	noTicketAnywhere(t, r, "new HOST without deliveries, new sandbox", "sandbox_export_file")
 	if len(mtEvents(m, agui.CustomFileDelivered)) != 0 || strings.Contains(wrote(m), "secret words") {
 		t.Error("delivered, or the staged part reached the run")
 	}
-	// new HOST without deliveries and an old sandbox: today's behaviour
+	// new HOST without deliveries and an old sandbox, which delivers whatever it is given a ticket for: it is never given one, and nothing is delivered
 	r = newStageRig(t)
-	r.e.h.Gateways["edge"].Deliveries = nil
+	noDeliveries(r)
 	dropTool(r.e, "sandbox_delivery_commit")
 	dropTool(r.e, "sandbox_delivery_discard")
 	for i := range r.e.mcp.Tools {
@@ -985,14 +997,17 @@ func TestTheMixOfHostAndSandboxVersionsNeverDeliversUnchecked(t *testing.T) {
 		}
 	}
 	m = r.run(stageDef(), []string{canary}, nil, exportCall("a.docx"))
-	if len(mtEvents(m, agui.CustomFileDelivered)) != 1 || len(r.calls("sandbox_delivery_commit")) != 0 {
-		t.Errorf("direct mode does not deliver as it did")
+	noTicketAnywhere(t, r, "new HOST without deliveries, old sandbox", "sandbox_export_file", "sandbox_delivery_commit")
+	if len(mtEvents(m, agui.CustomFileDelivered)) != 0 {
+		t.Errorf("an old sandbox delivered through a gateway with no delivery service")
 	}
 }
 
-func TestADirectModeDeliveryIsCountedAsUnchecked(t *testing.T) {
+// A gateway with no delivery service delivers nothing: the delivering tools it lists are counted as dropped, there is no event of an unchecked delivery, and the
+// call the model makes anyway is counted as a file withheld because there is no delivery service.
+func TestAGatewayWithoutADeliveryServiceDeliversNothingAndCountsWhatItWithholds(t *testing.T) {
 	r := newStageRig(t)
-	r.e.h.Gateways["edge"].Deliveries = nil
+	noDeliveries(r)
 	dm := &deliveryMetricsProbe{}
 	r.e.h.Metrics = dm
 	for i := range r.e.mcp.Tools {
@@ -1003,9 +1018,15 @@ func TestADirectModeDeliveryIsCountedAsUnchecked(t *testing.T) {
 			}
 		}
 	}
-	r.run(stageDef(), []string{canary}, nil, exportCall("a.docx"))
-	if dm.unchecked != 1 {
-		t.Errorf("unchecked deliveries counted: %d", dm.unchecked)
+	m := r.run(stageDef(), []string{canary}, nil, exportCall("a.docx"))
+	if dm.dropped != 2 { // sandbox_export_file and document_export
+		t.Errorf("tool_dropped counted %d, want 2", dm.dropped)
+	}
+	if len(dm.withheld) != 1 || dm.withheld[0] != "delivery_unavailable" {
+		t.Errorf("withheld counted %v", dm.withheld)
+	}
+	if len(mtEvents(m, agui.CustomFileDelivered)) != 0 || len(r.calls("sandbox_export_file")) != 0 {
+		t.Error("a file was delivered")
 	}
 }
 
@@ -1043,8 +1064,8 @@ func readTestdata(name string) ([]byte, error) { return os.ReadFile(filepath.Joi
 
 // deliveryMetricsProbe counts the delivery events a HOST reports.
 type deliveryMetricsProbe struct {
-	unchecked, mismatch, dropped int
-	withheld                     []string
+	mismatch, dropped int
+	withheld          []string
 }
 
 func (p *deliveryMetricsProbe) StepFinished(string, string, string, time.Duration, model.Usage) {}
@@ -1053,8 +1074,6 @@ func (p *deliveryMetricsProbe) RunFinished(string)                              
 func (p *deliveryMetricsProbe) Guard(string, string)                                            {}
 func (p *deliveryMetricsProbe) DeliveryEvent(kind, detail string) {
 	switch kind {
-	case "unchecked":
-		p.unchecked++
 	case "mismatch":
 		p.mismatch++
 	case "tool_dropped":

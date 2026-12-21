@@ -36,6 +36,7 @@ func TestRefusedArgumentsReachTheModelWithTheReason(t *testing.T) {
 func TestTicketsNeverReachTheModelThroughAnError(t *testing.T) {
 	e := setup(t)
 	sandboxTools(e.mcp)
+	stageRigOn(t, e)
 	for i := range e.mcp.Tools {
 		if e.mcp.Tools[i].Name == "sandbox_import_file" {
 			e.mcp.Tools[i].Refuse = func(a map[string]any) string {

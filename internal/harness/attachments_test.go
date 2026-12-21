@@ -495,8 +495,18 @@ func TestTheFilesNoteCarriesNoTicket(t *testing.T) {
 			t.Errorf("%s: a ticket reached the model or the event:\n%s", name, seen)
 		}
 	}
-	// delivery stays as it was: said only when a tool delivers
-	r := attRig(t, docs(), fakemcp.Tool{Name: "t_out", InputSchema: `{"type":"object","properties":{"target":{"type":"string","format":"idp-delivery"},"name":{"type":"string","format":"idp-file-name"}}}`, Handle: func(map[string]any) (string, bool) { return "ok", false }})
+	// delivery is said only when a tool delivers: one that is not a staging tool of a delivery service is not offered (D288), so the note says nothing of it
+	tOut := fakemcp.Tool{Name: "t_out", InputSchema: `{"type":"object","properties":{"target":{"type":"string","format":"idp-delivery"},"name":{"type":"string","format":"idp-file-name"}}}`, Handle: func(map[string]any) (string, bool) { return "ok", false }}
+	r := attRig(t, docs(), tOut)
+	r.m.rc.Run.Input.Delivery = true
+	r.run()
+	if n := devNotes(r.rec.requests()[0]); strings.Contains(n, "To give the user a file") {
+		t.Fatalf("a delivering tool that the HOST withholds is announced: %s", n)
+	}
+	// with a delivery service it is a staging tool, and the note says so
+	r = attRig(t, docs(), tOut, fakemcp.Tool{Name: "t_commit", InputSchema: commitSchema, Handle: func(map[string]any) (string, bool) { return "ok", false }},
+		fakemcp.Tool{Name: "t_discard", InputSchema: discardSchema, Handle: func(map[string]any) (string, bool) { return "ok", false }})
+	r.e.h.Gateways["edge"].Deliveries = []Delivery{{Stage: []string{"t_out"}, Commit: "t_commit", Discard: "t_discard"}}
 	r.m.rc.Run.Input.Delivery = true
 	r.run()
 	n := devNotes(r.rec.requests()[0])

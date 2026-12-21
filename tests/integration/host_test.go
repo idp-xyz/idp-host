@@ -1030,12 +1030,22 @@ func TestHostEndToEnd(t *testing.T) {
 				Handle: func(a map[string]any) (string, bool) { return "imported", false }},
 			fakemcp.Tool{Name: "sandbox_run", InputSchema: `{"type":"object","properties":{"workspaceId":{"type":"string"},"language":{"type":"string"},"code":{"type":"string"}}}`,
 				Handle: func(map[string]any) (string, bool) { return "exit code 0", false }},
+			// D288: a file is delivered through the delivery service only: the export tool stages, the HOST checks, and the commit tool is given the write ticket
 			fakemcp.Tool{Name: "sandbox_export_file", InputSchema: `{"type":"object","properties":{"workspaceId":{"type":"string"},"path":{"type":"string"},"target":{"type":"string","format":"idp-delivery"},"name":{"type":"string","format":"idp-file-name"}}}`,
+				Handle: func(a map[string]any) (string, bool) { return "staged", false },
+				Structured: func(a map[string]any) any {
+					return map[string]any{"stagedDelivery": map[string]any{"verdict": "ok", "stage": strings.Repeat("ab", 16), "sha256": strings.Repeat("cd", 32), "name": a["name"], "size": 3,
+						"mediaType": "text/plain", "checked": "text", "forms": map[string]any{"full": "A plain note."}}}
+				}},
+			fakemcp.Tool{Name: "sandbox_delivery_commit", InputSchema: `{"type":"object","additionalProperties":false,"required":["stage","sha256","name","target"],"properties":{"stage":{"type":"string","format":"idp-delivery-commit"},"sha256":{"type":"string"},"name":{"type":"string"},"target":{"type":"string","format":"idp-delivery"}}}`,
 				Handle: func(a map[string]any) (string, bool) { return "delivered", false },
 				Structured: func(a map[string]any) any {
 					return map[string]any{"deliveredFile": map[string]any{"ref": "file-out-9", "name": a["name"], "mediaType": "text/plain", "size": 3, "sha256": strings.Repeat("cd", 32)}}
 				}},
+			fakemcp.Tool{Name: "sandbox_delivery_discard", InputSchema: `{"type":"object","additionalProperties":false,"required":["stage"],"properties":{"stage":{"type":"string","format":"idp-delivery-discard"}}}`,
+				Handle: func(map[string]any) (string, bool) { return "discarded", false }},
 		)
+		e.harness.Gateways["edge"].Deliveries = []harness.Delivery{{Stage: []string{"sandbox_export_file"}, Commit: "sandbox_delivery_commit", Discard: "sandbox_delivery_discard"}}
 		e.publish("filer", definition("edge", []string{"sandbox_create", "sandbox_import_file", "sandbox_run", "sandbox_export_file"}, nil))
 		ticket := func(kind, n string) string { return "eyJhbGciOiJFUzI1NiJ9.eyJraW5kIjoi" + kind + "In0." + n }
 		props := func(n string) map[string]any {
@@ -1073,7 +1083,10 @@ func TestHostEndToEnd(t *testing.T) {
 		var imported, exported bool
 		for _, c := range e.mcp.Calls()[calls:] {
 			imported = imported || c.Name == "sandbox_import_file" && c.Args["source"] == ticket("read", "c2lnMQ")
-			exported = exported || c.Name == "sandbox_export_file" && c.Args["target"] == ticket("write", "c2lnMQ")
+			exported = exported || c.Name == "sandbox_delivery_commit" && c.Args["target"] == ticket("write", "c2lnMQ")
+			if c.Name == "sandbox_export_file" && c.Args["target"] != "output" { // the staging tool is given no ticket (D268, D288)
+				t.Fatalf("the staging tool was given %v", c.Args["target"])
+			}
 		}
 		if !imported || !exported {
 			t.Fatalf("the sandbox did not get the first request's tickets: %+v", e.mcp.Calls()[calls:])

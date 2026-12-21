@@ -137,6 +137,7 @@ type Harness struct {
 	// CheckBudget is how long the HOST may take, from the staged delivery it receives to the commit it sends, to check the file (default 60 s, D268).
 	CheckBudget time.Duration
 	checkOnce   sync.Once
+	dropWarned  sync.Map // gateway + tool already warned of as withheld (D288): a warning once per process, not one per turn
 	checkSem    chan struct{}
 	Store       Store
 	Providers   *model.Registry
@@ -289,6 +290,7 @@ type turn struct {
 	stageWithheld  bool                                 // the last call was a file that the two stages did not deliver (the salvage goes on to the next file)
 	stageSvc       map[string]*Delivery                 // staging tool -> its delivery service, for the services whose commit and discard tool this turn's list has (D268)
 	serviceOnly    map[string]bool                      // the commit and discard tools of a delivery service: never offered, never called by a model
+	heldBack       map[string]bool                      // the delivering tools this turn did not offer (D288): a call of one is answered with the fixed text of D290
 	nameMarks      map[string]nameMarker                // delivering tool -> the property that is its file name (D262)
 	fileProps      map[string]map[string]string         // gateway tool -> property -> fileAttachment | fileDelivery (D37)
 	cred           *credential.Token                    // the run's delegated gateway credential, as last loaded or renewed (D38)
@@ -783,16 +785,15 @@ func (t *turn) prepareTools() error {
 				continue
 			}
 			if t.serviceOnly[tool.Name] {
-				continue // D268: the commit and discard tools are the HOST's: no model is offered them, in any mode, whatever the release allows
+				continue // D268: the commit and discard tools are the HOST's: no model is offered them, whatever the release allows
 			}
-			if len(gw.Deliveries) > 0 {
-				if props := fileProperties(tool.InputSchema); hasFormat(props, fileDelivery) && (t.stageSvc[tool.Name] == nil || tool.Annotations.ReadOnlyHint) {
-					// two-stage mode: a tool that takes a file to deliver and is not a staging tool of a ready service (or says it only reads, which would put it in a
-					// parallel group) is not offered: it would be given the write ticket
-					h.Log.Warn("a delivering tool is not offered: it is not a staging tool of a delivery service", "gateway", gw.Name, "tool", tool.Name)
-					t.deliveryEvent("tool_dropped", "")
-					continue
-				}
+			if props := fileProperties(tool.InputSchema); hasFormat(props, fileDelivery) && (t.stageSvc[tool.Name] == nil || tool.Annotations.ReadOnlyHint) {
+				// a tool that takes a file to deliver and is not a staging tool of a ready service (or says it only reads, which would put it in a parallel group)
+				// is not offered, whether or not the gateway has a delivery service: the write ticket goes to the commit tool and to nothing else (D288)
+				h.warnDropped(gw, tool.Name)
+				t.deliveryEvent("tool_dropped", "")
+				t.heldBack[tool.Name] = true // a call of it is answered plainly, not as a tool that does not exist (D290)
+				continue
 			}
 			if agent.Reserved(tool.Name) {
 				h.Log.Warn("gateway tool uses a reserved prefix and is ignored", "tool", tool.Name)
@@ -968,13 +969,10 @@ func (t *turn) fileArguments(tc run.ToolCall) (json.RawMessage, bool, string, er
 			if !in.Delivery || t.tickets == nil || t.tickets.Write == "" {
 				return nil, false, "files cannot be delivered from this request", nil
 			}
-			if t.stageSvc[tc.Tool] != nil {
-				ticket, delivers = "output", true // D268: a staging tool is given no ticket: the commit tool gets it, after the check
-			} else if len(t.gateway.Deliveries) > 0 {
-				return nil, false, "this tool is not available to this run", nil // two-stage mode: no other tool is given a write ticket
-			} else {
-				ticket, delivers = t.tickets.Write, true
+			if t.stageSvc[tc.Tool] == nil {
+				return nil, false, "this tool is not available to this run", nil // D288: no other tool is given a write ticket, with a delivery service or without
 			}
+			ticket, delivers = "output", true // D268: a staging tool is given no ticket: the commit tool gets it, after the check
 		}
 		args[name], _ = json.Marshal(ticket)
 	}
@@ -1689,7 +1687,6 @@ func (t *turn) invoke(ctx context.Context, tc run.ToolCall, args json.RawMessage
 	if delivers {
 		if ev, ok := delivered(tc, res); ok {
 			o.deliver = &ev
-			t.deliveryEvent("unchecked", "") // D268: the direct mode: a file that was delivered without the two stages
 		}
 	}
 	// D49, D70, D71: the citations of a tool that sends content outside the enterprise become sources of this run, numbered by the HOST
@@ -2805,6 +2802,9 @@ func (t *turn) classify(step int, msg agui.Message) ([]run.ToolCall, []agui.Even
 			switch why.kind {
 			case refusalUnknown:
 				tc.Result, reason = "tool not available to this agent", "tool not available to this agent"
+			case refusalHeldBack: // D290
+				tc.Result, reason = refusalDeliveryUnavailable, "delivery_unavailable"
+				t.deliveryEvent("withheld", reason)
 			case refusalName: // D262: the shape of the name, not a word of it: its own text and code
 				tc.Result, reason = fileNameRefused(why.reason), "file_name_refused"
 			}

@@ -3089,15 +3089,15 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 **以下全部为"决策人委托维护方决定"。** 沙箱一侧由另一位工程师做（idp-sandbox 分支），两边只通过 v2 的工具 Schema 和 `stagedDelivery` 的形状联系。v2 没有写明的接口细节由本节选定，并在下面逐条列出。
 
 - **D268 暂存 → 检查 → 提交或丢弃；mcpclient 解码时就剥掉 `stagedDelivery`。** 配了交付服务的网关里，暂存工具（`sandbox_export_file`、`document_export`）只保管文件并说它是什么；HOST 检查之后才用写票据调提交工具，或者调丢弃工具。`mcpclient.ParseCallResult` 在解码每个 `tools/call` 结果时就把 `structuredContent.stagedDelivery` 取出，放进 `CallResult.Staged`（不参与 JSON），`structuredContent` 里不留它；键用转义写（`stagedDelivery`）也一样取出，大小写不同的键丢掉不读。`res.Text`、`signalForResult`、`ParseWebCitations`、`o.structured` 看不到它。只有交付代码读 `Staged`，且只在这次调用是配置的暂存调用时读；别的调用里 `res.Staged` 在 `invoke` 里置空。
-- **D269 运维配置。** `gateways[].deliveries[] {stage: [...], commit, discard}`，名字是网关暴露的名字（`target__tool`）。启动校验（`config.validateDeliveries`）：stage、commit、discard 都要有；每个名字带 `target__` 前缀且同一条里相同；一个名字在整个网关只出现一次；`toolTimeoutSeconds`（新配置，默认 60）配了 `deliveries` 时不小于 55（0 是默认的 60；负数拒绝）。HOST 对网关的 HTTP 客户端超时取 60 秒与 toolTimeout + 5 秒中较大者。**没有配 `deliveries` 的网关是直接模式**：启动 WARN，每次交付记 `idp_host_delivery_unchecked_total`；只为部署窗口保留，下一个 BOM 去掉。
+- **D269 运维配置。** `gateways[].deliveries[] {stage: [...], commit, discard}`，名字是网关暴露的名字（`target__tool`）。启动校验（`config.validateDeliveries`）：stage、commit、discard 都要有；每个名字带 `target__` 前缀且同一条里相同；一个名字在整个网关只出现一次；`toolTimeoutSeconds`（新配置，默认 60）配了 `deliveries` 时不小于 55（0 是默认的 60；负数拒绝）。HOST 对网关的 HTTP 客户端超时取 60 秒与 toolTimeout + 5 秒中较大者。**没有配 `deliveries` 的网关是直接模式**：启动 WARN，每次交付记 `idp_host_delivery_unchecked_total`；只为部署窗口保留，下一个 BOM 去掉。（**已由 D288 去掉：没有配 `deliveries` 的网关不提供任何交付工具，计数器也没有了。**）
 - **D270 提供什么、不提供什么。** `planDeliveries` 在每一轮 `tools/list` 之后按配置核对：(a) 带 `idp-delivery-commit` 或 `idp-delivery-discard` 标记的工具，加上配置的提交与丢弃工具，**任何模式**都不进 `t.visible` 和工具表，发布件允许 `sandbox__*` 也一样；模型调用它们得到 `unknown_tool` 的 DENIED，不发出。(b) 两段模式（配了 `deliveries`）：有 `idp-delivery` 属性却不是"就绪服务"的暂存工具的，不提供（日志与 `idp_host_delivery_tool_dropped_total`）；自称只读（`readOnlyHint`）的暂存工具不提供，免得进并行组。(c) 一个服务"就绪"当且仅当本轮的列表里有它的提交工具与丢弃工具、且 Schema 对：提交工具恰好四个属性 `stage`（`idp-delivery-commit`）、`sha256`、`name`、`target`（`idp-delivery`），不是 `additionalProperties: true`；丢弃工具恰好一个属性 `stage`（`idp-delivery-discard`）。不就绪就不提供它的暂存工具（失败即关闭，模型的调用是 `unknown_tool`）。
-- **D271 写票据只给提交工具。** 暂存调用里 `target` 必须是字面量 `output`，`fileArguments` 对暂存工具什么也不换；两段模式里任何别的带 `idp-delivery` 的工具被拒（"this tool is not available to this run"，防御纵深：已记录并确认的老调用）；写票据只放进提交调用，参数恰好是 `{stage, sha256, name, target}`。直接模式照旧换票据。
+- **D271 写票据只给提交工具。** 暂存调用里 `target` 必须是字面量 `output`，`fileArguments` 对暂存工具什么也不换；两段模式里任何别的带 `idp-delivery` 的工具被拒（"this tool is not available to this run"，防御纵深：已记录并确认的老调用）；写票据只放进提交调用，参数恰好是 `{stage, sha256, name, target}`。直接模式照旧换票据。（**直接模式已由 D288 去掉：任何网关里，不是暂存工具的交付工具都得不到票据。**）
 - **D272 逐段检查，预算 60 秒，同时两个文件。** 把 `forms.full` 按 U+001E 切开，每一段做 `Output.Check`（原文、去不显示字符、NFKC，D236）和 `Redact(StripInvisible(段))`；命中任何一个 → 拒绝（`member_text_blocked`，同 D151、D258），HOST 调丢弃；脱敏命中不改写。不做大写、连行、Markdown 渲染这些形式（v2 §2.4 第 6 项）。预算 60 秒（`Harness.CheckBudget`）从收到暂存结果算起，包括等检查位；超了 → `check_timeout`，调丢弃。每个 HOST 进程同时最多检查 2 个文件（`acquireCheck`，等待随 context 结束）。
 - **D273 `stagedDelivery` 的严格读取（接口选择，v2 没有写明的列在后面）。** `parseStaged`：不收未知字段（含 `forms` 里），对象之后不许有数据；`verdict` 在固定的九个里；`detail` 若有，形如 `[A-Za-z0-9._-]{1,64}`（v2 的例子 `docx.field.DDEAUTO` 有大写）。`verdict == ok`：`stage` 是 32 位小写十六进制、`sha256` 是 64 位、`name` 等于 HOST 传的最终名字、`mediaType`（去掉参数）等于扩展名的类型（pdf、docx、xlsx、pptx、md、txt、csv、png、jpg/jpeg 白名单）、`checked` 是 text、partial、image；非图片必须有 `forms.full`（≤ 4 MiB），图片不许有 `forms`。`verdict != ok`：不许有 `forms`；`stage` 可以有也可以没有，有就必须是 32 位十六进制（服务已经丢弃，用不上，HOST 不提交也不丢弃它）；`sha256` 要么是 64 位十六进制，要么不出现，空串不行（D281 改）。形状不对 → `stage_malformed`，能取出 `stage` 的就丢弃。
 - **D274 模型读到的由 HOST 写，只有固定的词。** `fileRefusalTexts` 按原因给出固定的文字，不带文件里的字、不带名字、不带服务自己的文字、不带暂存号：active_content、unreadable、encrypted、not_allowed、too_large、check_oom、check_timeout、check_failed、member_text_blocked（就是 `refusalMemberText`）、stage_gone、busy、capacity、rate_limited、stage_malformed、stage_mismatch、no_delivery、commit_refused、commit_failed、delivery_unknown。成功是 `delivered NAME (N bytes) to the member`。每个失败写事件 `idp.host/file.withheld {toolCallId, reason}`（不带名字和文字）与 `idp_host_file_withheld_total{reason}`。工具消息的信号：暂时性的（check_timeout、check_failed、stage_gone、busy、capacity、rate_limited）是 `transient:<reason>`，其余是 `host:file_refused:<reason>`；loop guard 因此照旧数（B1 拒绝按失败键，暂时性的连续 8 次撤下）。提交的错误：工具的 `errorCode` 在表里的用表里的，不在表里的是 `commit_failed`（服务自己的文字不进模型）；网关拒绝提交（RPC 或 HTTP 错误，不是暂时性的）→ `commit_refused`，并把这个服务的暂存工具在本轮撤下；暂时性的传输错误、超时 → `delivery_unknown`（可能已经交出，不重试）；凭据失效按 D38 结束运行。
 - **D275 数的是提交结果。** 提交成功时 `callOutcome.res` 是 HOST 拼的结果，带提交返回的 `deliveredFile`；于是 `exportSucceeded`、`delivered()`、`stepLimitMessage` 数的是提交成功的文件。`file.delivered` 事件加可选的 `checked`。提交结果的 `sha256`、`size`、`name` 与暂存不同：文件已交出，事件照实记（用提交返回的值），另记 ERROR 日志与 `idp_host_delivery_mismatch_total`。**已处理**：`sandboxState` 和 `undelivered` 把信号是 `host:file_refused:*` 的 `sandbox_export_file` 调用算"已处理"（B1、B2 拒绝的文件，收尾不再催、兜底不再试）；`transient:*` 的不算（check_timeout、stage_gone、capacity、busy 兜底还会试）。兜底交付遇到被两段拒绝的文件接着试下一个，不是整个兜底停下（`turn.stageWithheld`）。D41 的兜底走同一个 `execute`，所以走同一个流程。
 - **D276 契约 `idp.telos.host` 1.18.0。** 只有向后兼容的新增：`$defs/StagedDelivery`（含 `forms.full` 与边界规则；`run.StagedDelivery` 是它的 Go 形状，examples 里有 ok 文字、ok 图片、被拒各一个，都由 Go 值生成并过 schema）；工具输入 format 的登记写在契约的描述里：`idp-delivery-commit`、`idp-delivery-discard`，以及第 1 批引入而一直没登记的 `idp-file-name`、`idp-pdf-name`；事件 `idp.host/file.withheld`；`file.delivered` 的可选 `checked`；配置行 `gateways[].deliveries` 与 `toolTimeoutSeconds`（不属于 schema）。OpenAPI 的 `idp.host/delivery` 说明同步。idp-contracts 里的平台副本以后做。
-- **D277 指标。** `idp_host_delivery_tool_dropped_total`、`idp_host_delivery_unchecked_total`、`idp_host_delivery_mismatch_total`、`idp_host_file_withheld_total{reason}`（reason 不在表里的计为 other，文字从不成为标签）。
+- **D277 指标。** `idp_host_delivery_tool_dropped_total`、`idp_host_delivery_unchecked_total`（D288 删除）、`idp_host_delivery_mismatch_total`、`idp_host_file_withheld_total{reason}`（reason 不在表里的计为 other，文字从不成为标签）。
 - **D278 误拒检查。** `TestTheFormsOfOrdinaryFilesAreNeverRefused` 用邮箱、电话、卡号脱敏全开加禁用模式 `\d{17}[\dXx]` 逐段跑；用手工按 v2 语料清单搭的形式（报告、表格、幻灯片、带数字表格的 PDF、目录、页眉页脚），以及沙箱的语料库生成器写出的 `internal/harness/testdata/corpus_forms.json`（格式 `{"forms":[{"name":"…","full":"…"}]}`，沙箱一侧提供；没有这个文件时测试只跑手搭的）。零误拒是验收条件。基准：4 MiB、20 条 `(?i)` 模式、三种脱敏，本机 2.4 秒（v2 的目标是 2 秒；时间几乎都在 Go 的 regexp 里；测试的上限放在 5 秒，`BenchmarkCheckFourMiBAgainstTwentyPatterns` 记下数字）。
 
 **v2 没有写明、本节选定的接口细节：**
@@ -3136,14 +3136,14 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 | 提交与暂存不同要报警 | 不计数 | TestACommitResultThatIsNotTheStageIsRecordedAsItIs |
 | 提交错误码表之外是 commit_failed | 原样用 | TestACommitThatFails… |
 | 网关拒绝提交就撤下暂存工具 | 不撤 | TestAGatewayThatRefusesTheCommit… |
-| 直接模式要计数 | 不计 | TestADirectModeDeliveryIsCountedAsUnchecked |
+| 直接模式要计数 | 不计 | TestADirectModeDeliveryIsCountedAsUnchecked（D288 起改为 TestAGatewayWithoutADeliveryServiceDeliversNothingAndCountsWhatItWithholds） |
 | 两段模式里别的交付工具不拿票据（纵深） | 去掉 | TestFileArgumentsGiveNoTicketToAToolThatIsNotAStagingTool |
 
 **残留与 v2 的问题（给决策人）：**
-1. **没有 `deliveries` 的直接模式仍在**，到下一个 BOM 去掉；窗口里交付不检查，靠 WARN 和 `unchecked` 指标发现。
-2. `toolTimeout` 原来没有配置项（v2 以为有）；HOST 现在有 `toolTimeoutSeconds`，且只在配了 `deliveries` 时校验下限。没有配 `deliveries` 的网关超时仍可以小于 55。
+1. ~~没有 `deliveries` 的直接模式仍在~~（**D288 已关闭：直接模式去掉了**）。
+2. `toolTimeout` 原来没有配置项（v2 以为有）；HOST 现在有 `toolTimeoutSeconds`，且只在配了 `deliveries` 时校验下限。没有配 `deliveries` 的网关超时仍可以小于 55（D288 起无害：这种网关交付不了）。
 3. 4 MiB × 20 条模式的检查本机 2.4 秒，高于 v2 的 2 秒目标（Go 的 regexp 对 `(?i)` 与交替很慢）；60 秒的预算与 2 个并发有足够的余量，但模式写得很差的发布件会更慢。
-4. 暂存工具没有被提供时，模型调用它得到 `unknown_tool`，不是 v2 §2.3 第 2 项所说的"D148 的拒绝"（那是给不能交付的运行的文字）。模型读到的是"工具不存在"，对"服务暂时不可用"没有说明。要改需要工具表里留一个占位，没有做。
+4. 暂存工具没有被提供时，模型调用它得到 `unknown_tool`，不是 v2 §2.3 第 2 项所说的"D148 的拒绝"（那是给不能交付的运行的文字）。模型读到的是"工具不存在"，对"服务暂时不可用"没有说明。要改需要工具表里留一个占位，没有做。（**D290 已改**：被扣下的交付工具读到固定的"交付服务不可用"，不用占位，工具表里仍然没有它。）
 5. 提交超时或暂时性错误后文件可能已交出，HOST 不重试，也不丢弃；模型读到 `delivery_unknown`，让它别再导出。该文件的路径算已处理（兜底不再试）。
 6. 刷新令牌吊销（C7）、调用方工具（N4）、其他工具的参数与结果是否遮蔽，同前；本批没有改。
 7. 沙箱写出的 `corpus_forms.json` 还没有；有了以后误拒测试自动用它。
@@ -3190,3 +3190,57 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 | 被扣下的文件不再催；暂时失败仍催 | 去掉；全不算暂时 | TestAWithheldFileIsNotAskedFor… |
 | 拒绝分支允许 stage | 又禁止 | TestContractStagedDeliveryRules |
 | 黄金文件缺了就失败 | 缺文件（手动：移走文件，测试红） | TestTheFormsOfOrdinaryFilesAreNeverRefused |
+
+## 去掉直接模式（第 3 批，D288–D294；设计 docs/adr/delivered-files-design-v2.md 附五）
+
+**以下全部为"决策人委托维护方决定"。** 第 2 批（D268–D287）推送、CI 全绿、试用环境重建之后做。只改 idp-host。D268 留下的直接模式（网关没配 `deliveries` 时，HOST 把写票据交给任何顶层带 `format: idp-delivery` 属性的工具，文件不经检查就交出）只为部署窗口保留，现在去掉。
+
+- **D288 规则。** 不管网关配没配 `deliveries`，写票据只交给交付服务的提交工具（`serviceCall`），任何别的工具都拿不到。一个工具的输入 schema 顶层有 `format: idp-delivery` 的属性，而它不是"本轮就绪"的交付服务的暂存工具（或自称只读），HOST 就不提供它：这是 D270(b) 的那道过滤，去掉了 `len(gw.Deliveries) > 0` 的前提。`fileArguments` 里的直接分支（`ticket = t.tickets.Write`）整个删除：不是暂存工具的一律"this tool is not available to this run"；暂存工具（只有配了 `deliveries` 且服务就绪才有）只得到 `output`。
+- **D289 R1、R3：没配 `deliveries`，或本轮列表里服务不就绪。** 被扣下的工具记 `idp_host_delivery_tool_dropped_total`（每轮每个工具一次）。WARN 每个进程、每个网关、每个工具只一次（`Harness.dropWarned`，`sync.Map`，键是网关名加工具名），不再每轮一行，免得刷屏。配了 `deliveries` 而本轮缺提交或丢弃工具、或形状不对的情形，暂存工具本来就不提供（D270(c)）；这里补上"模型照样调它：不发请求、无票据"的断言。
+- **D290 R5：被扣下的交付工具读到固定的话。** 本轮因 D288 扣下的交付工具记在 `turn.heldBack`（每次 `planDeliveries` 重置）。模型调用其中一个，在写下这一步之前（`precheckCalls`）被标成 `refusalHeldBack`：写下的名字仍是 `unknown_tool`（名字不写进线程，D256 不变），参数照常按成员文字判；`classify` 把它记为 DENIED，文字恰好是 `files cannot be delivered from this run: the delivery service is not available. Tell the member; do not try again.`（`refusalDeliveryUnavailable`），事件 `idp.host/tool.denied` 的 `reason` 是 `delivery_unavailable`，不发任何请求。信号是 `host:file_refused:delivery_unavailable`（`hostCode` 认这句文字），也就是 `fileHandled` 认的"已处理的拒绝"：不重试、不催收尾，用的是 D274/D275 已有的信号机制，没有另设。每次计 `idp_host_file_withheld_total{reason="delivery_unavailable"}`（原因表加了这个词）。从来没有提供过的名字（模型编的、被发布件策略挡掉的）和提交、丢弃工具（`serviceOnly`，D270(a)）仍是 `unknown_tool`。
+- **D291 R4、R7：票据只在顶层属性，只给提交。** `fileArguments` 只替换 `fileProps` 里的属性，而 `fileProperties` 只读顶层 `properties`：嵌在 `anyOf`、`$defs`、`items` 里的 `idp-delivery` 不被当作文件属性，不换成票据，模型写什么就送什么（沙箱对这样的值拒绝，失败即拒）；这种工具是否被提供，按 D285 的解码判断。`TestFileArgumentsNeverGiveTheWriteTicketToATool` 是表驱动的：{有、无 `deliveries`} × {暂存工具、别的交付工具}，只有"有 `deliveries` 且就绪的暂存工具"得到 `output`，其余全被拒，没有一格拿到票据。
+- **D292 R6：不能交付的运行不催交付。** `wrappingUp` 里的 `offered`（本轮有没有被提供、没被撤下的交付工具，来自 `fileProps`）原本就覆盖这种情形：被扣下的工具不进 `fileProps`，没有暂存工具就没有 `offered`，收尾不催；`canSalvage` 要 `toolNamed("sandbox_export_file")` 且它交付，扣下的工具不在 `visible`，兜底也不试。这是原有的防线，本批只加测试钉住它，并跑了移除行证明它是承重的（见下）。
+- **D293 观测。** 删除 `idp_host_delivery_unchecked_total` 和 `unchecked` 事件种类：不再有这种交付。`DeliveryEvent("unchecked", …)` 现在什么也不计（测试断言输出里没有这个计数器）。`idp_host_delivery_tool_dropped_total` 的说明改为"不是就绪交付服务的暂存工具而没被提供的交付工具"。启动 WARN 改为 `gateway has no deliveries configured: the HOST offers none of its tools that deliver files`。`config.go`、`staged.go`、`harness.go`、`main.go` 里说直接模式存在、"只为窗口"、"待去掉"的注释都改了。
+- **D294 兼容与上线。** 平台的 compose、kind、试用环境都已配 `deliveries`。没配的部署升级后，交付失败而不是漏检（失败即拒）；模型读到 D290 的话，成员读到模型的转述。契约不改：事件 `idp.host/tool.denied`（`reason` 是自由文字）、`idp.host/file.withheld` 和指标都不在 `idp.telos.host` 的 schema 里新增东西（查过 `api/contracts/schema.json`、`examples.json`、`api/openapi.yaml`：没有 `unchecked`、直接模式的字样；`delivery_unavailable` 只出现在 `tool.denied` 的 `reason` 和指标标签里，两者都不在契约里，没有登记）。RUNBOOK 的上线步骤第 2、6 步由平台一侧改写；kind 清单里"without this entry the gateway delivers unchecked"那段注释留到下一次改 kind 时一起改，路线图记一笔。
+
+**攻击表（先写测试、先跑红）：**
+
+| # | 攻击 / 失误 | 防线 | 测试 | 先红的一行 |
+|---|---|---|---|---|
+| R1 | 运维漏配 `deliveries`，网关列出 `sandbox_export_file`（带 `idp-delivery`） | 不提供；`tool_dropped`；WARN 一次 | TestADeliveringToolOfAGatewayWithoutADeliveryServiceIsNotOffered | `sandbox_export_file is offered by a gateway with no delivery service`；`tool_dropped counted 0, want 6` |
+| R2 | 模型照样调它 | 固定的话；不发请求；伪网关没见过票据 | TestACallToAWithheldDeliveringToolGetsNoTicketAndNoRequest | `sandbox_export_file was given the write ticket: map[… target:eyJhbGci…]` |
+| R3 | 配了 `deliveries`，本轮缺提交或丢弃工具、或形状不对 | 暂存工具不提供；不发请求、无票据；固定的话 | TestNoCommitToolNoDeliveringTool（加断言） | `no commit tool: the model reads [… Error:tool not available to this agent …]` |
+| R4 | 别的路径走到 `fileArguments` 的直接分支 | 删掉分支 | TestFileArgumentsNeverGiveTheWriteTicketToATool | `deliveries=false staging=true tool=stage_tool: the arguments carry the write ticket` |
+| R5 | 被扣下的交付工具读起来是 `unknown_tool` | 固定的话；已处理的拒绝 | TestAWithheldDeliveringToolIsAnsweredPlainly | `the model reads []`（直接模式里调用被放行，没有拒绝） |
+| R6 | 收尾催交一直催，跑满步数 | 本轮没有被提供的交付工具就不催 | TestNoNudgeToDeliverWhenNoDeliveringToolIsOffered | `a run that offers no delivering tool was nudged to deliver 2 times`（直接模式里导出工具被提供，所以催） |
+| R7 | 嵌在 `anyOf`、`$defs` 里的 `idp-delivery` | 只替换顶层；嵌套的没有票据 | TestAnIdpDeliveryPropertyNestedInASchemaNeverGetsTheTicket | 写出来就是绿的：这是原有行为，本批钉住它 |
+| R8 | 子运行（交回） | 不变：子运行不拿票据 | 现有测试（TestARunThatCannotDeliverIsNotOffered…、TestARunThatCannotDeliverHasNoWrapUp 等） | 不适用 |
+
+**移除行（D288–D294）——每一行都跑过：拿掉，测试变红，再恢复：**
+
+| 防御 | 移除 | 变红的测试 |
+|---|---|---|
+| 过滤不以 `deliveries` 为前提（R1） | 拿回 `len(gw.Deliveries) > 0` | TestADeliveringToolOfAGatewayWithoutADeliveryServiceIsNotOffered、TestACallToAWithheldDeliveringTool…、TestAWithheldDeliveringToolIsAnsweredPlainly、TestNoNudgeToDeliver…、TestAGatewayWithoutADeliveryService… |
+| `fileArguments` 没有直接分支（R4） | 恢复直接的 `else` | TestFileArgumentsNeverGiveTheWriteTicketToATool |
+| 被扣下的工具读到固定的话（R5） | 又答 `unknown_tool` | TestAWithheldDeliveringToolIsAnsweredPlainly、TestACallToAWithheldDeliveringTool…、TestNoCommitToolNoDeliveringTool |
+| 没有被提供的交付工具就不催（R6） | `offered` 恒为真 | TestNoNudgeToDeliverWhenNoDeliveringToolIsOffered |
+
+**改写的直接模式测试（没有删除，也没有少一个 `func Test`）：**
+
+| 原来 | 原来断言什么 | 现在断言什么 |
+|---|---|---|
+| TestADirectModeDeliveryIsCountedAsUnchecked → TestAGatewayWithoutADeliveryServiceDeliversNothingAndCountsWhatItWithholds | 没配 `deliveries` 的网关交付一次，`unchecked` 计 1 | 没配 `deliveries`：什么也交不出，导出工具没被调用，`tool_dropped` 计 2，`withheld` 计一次 `delivery_unavailable` |
+| TestTheMixOfHostAndSandboxVersionsNeverDeliversUnchecked | 新 HOST 无 `deliveries` ＋ 新沙箱：导出工具拿到票据，被沙箱拒；＋ 旧沙箱：照旧交付一个文件 | 两种情形里都不发请求、没有任何调用拿到票据、没有 `file.delivered`；旧沙箱也交不出去 |
+| TestAModelCallOfTheCommitToolIsDeniedAndNeverSent 的 "direct mode" 子用例（K1） | 没配 `deliveries` 时模型调提交、丢弃工具：DENIED 为 `unknown_tool`、不发出 | 同样断言，子用例改名 "without one"（没有交付服务），用 `noDeliveries` 构造 |
+| TestTheFilesNoteCarriesNoTicket 的最后一段 | 一个带 `idp-delivery` 的工具被提供，说明里写"deliver it with target output" | 没有交付服务时这个工具不提供，说明里不提交付；加了交付服务、它成为暂存工具时说明里才有 |
+| 用 `sandboxTools` 直接交付的测试（budget、files、filename、loopguard、membertext、membertext_review、refusal 各文件里的测试） | 导出工具拿到写票据，直接交出 | 通过 `stageRigOn` / `withDeliveryService` 给网关一个交付服务：导出工具只得到 `output`，提交工具得到写票据（`assertCommitsCarryTheTicket`）；断言的其余部分不变 |
+| tests/integration 的 `file-tickets` 子用例 | 网关没配 `deliveries`，导出工具拿到写票据 | 网关配了交付服务：导出工具只得到 `output`，提交工具得到写票据，事件 `file.delivered` 来自提交 |
+| TestDeliveryEventsAreCounted | 数 `unchecked` 2 次 | 不再有这个事件：发 `unchecked` 什么也不计，输出里没有该计数器 |
+
+**测试：** `internal/harness/nodirect_test.go`（R1、R2、R4、R5、R6、R7，及辅助 `noDeliveries`、`withDeliveryService`、`noTicketAnywhere`）；`internal/harness/staged_test.go`（R3 的补充断言；`stageRigOn`；上表的两个改写）；`internal/worker/delivery_metrics_test.go`。所有新测试都不断言绝对的墙钟时间。
+
+**残留：**
+1. 本批关闭 D268 残留第 1 条（直接模式）；第 2 条（没配 `deliveries` 的网关超时可以小于 55 秒）无害，因为这种网关交付不了。
+2. 没配 `deliveries` 的网关上，所有带 `idp-delivery` 的工具都被扣下，包括不属于沙箱的别家交付工具；要它们工作，运维必须为它们配交付服务。这是有意的：失败即拒。
+3. 被扣下的工具的名字仍不写进线程（写 `unknown_tool`），所以成员和审计看到的是"交付服务不可用"的固定话，而不是工具名；`idp_host_delivery_tool_dropped_total` 与 WARN 里有名字。
+4. kind 清单里的旧注释（"without this entry the gateway delivers unchecked"）还在，平台一侧下次改 kind 时改。

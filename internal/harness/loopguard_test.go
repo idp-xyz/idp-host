@@ -428,7 +428,12 @@ func TestASubagentRunIsToldToSayItInTheAnswer(t *testing.T) {
 
 // §6.2
 
-func deliveryTools(e *env) { sandboxTools(e.mcp) }
+// deliveryTools gives the gateway the sandbox tools and a delivery service: without one the HOST offers no tool that delivers a file (D288).
+func deliveryTools(t *testing.T, e *env) {
+	t.Helper()
+	sandboxTools(e.mcp)
+	stageRigOn(t, e)
+}
 
 func TestARunThatCannotDeliverIsNotOfferedADeliveryToolAndAForcedCallGetsAnActionableRefusal(t *testing.T) {
 	for name, tc := range map[string]struct {
@@ -437,7 +442,7 @@ func TestARunThatCannotDeliverIsNotOfferedADeliveryToolAndAForcedCallGetsAnActio
 		offered  bool
 	}{"sub-agent": {"run_parent", false, false}, "root without delivery": {"", false, false}, "root with delivery": {"", true, true}} {
 		e := setup(t)
-		deliveryTools(e)
+		deliveryTools(t, e)
 		var seen []string
 		step := 0
 		e.model.Script = func(msgs []fakemodel.Message, tools []string) fakemodel.Turn {
@@ -471,7 +476,7 @@ func TestARunThatCannotDeliverIsNotOfferedADeliveryToolAndAForcedCallGetsAnActio
 // the same, with a call that leaves out the property the HOST fills: the call does not reach the gateway either
 func TestAForcedCallWithoutTheTargetIsRefusedToo(t *testing.T) {
 	e := setup(t)
-	deliveryTools(e)
+	deliveryTools(t, e)
 	step := 0
 	e.model.Script = func(msgs []fakemodel.Message, tools []string) fakemodel.Turn {
 		if step++; step == 1 {
@@ -489,7 +494,7 @@ func TestAForcedCallWithoutTheTargetIsRefusedToo(t *testing.T) {
 
 func TestTheTrialsSubagentThatKeptExportingEndsWithinTheGuard(t *testing.T) {
 	e := setup(t)
-	deliveryTools(e)
+	deliveryTools(t, e)
 	var offered []string
 	n := 0
 	e.model.Script = func(msgs []fakemodel.Message, tools []string) fakemodel.Turn {
@@ -543,7 +548,7 @@ func offeredAtEachStep(e *env, script func(step int) fakemodel.Turn) *[]string {
 func TestTheWrapUpIsNotTriggeredByADeliveringToolAloneButByFilesToDeliver(t *testing.T) {
 	// a web run: a tool that delivers is there, the sandbox was never used
 	e := setup(t)
-	deliveryTools(e)
+	deliveryTools(t, e)
 	loopTools(e, new(atomic.Int64))
 	offered := offeredAtEachStep(e, func(int) fakemodel.Turn {
 		return fakemodel.Turn{ToolCalls: []fakemodel.Call{{Name: "noop", Args: `{}`}}}
@@ -563,7 +568,7 @@ func TestTheWrapUpIsNotTriggeredByADeliveringToolAloneButByFilesToDeliver(t *tes
 
 	// the files exist and are not delivered: D41 holds
 	e2 := setup(t)
-	deliveryTools(e2)
+	deliveryTools(t, e2)
 	loopTools(e2, new(atomic.Int64))
 	offered2 := offeredAtEachStep(e2, func(step int) fakemodel.Turn {
 		if step == 1 {
@@ -663,7 +668,7 @@ func TestTheKeyOfAFailure(t *testing.T) {
 // a run that cannot deliver is never reduced to delivery tools at the end, whatever its sandbox holds
 func TestARunThatCannotDeliverHasNoWrapUp(t *testing.T) {
 	e := setup(t)
-	deliveryTools(e)
+	deliveryTools(t, e)
 	offered := offeredAtEachStep(e, func(int) fakemodel.Turn {
 		return fakemodel.Turn{ToolCalls: []fakemodel.Call{{Name: "sandbox_run", Args: `{"workspaceId":"w","language":"office","code":"make out.docx"}`}}}
 	})
@@ -893,7 +898,7 @@ func TestEightAddressesDoNotWithdrawAnOpenWorldTool(t *testing.T) {
 // S4 and nit 1: what an earlier run left in the sandbox, and what it failed at, is not this run's
 func TestAnEarlierRunsSandboxCallsAndFailuresAreNotThisRuns(t *testing.T) {
 	e := setup(t)
-	deliveryTools(e)
+	deliveryTools(t, e)
 	loopTools(e, new(atomic.Int64))
 	offered := offeredAtEachStep(e, func(int) fakemodel.Turn {
 		return fakemodel.Turn{ToolCalls: []fakemodel.Call{{Name: "noop", Args: `{}`}}}

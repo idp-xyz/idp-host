@@ -360,8 +360,8 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 			deliveries = append(deliveries, harness.Delivery{Stage: d.Stage, Commit: d.Commit, Discard: d.Discard})
 		}
 		if len(deliveries) == 0 {
-			// D268: no delivery service configured: the gateway delivers as before, without the two-stage check; the mode is for the window of the change only
-			log.Warn("gateway has no deliveries configured: a file it delivers is not checked by the HOST (direct mode, to be removed)", "gateway", g.Name)
+			// D288: no delivery service configured: no tool of the gateway that delivers files is offered
+			log.Warn("gateway has no deliveries configured: the HOST offers none of its tools that deliver files", "gateway", g.Name)
 		}
 		gw := &harness.Gateway{Name: g.Name, Deliveries: deliveries, Endpoint: endpoint, ExternalTools: g.ExternalTools, ConfirmTools: g.ConfirmTools, NeverResendTools: g.NeverResendTools, ParallelCalls: g.ParallelCalls, SequentialTools: g.SequentialTools, Client: &mcpclient.Client{HTTP: mcpclient.NewHTTPClient(max(60*time.Second, cfg.ToolTimeout()+5*time.Second), tlsCfg), Info: mcpclient.ClientInfo{Name: "idp-host", Version: version}}}
 		auth := api.GatewayAuth{Endpoint: endpoint, Client: gw.Client} // D51: the API reads the catalogue at run creation

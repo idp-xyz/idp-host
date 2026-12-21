@@ -37,6 +37,9 @@ const (
 	refusalCannotDeliver = "这个运行不能交付文件。在回答里写明工作区号和文件路径，交给调用你的一方；不要再调用这个工具。" +
 		" (This run cannot deliver files. State the workspace id and the file path in your answer and leave it to the party that called you; do not call this tool again.)"
 
+	// refusalDeliveryUnavailable is what a call of a delivering tool that the HOST did not offer reads (D290): not "unknown tool", which the model would retry or invent around.
+	refusalDeliveryUnavailable = "files cannot be delivered from this run: the delivery service is not available. Tell the member; do not try again."
+
 	refusalMemberText = "the text meant for the member matched a blocked pattern of the output policy, so the call was not made; leave that content out and call again"
 
 	// fileNameRefusal begins what a call reads when the name it gives its file is refused for its shape (D262); a reason and what to do follow.
@@ -171,6 +174,8 @@ func hostCode(text, args string) string {
 		return "cannot_deliver"
 	case refusalMemberText:
 		return "member_text_blocked"
+	case refusalDeliveryUnavailable:
+		return strings.TrimPrefix(fileSignal("delivery_unavailable"), "host:") // a handled refusal: the file is not asked for again, and the run is not nudged to deliver
 	}
 	if strings.HasPrefix(text, fileNameRefusal) {
 		return "file_name_refused" // its own code: a name's shape is not a blocked word, and does not count as one (D262)

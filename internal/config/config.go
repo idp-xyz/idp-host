@@ -651,8 +651,8 @@ type Gateway struct {
 	// call although the gateway lists them as read-only; it is not neverResendTools, which says nothing about running together.
 	ParallelCalls   int      `yaml:"parallelCalls"`
 	SequentialTools []string `yaml:"sequentialTools"`
-	// Deliveries makes the gateway a two-stage one for the files it delivers (D268). Without it the gateway delivers as before, unchecked, and the HOST says
-	// so in its log and its metrics; the direct mode is kept for the window of the change only.
+	// Deliveries is the delivery service of the gateway (D268): the staging tools, and the commit and discard tools the HOST calls with the run's write ticket.
+	// Without it the HOST offers none of the gateway's tools that deliver files: there is no mode that delivers a file unchecked (D288).
 	Deliveries []Delivery `yaml:"deliveries"`
 }
 
