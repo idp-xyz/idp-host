@@ -3245,3 +3245,15 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 2. 没配 `deliveries` 的网关上，所有带 `idp-delivery` 的工具都被扣下，包括不属于沙箱的别家交付工具；要它们工作，运维必须为它们配交付服务。这是有意的：失败即拒。
 3. 被扣下的工具的名字仍不写进线程（写 `unknown_tool`），所以成员和审计看到的是"交付服务不可用"的固定话，而不是工具名；`idp_host_delivery_tool_dropped_total` 与 WARN 里有名字。
 4. kind 清单里的旧注释（"without this entry the gateway delivers unchecked"）还在，平台一侧下次改 kind 时改。
+
+## 第 4 批：文件名规则与不显示字符的共用测试向量（D296；决策人委托维护方决定；设计在平台仓库 `docs/adr/name-vectors-design.md`）
+
+**D296 HOST 对着沙箱的向量测试 `safeName` 与 `exportName`。** `internal/harness/testdata/names.json` 是 idp-sandbox `internal/files/testdata/names.json` 的逐字节复制（idp-sandbox D69）；`internal/harness/names_vectors_test.go`：`TestTheNotShownSetIsTheSharedOne`（用 `safeName`/`exportName` 真正调用的 `guard.NotShown`，即 `isInvisible`，穷举）、`TestSafeNameFollowsTheSharedVectors`、`TestExportNameFollowsTheSharedVectors`。
+
+**方法。** 三个仓库各自对 0 到 0x10FFFF 的全部码位（不含代理区 D800–DFFF，Go 字符串放不进去）穷举自己的"不显示"判定，与沙箱生成的 `names.json` 里的 25 个闭区间比；`safeName` 70 条、`exportName` 45 条向量逐条比。向量文件由沙箱 `go test ./internal/files -run TestNameVectors -update` 生成，平时该测试断言沙箱的实现等于文件；HOST 与 Workspace 各存一份逐字节相同的复制，平台的 `GOLDEN_PAIRS`（`tools/platform.py check`）逐字节比较。
+
+**实际结果：没有不一致。** 三个实现的"不显示"判定本来就是同一个表达式（Unicode 的 Cf、Other_Default_Ignorable_Code_Point、Variation_Selector 三个属性之并），穷举结果相同；截断、修剪、`document`、`.` 与 `..` 的结果也相同。取并集的规则（设计 2.4）因此没有改任何一个码位，也没有改任何一条名字规则；改动前后的码位集合相同，没有普通名字因此被拒绝或改变（带 VS16 的 emoji、ZWJ 连接的 emoji 序列在 D253 起就已被去掉选择符与连接符，向量里用 `heart`、`family` 两条固定下来）。
+
+不共用的：`finalName`（NFKC、全角分隔符改连字符）只在 HOST 有，不在向量里。
+
+**移除行（已跑）：** 在 `isInvisible` 里让 U+2066 返回 false → `TestTheNotShownSetIsTheSharedOne` 红（报 U+2066），`TestSafeNameFollowsTheSharedVectors` 与 `TestExportNameFollowsTheSharedVectors` 也红；恢复后绿。改本仓库复制的一个字节 → `platform.py check` 报 golden file differ。
