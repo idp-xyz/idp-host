@@ -11,7 +11,7 @@ packages=(a2ui a2ui/agui binding catalog surface validate contract)
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 {
-  printf '%s\n' go.mod LICENSE catalog/catalog.json catalog/component-graph.schema.json contract/golden.json
+  printf '%s\n' go.mod LICENSE catalog/catalog.json catalog/component-graph.schema.json catalog/currencies.json contract/golden.json
   for p in "${packages[@]}"; do
     git -C "$checkout" ls-tree --name-only "$commit" "$p/" | grep '\.go$' | grep -v '_test\.go$'
   done

@@ -151,6 +151,12 @@ func (o *Output) validateSurface(bad func(format string, a ...any)) {
 		return
 	}
 	spec := make(s.Currency)
+	// D312: bare integers are shown by moving the decimal point, so the currency is one of EII's table. Said here, in the HOST's words, before the
+	// checks that build a Binder and would each fail for it.
+	if _, ok := catalog.MinorDigits(s.Currency); !ok && !spec.MoneyObject {
+		bad("output.surface.currency %s is not supported for this spec", s.Currency)
+		return
+	}
 	names := func() []string {
 		var out []string
 		for n := range spec.Sources {

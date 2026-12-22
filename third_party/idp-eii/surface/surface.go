@@ -7,6 +7,8 @@
 // for the answer it accepted, Render afterwards with the same bytes and the same Request. Check fetches nothing.
 //
 // The event that Render returns carries business data (the data model). Send it to Workspace only; never to a model.
+// Unless the Spec sets MoneyObject, its content also names the Spec's currency and that currency's minor digits
+// (ADR-0001 D30).
 package surface
 
 import (
@@ -105,7 +107,7 @@ func (r *Renderer) Render(ctx context.Context, runID string, modelOutput []byte,
 	if err != nil {
 		return nil, &Error{StageBind, err}
 	}
-	ev, err := agui.SurfaceSnapshot(runID, catalog.Rules.CatalogID, res.DataModel, nodes)
+	ev, err := agui.SurfaceSnapshot(runID, catalog.Rules.CatalogID, r.Binder.SnapshotCurrency(), res.DataModel, nodes)
 	if err != nil {
 		return nil, &Error{StageEncode, err}
 	}

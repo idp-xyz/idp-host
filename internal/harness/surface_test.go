@@ -188,6 +188,33 @@ func TestASurfaceRunSendsOnlyTheSnapshotOfTheBoundSurface(t *testing.T) {
 	}
 }
 
+// The snapshot names the release's currency and the digits of its minor unit, from EII's table (D312): the data's integers are not readable
+// without them.
+func TestTheSnapshotNamesTheReleasesCurrencyAndItsMinorDigits(t *testing.T) {
+	for currency, digits := range map[string]int{"CNY": 2, "JPY": 0, "KWD": 3} {
+		t.Run(currency, func(t *testing.T) {
+			e := newSurfaceEnv(t, []soReply{{text: surfaceGood}}, nil, nil)
+			d := surfaceDef()
+			d.Output.Surface.Currency = currency
+			m := e.run(d, nil)
+			acts := snapshots(m)
+			if m.status != run.StatusCompleted || len(acts) != 1 {
+				t.Fatalf("%s %s %s\n%s", m.status, m.failCode, m.failMessage, e.log)
+			}
+			raw, _ := json.Marshal(acts[0])
+			var got struct {
+				Content map[string]json.RawMessage `json:"content"`
+			}
+			if err := json.Unmarshal(raw, &got); err != nil {
+				t.Fatal(err)
+			}
+			if len(got.Content) != 3 || string(got.Content["currency"]) != `"`+currency+`"` || string(got.Content["minorDigits"]) != fmt.Sprint(digits) {
+				t.Errorf("content %s", raw)
+			}
+		})
+	}
+}
+
 func TestNoModelRequestOfASurfaceRunCarriesAToolOrAValue(t *testing.T) {
 	// the first candidate's answer does not hold, the second's does: both requests are looked at
 	e := newSurfaceEnv(t, []soReply{{text: "not json"}}, []soReply{{text: surfaceGood}}, nil)
@@ -645,6 +672,10 @@ func TestTheBoundReportCarriesNamesAndCountsOnly(t *testing.T) {
 	s := got.Sources[0]
 	want := map[string]string{"legalEntity": "session", "jobId": "model", "target": "model", "order": "default", "lossOnly": "default"}
 	if s.Source != "shipment_profit" || s.Rows != 1 || fmt.Sprint(s.Params) != fmt.Sprint(want) {
+		t.Errorf("%s", raw)
+	}
+	// D312: the currency is the snapshot's; the report does not repeat it
+	if holds(string(raw), []string{"CNY", "currency", "minorDigits"}) != nil {
 		t.Errorf("%s", raw)
 	}
 	for _, ev := range m.events {

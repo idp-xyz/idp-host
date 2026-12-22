@@ -9,6 +9,11 @@
 // back as forwardedProps.a2uiAction.userAction and starts a new run (DecodeUserAction); this package does not
 // interpret it.
 //
+// Beside a2ui_operations, content of a surface whose money values are bare integers carries currency (the ISO 4217
+// code) and minorDigits (the decimal digits of its minor unit, from catalog.MinorDigits), so that the reader never
+// guesses them: both or neither, and no other key (ADR-0001 D30). Neither is there on a deleteSurface, on a catalog
+// whose money values carry their own currency, or on an event made before the keys existed.
+//
 // The package carries a data model that the binder has already filled (package binding). It never fetches data.
 package agui
 
@@ -17,15 +22,20 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"strconv"
 	"time"
 
 	"github.com/idp-xyz/idp-eii/a2ui"
+	"github.com/idp-xyz/idp-eii/catalog"
 )
 
 const (
 	ActivityType   = "a2ui-surface"
 	OperationsKey  = "a2ui_operations"
 	ActionPropsKey = "a2uiAction"
+	// CurrencyKey and MinorDigitsKey are the keys of content beside OperationsKey.
+	CurrencyKey    = "currency"
+	MinorDigitsKey = "minorDigits"
 	// MaxSnapshotBytes is the most one snapshot event may carry (the lab stream's limit per event).
 	MaxSnapshotBytes = 256 << 10
 	maxActionBytes   = 2048
@@ -58,8 +68,13 @@ func SurfaceID(runID string) string { return "eii_" + runID }
 
 // Snapshot wraps A2UI messages in an ACTIVITY_SNAPSHOT event. Every message's surfaceId must already be SurfaceID(runID).
 // The operations are either one whole surface (createSurface, updateDataModel, updateComponents) or a lone deleteSurface.
-// It does not modify ops.
+// It does not modify ops. The event names no currency: a surface with bare-integer money is built by SurfaceSnapshot.
 func Snapshot(runID string, ops []a2ui.Object) (a2ui.Object, error) {
+	return snapshot(runID, ops, "")
+}
+
+// snapshot is Snapshot with the currency of the data model, "" for none.
+func snapshot(runID string, ops []a2ui.Object, currency string) (a2ui.Object, error) {
 	if !ValidRunID(runID) {
 		return nil, ErrInvalid
 	}
@@ -77,7 +92,15 @@ func Snapshot(runID string, ops []a2ui.Object) (a2ui.Object, error) {
 			}
 		}
 	}
-	ev := a2ui.Object{"type": "ACTIVITY_SNAPSHOT", "messageId": ActivityID(runID), "activityType": ActivityType, "content": a2ui.Object{OperationsKey: append([]a2ui.Object(nil), ops...)}, "replace": true}
+	content := a2ui.Object{OperationsKey: append([]a2ui.Object(nil), ops...)}
+	if currency != "" {
+		digits, ok := catalog.MinorDigits(currency)
+		if !ok {
+			return nil, ErrInvalid
+		}
+		content[CurrencyKey], content[MinorDigitsKey] = currency, digits
+	}
+	ev := a2ui.Object{"type": "ACTIVITY_SNAPSHOT", "messageId": ActivityID(runID), "activityType": ActivityType, "content": content, "replace": true}
 	if b, err := json.Marshal(ev); err != nil || len(b) > MaxSnapshotBytes {
 		if err != nil {
 			return nil, ErrInvalid
@@ -99,8 +122,11 @@ func checkOp(m a2ui.Object, kind, runID string) (a2ui.Object, error) {
 }
 
 // SurfaceSnapshot is the whole surface in one event: createSurface, updateDataModel at path "/" with the bound data
-// model, updateComponents with the validated tree.
-func SurfaceSnapshot(runID, catalogID string, dataModel a2ui.Object, components []a2ui.Object) (a2ui.Object, error) {
+// model, updateComponents with the validated tree. currency is the ISO 4217 code of the data model's money values when
+// they are bare integers in minor units (binding.Binder.SnapshotCurrency); content then carries it with its minor
+// digits, and a code that catalog.MinorDigits does not know is ErrInvalid. It is "" for a catalog whose money values
+// carry their own currency, and content then has neither key.
+func SurfaceSnapshot(runID, catalogID, currency string, dataModel a2ui.Object, components []a2ui.Object) (a2ui.Object, error) {
 	if catalogID == "" || dataModel == nil || len(components) == 0 || !ValidRunID(runID) {
 		return nil, ErrInvalid
 	}
@@ -109,11 +135,11 @@ func SurfaceSnapshot(runID, catalogID string, dataModel a2ui.Object, components 
 		p["surfaceId"] = sid
 		return a2ui.Object{"version": "1.0", kind: p}
 	}
-	return Snapshot(runID, []a2ui.Object{
+	return snapshot(runID, []a2ui.Object{
 		msg("createSurface", a2ui.Object{"catalogId": catalogID}),
 		msg("updateDataModel", a2ui.Object{"path": "/", "value": dataModel}),
 		msg("updateComponents", a2ui.Object{"components": components}),
-	})
+	}, currency)
 }
 
 // DeleteSnapshot clears the surface; it is what a failed run sends after any snapshot has gone out.
@@ -129,10 +155,15 @@ type Decoded struct {
 	DataModel a2ui.Object
 	// Components is the tree as the A2UI message carried it
 	Components []a2ui.Object
+	// Currency and MinorDigits are what content said about the data model's bare-integer money; Currency is "" (and
+	// MinorDigits 0, which then means nothing) when it said nothing.
+	Currency    string
+	MinorDigits int
 }
 
 // Decode strictly reads an ACTIVITY_SNAPSHOT event: exactly the keys of the profile, the messageId rule, the three
-// operations in order on one surface (or one deleteSurface), nothing else. It is for tests and for consumers that
+// operations in order on one surface (or one deleteSurface), with or without currency and minorDigits (never on a
+// deleteSurface), nothing else. It is for tests and for consumers that
 // check what a host sent; Workspace has its own TypeScript adapter.
 func Decode(raw []byte) (*Decoded, error) {
 	if len(raw) > MaxSnapshotBytes {
@@ -152,10 +183,30 @@ func Decode(raw []byte) (*Decoded, error) {
 		return nil, ErrInvalid
 	}
 	runID := ev.MessageID[4:]
+	// a map, not a struct: encoding/json would match a struct's keys in any case
+	var keys map[string]json.RawMessage
 	var content struct {
-		Ops []map[string]json.RawMessage `json:"a2ui_operations"`
+		Ops []map[string]json.RawMessage
 	}
-	if strictDecode(ev.Content, &content) != nil {
+	if strictDecode(ev.Content, &keys) != nil || json.Unmarshal(keys[OperationsKey], &content.Ops) != nil {
+		return nil, ErrInvalid
+	}
+	out := &Decoded{RunID: runID}
+	rawCurrency, hasCurrency := keys[CurrencyKey]
+	rawDigits, hasDigits := keys[MinorDigitsKey]
+	switch {
+	case len(keys) == 1:
+	case len(keys) == 3 && hasCurrency && hasDigits:
+		if json.Unmarshal(rawCurrency, &out.Currency) != nil {
+			return nil, ErrInvalid
+		}
+		digits, ok := catalog.MinorDigits(out.Currency)
+		// compared as written: null, "2" and 2.0 are not the number
+		if !ok || string(rawDigits) != strconv.Itoa(digits) {
+			return nil, ErrInvalid
+		}
+		out.MinorDigits = digits
+	default:
 		return nil, ErrInvalid
 	}
 	kinds := func(m map[string]json.RawMessage) (string, json.RawMessage, bool) {
@@ -172,14 +223,13 @@ func Decode(raw []byte) (*Decoded, error) {
 		}
 		return k, v, len(m) == 2 && k != ""
 	}
-	out := &Decoded{RunID: runID}
 	sid := SurfaceID(runID)
 	if len(content.Ops) == 1 {
 		k, p, ok := kinds(content.Ops[0])
 		var d struct {
 			SurfaceID string `json:"surfaceId"`
 		}
-		if !ok || k != "deleteSurface" || strictDecode(p, &d) != nil || d.SurfaceID != sid {
+		if !ok || k != "deleteSurface" || strictDecode(p, &d) != nil || d.SurfaceID != sid || len(keys) != 1 {
 			return nil, ErrInvalid
 		}
 		out.Deleted = true

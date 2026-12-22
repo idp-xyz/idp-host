@@ -51,6 +51,16 @@ func New(spec Spec, f Fetcher) (*Binder, error) {
 	return b, nil
 }
 
+// SnapshotCurrency is the currency the surface snapshot must name for this Binder's data models (the currency argument
+// of agui.SurfaceSnapshot): the Spec's Currency when money is bare integers, "" when Spec.MoneyObject is set and every
+// value carries its own.
+func (b *Binder) SnapshotCurrency() string {
+	if b.spec.MoneyObject {
+		return ""
+	}
+	return b.spec.Currency
+}
+
 // Request carries what HOST knows besides the graph: the session's parameters and the model's data requests.
 type Request struct {
 	// Params are the parameters by source name, from HOST's session and the user's action, never from the model. They may

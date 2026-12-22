@@ -4,6 +4,7 @@ package agent
 
 import (
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 
@@ -61,6 +62,7 @@ func TestSurfaceDeclarationsThatDoNotHoldAreRefusedAtCompile(t *testing.T) {
 		"another catalog":                    {s(func(x *Surface) { x.Catalog = "https://idp.xyz/eii/catalogs/other/v1" }), "catalog"},
 		"an unknown spec":                    {s(func(x *Surface) { x.Spec = "payroll" }), "spec"},
 		"a lower case currency":              {s(func(x *Surface) { x.Currency = "cny" }), "currency"},
+		"a mixed case currency":              {s(func(x *Surface) { x.Currency = "Jpy" }), "currency"},
 		"no currency":                        {s(func(x *Surface) { x.Currency = "" }), "currency"},
 		"a source missing":                   {s(func(x *Surface) { x.Sources = map[string]SurfaceSource{} }), "sources"},
 		"a source too many":                  {s(func(x *Surface) { x.Sources["payroll"] = SurfaceSource{Tool: "fin__payroll"} }), "sources"},
@@ -82,6 +84,53 @@ func TestSurfaceDeclarationsThatDoNotHoldAreRefusedAtCompile(t *testing.T) {
 			err := d.Validate()
 			if err == nil || !strings.Contains(err.Error(), row.says) {
 				t.Errorf("%v", err)
+			}
+		})
+	}
+}
+
+// D312: the currencies a surface can show are those of EII's table (the vendored file, read here as data, not through the package under test).
+func TestEveryCurrencyOfEIIsTableCompiles(t *testing.T) {
+	raw, err := os.ReadFile("../../third_party/idp-eii/catalog/currencies.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var table struct {
+		MinorDigits map[string]int `json:"minorDigits"`
+	}
+	if err := json.Unmarshal(raw, &table); err != nil || len(table.MinorDigits) == 0 {
+		t.Fatalf("%v: %d codes", err, len(table.MinorDigits))
+	}
+	for code := range table.MinorDigits {
+		d := surfaceDefinition()
+		d.Output.Surface.Currency = code
+		d.Normalize()
+		if err := d.Validate(); err != nil {
+			t.Errorf("%s: %v", code, err)
+		}
+	}
+}
+
+// D312: a currency outside the table is refused when the release is compiled, in the HOST's words and as the only problem, and leaves nothing in
+// the schema cache, whose key a release chooses.
+func TestACurrencyOutsideEIIsTableIsRefusedAtCompile(t *testing.T) {
+	for _, code := range []string{"HUF", "ZZZ", "XXX"} {
+		t.Run(code, func(t *testing.T) {
+			d := surfaceDefinition()
+			d.Output.Surface.Currency = code
+			d.Normalize()
+			err := d.Validate()
+			if want := "output.surface.currency " + code + " is not supported for this spec"; err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("%v", err)
+			}
+			if strings.Contains(err.Error(), "session") || strings.Contains(err.Error(), "schema") {
+				t.Errorf("further problems follow from the one: %v", err)
+			}
+			if _, err := d.Output.AnswerSchema(); err == nil {
+				t.Error("a schema for it")
+			}
+			if _, cached := surfaceSchemas.Load("profit-lab\x00" + code); cached {
+				t.Error("the failure is cached")
 			}
 		})
 	}

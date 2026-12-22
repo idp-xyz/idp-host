@@ -48,7 +48,8 @@ const (
 // Spec is the trusted configuration of the Binder: where each catalog binding path gets its value. It is written by the
 // platform, never by the model, and checked against the catalog by New.
 type Spec struct {
-	// Currency is the ISO 4217 code of every money value this Spec binds.
+	// Currency is the ISO 4217 code of every money value this Spec binds. Unless MoneyObject is set it must be in the
+	// table of catalog.MinorDigits, and the snapshot names it (ADR-0001 D30).
 	Currency string
 	// MoneyObject makes a money value of the data model {"currency": ..., "minor": ...} instead of the integer
 	// minor units the profit-lab catalog renders (ADR-0001 D8, for the fin-loss catalog).
@@ -155,6 +156,11 @@ func (s *Spec) validate() error {
 	}
 	if !currencyPattern.MatchString(s.Currency) {
 		return bad("currency")
+	}
+	// bare integers are shown by moving the decimal point, so the digits must be known now, not guessed at display time
+	// (the code has passed the pattern, so it is safe in the text)
+	if _, ok := catalog.MinorDigits(s.Currency); !ok && !s.MoneyObject {
+		return bad("currency %s has no known minor digits", s.Currency)
 	}
 	if s.Limits.MaxRows < 0 || s.Limits.MaxRows > HardMaxRows || s.Limits.MaxBytes < 0 || s.Limits.MaxBytes > HardMaxBytes {
 		return bad("limits")

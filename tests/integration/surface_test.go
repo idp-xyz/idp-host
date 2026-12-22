@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -90,6 +91,10 @@ func TestASurfaceRunOnPostgresKeepsTheDataOutOfTheThread(t *testing.T) {
 	if len(acts) != 1 || acts[0]["activityType"] != "a2ui-surface" || acts[0]["messageId"] != surfaceID(x.tenantA, id) || len(valuesIn(string(raw))) != len(surfaceValues) {
 		t.Fatalf("%s", raw)
 	}
+	content, _ := acts[0]["content"].(map[string]any)
+	if len(content) != 3 || content["currency"] != "CNY" || fmt.Sprint(content["minorDigits"]) != "2" {
+		t.Errorf("content %s", raw)
+	}
 	calls := x.mcpDeleg.Calls()
 	if len(calls) != 1 || calls[0].Bearer != "delegated:"+x.tokens["carol"] {
 		t.Errorf("the fetch was not made with the member's delegated credential: %+v", calls)
@@ -137,6 +142,17 @@ func TestNothingReadsASurfaceSnapshotBackIntoAModel(t *testing.T) {
 	}
 	if got := valuesIn(last); got != nil {
 		t.Errorf("data reached the model: %v", got)
+	}
+}
+
+// D312: the API refuses a release whose currency EII's table does not have.
+func TestASurfaceReleaseWithACurrencyOutsideTheTableIsRefusedByTheAPI(t *testing.T) {
+	x := surfaceEnv(t)
+	def := surfaceRelease("delegated")
+	def.Output.Surface.Currency = "HUF"
+	st, out := x.call("POST", "/api/v1/agents", "alice", map[string]any{"name": "profit", "displayName": "p", "definition": def})
+	if raw, _ := json.Marshal(out); st != 422 || !strings.Contains(string(raw), "output.surface.currency HUF is not supported for this spec") {
+		t.Errorf("%d %s", st, raw)
 	}
 }
 

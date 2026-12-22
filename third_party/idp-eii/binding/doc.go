@@ -59,7 +59,9 @@
 //
 //   - a field the binding names that the source does not return is ErrFieldMissing, never an empty value;
 //   - money is integer minor units in the JS safe range plus a currency (the Spec's, checked against the row's currency
-//     field when the source has one); floats, strings and booleans are refused;
+//     field when the source has one); floats, strings and booleans are refused. Bare integers go out with the currency
+//     and its minor digits in the snapshot (SnapshotCurrency), so New refuses a currency that catalog.MinorDigits does
+//     not know, unless MoneyObject is set;
 //   - limits on rows per source, rows in the result and bytes of the data model; nothing is truncated silently;
 //   - only the fields and columns the Spec names go into the data model: extra fields of a source are dropped.
 //
