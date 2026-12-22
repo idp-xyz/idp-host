@@ -456,7 +456,7 @@ func TestSalvageKeepsTheWorkspaceThatRan(t *testing.T) {
 	for _, msg := range m.rc.Messages {
 		for _, c := range msg.ToolCalls {
 			seen[c.ID] = true
-			if strings.HasPrefix(c.ID, "salvage_") {
+			if c.Function.Name == "sandbox_list_files" { // (only the salvage lists the files)
 				salvaged++
 			}
 		}
@@ -494,7 +494,13 @@ func errorsAs(err error, f **run.Failure) bool {
 
 // Review of 6804684: the ids of a salvage are the run's own. Two salvages on one thread (two runs that ended at the step limit with a file in the
 // workspace) used `salvage_1` twice, and the table's UNIQUE (thread, id) made the second run abort with the thread left with a call nobody answered.
+// D323: nor may a run that is claimed again while it salvages use the ids of its first claim.
 func TestTwoSalvagesOnOneThreadAndThenAPlainRunAllSucceed(t *testing.T) {
+	t.Run("of two runs", func(t *testing.T) { twoSalvages(t, "run_1", "run_2") })
+	t.Run("of two claims of one run", func(t *testing.T) { twoSalvages(t, "run_1", "run_1") })
+}
+
+func twoSalvages(t *testing.T, runs ...string) {
 	e := setup(t)
 	sandboxTools(e.mcp)
 	e.mcp.Tools = append(e.mcp.Tools, fakemcp.Tool{
@@ -536,7 +542,7 @@ func TestTwoSalvagesOnOneThreadAndThenAPlainRunAllSucceed(t *testing.T) {
 	thread := []agui.Message{{ID: "u1", Role: agui.RoleUser, Content: "make the workbook"}}
 	for n := 1; n <= 2; n++ {
 		m := newMem(d, thread, filesInput())
-		m.rc.Run.ID = fmt.Sprintf("run_%d", n)
+		m.rc.Run.ID = runs[n-1]
 		m.fileTickets = &run.FileTickets{Write: writeTicket}
 		e.h.Store = m
 		err := e.h.Run(context.Background(), claim)

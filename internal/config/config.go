@@ -10,6 +10,7 @@ import (
 	"os"
 	pathpkg "path"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,9 +31,33 @@ type File struct {
 	Files       *Files       `yaml:"files"`       // which of a member's files may reach an external model (ADR-0001 D43)
 	Structured  *Structured  `yaml:"structured"`  // the HOST's own limits for structured answers (ADR-0001 D136)
 	Images      *Images      `yaml:"images"`      // what an image may be before it is shown to a model, and how many a run may have (D203)
+	Runs        Runs         `yaml:"runs"`        // how many of a tenant's concurrent runs one owner may have (D320)
 	// ToolTimeoutSeconds is how long one call of a gateway tool may take (default 60). A gateway with `deliveries` needs at least 55: one staging call
 	// is up to 50 seconds (queue 5, render 20, check 20, reads and writes 5) and must end before the HOST gives up on it (D268).
 	ToolTimeoutSeconds int `yaml:"toolTimeoutSeconds"`
+}
+
+// Runs is the deployment's limit on what one owner may take of a tenant's concurrent runs (D320). OwnerShare is a percentage of the tenant's own limit,
+// 0 to 100; 0, the default, is no limit per owner. The owner is the subject of the token: where one identity stands for many people (a Workspace in static
+// mode, another HOST that delegates here with one credential) they share one share, so it is left off there.
+type Runs struct {
+	OwnerShare int `yaml:"ownerShare"`
+}
+
+// OwnerRunShare is the owner's share: what the environment says (IDP_HOST_OWNER_RUN_SHARE; "" is not set), else the file.
+func (f *File) OwnerRunShare(env string) (int, error) {
+	share := f.Runs.OwnerShare
+	if env != "" {
+		v, err := strconv.Atoi(env)
+		if err != nil {
+			return 0, fmt.Errorf("IDP_HOST_OWNER_RUN_SHARE: want a whole number of percent from 0 to 100, got %q", env)
+		}
+		share = v
+	}
+	if share < 0 || share > 100 {
+		return 0, fmt.Errorf("the share of an owner in the tenant's concurrent runs (runs.ownerShare, IDP_HOST_OWNER_RUN_SHARE) must be within [0, 100] percent, not %d", share)
+	}
+	return share, nil
 }
 
 // Delivery is the delivery service of a gateway (D268): the tools that stage a file, and the two that the HOST alone calls to commit or discard it.
@@ -716,6 +741,9 @@ func Load(path string) (*File, error) {
 	}
 	if f.Structured != nil && f.Structured.ValidationBudget != 0 && (f.Structured.ValidationBudget < 1000 || f.Structured.ValidationBudget > 50_000_000) {
 		return nil, errors.New("structured.validationBudget must be within [1000, 50000000]")
+	}
+	if _, err := f.OwnerRunShare(""); err != nil {
+		return nil, err
 	}
 	seen := map[string]bool{}
 	for i := range f.Providers {

@@ -23,7 +23,7 @@ func TestWorkerProtocol(t *testing.T) {
 	script := `{"type":"reasoning","delta":"think"}
 {"type":"text","delta":"The sum "}
 {"type":"text","delta":"is 3."}
-{"type":"tool_call","id":"c1","name":"sum","arguments":"{\"a\":1,\"b\":2}"}
+{"type":"tool_call","id":"C:1|x é","name":"sum","arguments":"{\"a\":1,\"b\":2}"}
 {"type":"done","stopReason":"tool_calls","usage":{"promptTokens":12,"completionTokens":5}}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/turn" || r.Header.Get("Authorization") != "Bearer k" {
@@ -48,7 +48,7 @@ func TestWorkerProtocol(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resp.Message.Content != "The sum is 3." || resp.Reasoning != "think" || resp.StopReason != model.StopToolCalls || resp.Usage.PromptTokens != 12 || len(resp.Message.ToolCalls) != 1 || resp.Message.ToolCalls[0].Function.Name != "sum" {
+	if resp.Message.Content != "The sum is 3." || resp.Reasoning != "think" || resp.StopReason != model.StopToolCalls || resp.Usage.PromptTokens != 12 || len(resp.Message.ToolCalls) != 1 || resp.Message.ToolCalls[0].Function.Name != "sum" || resp.Message.ToolCalls[0].ID != "C:1|x é" {
 		t.Fatalf("%+v", resp)
 	}
 	if got["instructions"] != "help" || len(got["tools"].([]any)) != 1 || got["maxOutputTokens"] != 100.0 {

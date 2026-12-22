@@ -443,10 +443,10 @@ func (a *accumulator) response(msgID string) (*model.Response, error) {
 	msg := agui.Message{ID: msgID, Role: agui.RoleAssistant, Content: a.content.String()}
 	sort.Ints(a.order)
 	cut := a.finish == "length"
-	for n, idx := range a.order {
+	for _, idx := range a.order {
 		c := *a.calls[idx]
 		if c.ID == "" {
-			c.ID = fmt.Sprintf("%s-call-%d", msgID, n)
+			c.ID = model.NewID("call") // D323: unique, and of the one short form every id the HOST makes has
 		}
 		if strings.TrimSpace(c.Function.Arguments) == "" {
 			c.Function.Arguments = "{}"

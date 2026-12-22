@@ -225,12 +225,12 @@ func (s *Store) CreateRun(ctx context.Context, tenant string, in CreateRunInput)
 			if active > 0 {
 				return fail("CONFLICT", "a run is still in progress on this thread")
 			}
-			// tenant governance (D15): concurrency and the daily token budget
+			// governance (D15, D320): concurrency, the tenant's and the owner's, and the daily token budget
 			policy, err := policyOf(ctx, tx, tenant)
 			if err != nil {
 				return err
 			}
-			if err := s.checkQuota(ctx, tx, policy); err != nil {
+			if err := s.checkQuota(ctx, tx, tenant, in.Owner, policy, true); err != nil {
 				return err
 			}
 			// AG-UI callers send the whole conversation each run: messages already on the thread are
@@ -1111,7 +1111,7 @@ func (s *Store) insertToolCalls(ctx context.Context, tx pgx.Tx, c *run.Claim, ca
 		if _, err := tx.Exec(ctx, `INSERT INTO tool_calls (tenant_id, run_id, id, step, message_id, tool, arguments, arguments_sha256, state, confirmation_expires_at, child_run_id, result)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`, c.TenantID, c.RunID, tc.ID, tc.Step, tc.MessageID, tc.Tool, tc.Arguments, tc.ArgumentsSHA256, tc.State, exp, child, res); err != nil {
 			if isUniqueViolation(err) {
-				return fail("CONFLICT", "tool call id %s repeated", tc.ID)
+				return &Error{Code: "CONFLICT", Message: fmt.Sprintf("tool call id %s repeated", tc.ID), cause: run.ErrCallIDRepeated}
 			}
 			return err
 		}
@@ -1299,23 +1299,8 @@ func (s *Store) CreateChildRun(ctx context.Context, c *run.Claim, in run.ChildRu
 			if err != nil {
 				return err
 			}
-			if policy.MaxConcurrentRuns > 0 {
-				n, err := activeRuns(ctx, tx)
-				if err != nil {
-					return err
-				}
-				if n >= policy.MaxConcurrentRuns {
-					return fail("QUOTA_EXCEEDED", "the tenant's limit of %d concurrent runs is reached", policy.MaxConcurrentRuns)
-				}
-			}
-			if policy.TokensPerDay > 0 {
-				used, err := s.tokensLastDay(ctx, tx)
-				if err != nil {
-					return err
-				}
-				if used >= policy.TokensPerDay {
-					return fail("QUOTA_EXCEEDED", "the tenant's daily token budget (%d) is exhausted", policy.TokensPerDay)
-				}
+			if err := s.checkQuota(ctx, tx, c.TenantID, parent.Owner, policy, true); err != nil {
+				return err
 			}
 			if _, err := tx.Exec(ctx, `INSERT INTO threads (tenant_id, id, owner, agent_id) VALUES ($1, $2, $3, $4)`, c.TenantID, childID, parent.Owner, ag.ID); err != nil {
 				return err
@@ -1406,7 +1391,7 @@ func (s *Store) CreateChildRun(ctx context.Context, c *run.Claim, in run.ChildRu
 		}
 		return appendEvents(ctx, tx, c.TenantID, c.RunID, []agui.Event{agui.Custom(agui.CustomSubagentStarted, map[string]any{"toolCallId": in.ToolCallID, "agent": in.Agent.Name, "runId": childID, "threadId": childID})})
 	})
-	if se := new(Error); errors.As(err, &se) {
+	if se := new(Error); errors.As(err, &se) && se.Code != "UNAVAILABLE" { // (a turn that did not come is not a refusal: the run is taken up again, D321)
 		return nil, &run.Refusal{Code: se.Code, Message: se.Message}
 	}
 	return out, err

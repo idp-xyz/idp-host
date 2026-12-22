@@ -30,12 +30,16 @@ const AppRole = "idp_host_app"
 
 // Error is a store failure callers can map to a response: a stable code and a safe message.
 type Error struct {
-	Code    string // NOT_FOUND, CONFLICT, FORBIDDEN, INVALID, GONE
+	Code    string // NOT_FOUND, CONFLICT, FORBIDDEN, INVALID, GONE, QUOTA_EXCEEDED, EVALUATION_REQUIRED, UNAVAILABLE
 	Message string
+	cause   error // what a caller that does not know this package can recognise the failure by; nil for most
 }
 
 // Error implements error.
 func (e *Error) Error() string { return e.Code + ": " + e.Message }
+
+// Unwrap gives the sentinel of internal/run the failure stands for, if any.
+func (e *Error) Unwrap() error { return e.cause }
 
 func fail(code, format string, a ...any) error {
 	return &Error{Code: code, Message: fmt.Sprintf(format, a...)}
@@ -46,6 +50,11 @@ type Store struct {
 	Pool *pgxpool.Pool
 	Box  *credential.Box  // encrypts run credentials; nil means runs cannot carry credentials
 	Now  func() time.Time // a clock of a test's own; nil in production, which reads the database's now() where it compares what the database wrote (D261)
+	// OwnerShare is how much of the tenant's concurrent runs one owner may have, in percent (D320); 0 is no limit per owner. It is the deployment's
+	// (runs.ownerShare, IDP_HOST_OWNER_RUN_SHARE), not the tenant's policy.
+	OwnerShare int
+	// QuotaLockTimeout is how long the creation of a run waits for its turn to be counted (D321); zero is 5 seconds. Only tests set it.
+	QuotaLockTimeout time.Duration
 
 	hookMu   sync.Mutex
 	testHook func(point, runID string) error // see SetTestHook
@@ -311,6 +320,12 @@ func (s *Store) ListAudit(ctx context.Context, tenant string, limit int) ([]Audi
 func isUniqueViolation(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "23505"
+}
+
+// isLockTimeout: the statement waited for a lock longer than lock_timeout.
+func isLockTimeout(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "55P03"
 }
 
 // constraintOf names the violated constraint of a unique violation ("" otherwise).

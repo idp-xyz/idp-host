@@ -300,7 +300,6 @@ type turn struct {
 	cred           *credential.Token                    // the run's delegated gateway credential, as last loaded or renewed (D38)
 	tickets        *run.FileTickets                     // loaded at the first file-taking call
 	step           int                                  // the model step in progress (D41)
-	salvageN       int                                  // host-initiated calls made while salvaging a file at the step limit
 	lastResult     *mcpclient.CallResult                // the gateway result of the call execute just finished
 	limits         ctxwin.Limits                        // the thresholds of the model this run asks, from its window (D52)
 	corr           ctxwin.Correction                    // the estimate's correction by the provider's usage reports (D52)
@@ -556,7 +555,7 @@ func (t *turn) repairLastTurn() (string, error) {
 			missing = append(missing, call)
 		case !answered[call.ID] && finalState(tc.State) && !tc.FinishedAt.IsZero():
 			content := tc.Result
-			answer := agui.Message{ID: "tool_" + tc.ID, Role: agui.RoleTool, ToolCallID: tc.ID, Content: content}
+			answer := agui.Message{ID: t.toolMessageID(tc.ID), Role: agui.RoleTool, ToolCallID: tc.ID, Content: content}
 			if tc.IsError {
 				answer.Error = "the call did not succeed"
 				if answer.Content == "" {
@@ -669,7 +668,7 @@ func (t *turn) watch() func() {
 
 // settle ends the run as the cause of an interrupted call says: failed RUN_TIMEOUT as the deadline check of the loop does
 // (D35), canceled as the check at the start of a step does, and for a lost claim or a stopped worker nothing more
-// is written (run.ErrFenced, as before).
+// is written (run.ErrFenced, as before). An error of the store that every claim would meet again ends the run too (D325).
 func (t *turn) settle(err error) error {
 	if errors.Is(err, errStopped) {
 		// D47: the turn stopped at a boundary and everything it stored is consistent; the claim is given up so that the next
@@ -682,6 +681,11 @@ func (t *turn) settle(err error) error {
 		}
 		t.h.Log.Info("run handed over: the worker was told to stop", "run", t.claim.RunID)
 		return nil
+	}
+	if errors.Is(err, run.ErrCallIDRepeated) {
+		// D325: the next claim would fail the same way, after another model call: the run ends here (any other error of the store is left to the next claim)
+		t.h.Log.Error("a tool call could not be recorded: its id is in use in the run", "run", t.claim.RunID, "error", err)
+		return t.h.fail(t.ctx, t.claim, run.FailInternal, "a tool call could not be recorded: its id is already in use in this run")
 	}
 	if !errors.Is(err, errInterrupted) {
 		return err
@@ -1425,7 +1429,7 @@ type hostNote struct{ signal, advice, kind string }
 
 // toolMessage is the thread's message of a call's answer, stamped with the run that wrote it.
 func (t *turn) toolMessage(tc run.ToolCall, result, errText string, n hostNote) agui.Message {
-	return agui.Message{ID: "tool_" + tc.ID, Role: agui.RoleTool, ToolCallID: tc.ID, Content: result, Error: errText,
+	return agui.Message{ID: t.toolMessageID(tc.ID), Role: agui.RoleTool, ToolCallID: tc.ID, Content: result, Error: errText,
 		Host: &agui.HostMeta{Run: t.rc.Run.ID, Signal: n.signal, Advice: n.advice, AdviceKind: n.kind}}
 }
 
@@ -2027,6 +2031,7 @@ func (t *turn) loop() error {
 			resp.Message.ToolCalls = nil
 			events = append(events, agui.Custom(agui.CustomModelCutOff, map[string]any{"step": step, "finishReason": model.StopLength, "toolCalls": cutCalls, "tools": names}))
 		}
+		resp.Message.ToolCalls = t.freshCallIDs(resp.Message.ToolCalls)  // D323: before anything is remembered of a call by its id
 		resp.Message.ToolCalls = t.precheckCalls(resp.Message.ToolCalls) // D237: before anything of the calls is written or shown
 		for _, call := range resp.Message.ToolCalls {
 			events = append(events, agui.ToolCallStart(call.ID, call.Function.Name, resp.Message.ID), agui.ToolCallArgs(call.ID, call.Function.Arguments), agui.ToolCallEnd(call.ID))

@@ -41,6 +41,16 @@ type Turn struct {
 type Call struct {
 	Name string
 	Args string // JSON
+	// ID is the id the call is answered with, for a test that has a provider use one twice; empty is an id of the double's own. The conversation a Script
+	// sees does not have it, nor has the encoding of one (the golden digests of what the HOST sent are of that).
+	ID string `json:"-"`
+}
+
+func (c Call) id(own string) string {
+	if c.ID != "" {
+		return c.ID
+	}
+	return own
 }
 
 // Message is the normalized view of the conversation a Script sees.
@@ -1188,7 +1198,7 @@ func (s *Server) openai(w http.ResponseWriter, r *http.Request) {
 	}
 	var toolCalls []map[string]any
 	for i, c := range turn.ToolCalls {
-		toolCalls = append(toolCalls, map[string]any{"index": i, "id": fmt.Sprintf("%s_%d_%d", s.callPrefix(), s.calls.Load(), i), "type": "function",
+		toolCalls = append(toolCalls, map[string]any{"index": i, "id": c.id(fmt.Sprintf("%s_%d_%d", s.callPrefix(), s.calls.Load(), i)), "type": "function",
 			"function": map[string]any{"name": c.Name, "arguments": c.Args}})
 	}
 	if emitID != "" { // the reasoning belongs to this message: its calls, or its text
@@ -1269,7 +1279,7 @@ func (s *Server) openai(w http.ResponseWriter, r *http.Request) {
 		send(chunk(map[string]any{"content": piece}, nil))
 	}
 	for i, c := range turn.ToolCalls {
-		id := fmt.Sprintf("%s_%d_%d", s.callPrefix(), s.calls.Load(), i)
+		id := c.id(fmt.Sprintf("%s_%d_%d", s.callPrefix(), s.calls.Load(), i))
 		send(chunk(map[string]any{"tool_calls": []any{map[string]any{"index": i, "id": id, "type": "function", "function": map[string]any{"name": c.Name, "arguments": ""}}}}, nil))
 		for _, piece := range split(c.Args, 4) {
 			send(chunk(map[string]any{"tool_calls": []any{map[string]any{"index": i, "function": map[string]any{"arguments": piece}}}}, nil))
@@ -1387,7 +1397,7 @@ func (s *Server) anthropic(w http.ResponseWriter, r *http.Request) {
 	}
 	stop := "end_turn"
 	for i, c := range turn.ToolCalls {
-		id := fmt.Sprintf("toolu_%d_%d", s.calls.Load(), i)
+		id := c.id(fmt.Sprintf("toolu_%d_%d", s.calls.Load(), i))
 		send("content_block_start", map[string]any{"type": "content_block_start", "index": idx, "content_block": map[string]any{"type": "tool_use", "id": id, "name": c.Name, "input": map[string]any{}}})
 		for _, piece := range split(c.Args, 4) {
 			send("content_block_delta", map[string]any{"type": "content_block_delta", "index": idx, "delta": map[string]any{"type": "input_json_delta", "partial_json": piece}})

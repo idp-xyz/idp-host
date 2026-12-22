@@ -3324,3 +3324,37 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 | 写回时的尝试号 | TestAnEarlierRefreshThatFinishesLaterDoesNotReplaceTheNewerOne |
 | 写回前核对运行还在 | TestARefreshThatFinishesAfterTheConversationIsGoneWritesNothing |
 | 净化语句里的新表 | TestDeletionAndErasureRemoveTheRefreshedDataAndTheVerifierLooksForIt |
+
+## 创建运行的上限与工具调用的编号（第 17 批；D320–D327；设计在平台仓库 `docs/adr/host-run-limits-design.md` 第三版，以它为准；契约不变，没有迁移）
+
+一个成员能占满整个租户的并发名额，并发的创建能冲破上限；供应商重复使用一个工具调用编号时，运行不失败也不结束，每次重新认领都再花一次模型调用或再执行一次工具。这一批把这几处收住。
+
+| 条目 | 决定 | 来源 |
+| --- | --- | --- |
+| D320 | **一个属主的份额，在部署配置里。** `runs.ownerShare`（`IDP_HOST_OWNER_RUN_SHARE` 优先），0 到 100，缺省 0 不限。上限 `ceil(租户上限 × 份额 / 100)`，至少 1；租户不限时也不限。不放进租户策略：那要迁移，有了迁移就不能直接退回旧程序，而份额是运维的防护，不是租户的业务设置。子运行是父运行的属主的。拒绝 429 `QUOTA_EXCEEDED`，"the member's limit of %d concurrent runs is reached"；两个上限都到了时说租户的。问题改写之前的那次提前检查也带属主，超过份额的成员不会先花一次模型调用。**没有豁免名单**：按 `sub` 写不现实，按客户端写在令牌交换模式下会放过所有人；一个身份代表很多人的部署（Workspace 的 `static` 模式、HOST 到 HOST 的 A2A 对端）不要打开。 | 设计 §1.1、§5-9、§5-10、§6-7 |
+| D321 | **数和插入是一步。** 创建运行与创建子运行在数之前取事务级咨询锁（`runs/<租户>`），到提交为止。取在会话行或父运行行之后、紧挨着数：等会话的创建不拿着整个租户的锁；拿着锁的事务不等别的创建手里的行，所以不成环。租户没有并发上限时不取。`lock_timeout` 5 秒（短于父运行 worker 的心跳间隔，那一行这时锁着），只管这一次等待，拿到之后设回原值；等不到是 `UNAVAILABLE`（503），不是 500；子运行那边它不是拒绝（不告诉模型"委派被拒"），父运行留给下一次认领。 | 设计 §1.1、§5-8、§6-4 |
+| D322 | **评测下面的子运行不算。** 子运行不继承 `purpose`（继承了会去取评测用的信封而子运行钉的是已批准的摘要，评测会失败）；计数从每个活跃的运行沿 `parent_run_id` 爬到根，已结束的父运行也经过，根是评测的不算。用量接口的 `activeRuns` 用同一条查询。 | 设计 §5-1、§6-1 |
+| D323 | **用过的调用编号换成 HOST 的。** 一步的回答在成员文字检查之前先看编号：同一次回答里、会话的任何调用与结果里、或会话里有编号为 `tool_<它>` 的消息，就换成 `model.NewID("call")`（37 个字符）。没用过的一个字节都不变；空的编号也换。换在任何写入、判断和展示之前，之后各处只有一个编号。HOST 自己造编号的地方（换号、Gemini、补交文件、OpenAI 适配器遇到没有编号的调用）都用它：编号必须唯一，重新认领之后也不能重复，而且只有一种短的格式，在供应商之间传递更省事。（有报告说某些 OpenAI 兼容的端点拒绝超过 40 个字符的编号，设计据此写成 OpenAI 的限制；**没有证实**：2026-12-22 对真实的 gpt-5.5，37、40、41、43 个字符的都收。）补交文件的消息编号也改成随机的：旧的按认领从 1 数起，同一个运行再被认领就重复。 | 设计 §1.2、§5-2、§5-5、§5-6、§6-5 |
+| D324 | **工具消息的编号写之前就选好。** `tool_<调用编号>` 已在会话里时（升级之前存下的调用），结果用 `tool_<随机>`，`toolCallId` 不变，运行继续。事件里带着消息编号，所以不能等冲突之后再换。`repairLastTurn` 用同一个函数。 | 设计 §5-4、§6-2 |
+| D325 | **每次认领都会再撞的错误让运行结束。** 存储层的两处冲突解包到 `run.ErrMessageExists` 与 `run.ErrCallIDRepeated`，本身仍是存储层的错误（API 的 409 不变）。结算时后者以 `INTERNAL` 结束运行；前者不结束：下一次认领重新读会话，会选到没用过的编号。别的存储错误照旧留给下一次认领。 | 设计 §5-3、§5-7、§6-3 |
+| D326 | **不做：让带工具的发布件对 OpenAI 的模型指定思考强度。** 设计要一个按模型的开关（推理留在供应商那边、不用传回，所以可以指定强度），做了，验收时问过真实的接口之后拿掉。2026-12-22，gpt-5.5，`POST /v1/chat/completions`：带函数工具并写明 `reasoning_effort` 为 low 或 medium，答 400（`invalid_request_error`，`param: reasoning_effort`）："On this model, function tools conflict with the requested 'reasoning_effort' in Chat Completions. Omit 'reasoning_effort' to use the current 'medium' default. The default can change. Chat doesn't carry reasoning across tool turns. To disable reasoning in Chat, set 'reasoning_effort' to 'none'. For reasoning across tool turns, check whether /v1/responses supports your model and settings." 带工具而不写强度、带工具写 `none`，都是 200。那个开关只会让运维配出供应商必然拒绝的请求（试用里的发布件第一步就以 `MODEL_ERROR` 结束），没有已知的用处。所以 D137、D174、D178 的规则对 OpenAI 的 Chat Completions 也照旧：带工具的发布件不指定强度，用的是供应商的缺省（现在是 medium，会变），或者写 `off`。要带工具又指定强度，得有 Responses API 的适配器，没有做。 | 设计 §1.3、§5-11、§6-6 不成立；验收时的真实请求 |
+| D327 | **钉住的 CMI 契约 1.9.0。** 副本与平台登记的逐字相同，1.7.0 删除。`Redact` 的应答有了名字，契约测试查它；检查递归进嵌套的对象与列表：HOST 读的每个字段都要在契约里、都要必填，除非列为可选；还查 `Redact` 当作完成的状态正好是契约列出的那些。 | 设计 §1.4、§5-12 |
+
+**升级须知：** 会话里已经存下的编号不会改。退回上一版直接换程序，没有迁移。
+
+**修复之前量到的（集成测试，真实的 PostgreSQL）：** 上限 5、20 个并发的创建，建了 13 个。同一次回答里编号重复：11 次认领、10 次模型调用、0 次执行，`STEP_LIMIT`；同一次运行的后一步重复：10 次认领、10 次模型调用、1 次执行，`STEP_LIMIT`。后一次运行重复：5 次认领之后仍是 RUNNING，1 次模型调用，不可重发的工具执行 1 次、只读的执行 5 次。
+
+**移除行（跑过：拿掉控制，指定的测试变红，再恢复）：**
+
+| 拿掉 | 变红 |
+| --- | --- |
+| 咨询锁 | TestTwentyCreationsAtOnceAgainstALimitOfFiveMakeExactlyFiveRuns、TestACreationThatCannotHaveItsTurnIsUnavailable |
+| 属主的条件 | TestAnOwnerAtItsShareIsRefusedWhileAnotherOwnerStillCreates、TestASubAgentRunCountsForTheOwnerOfItsParent |
+| 提前检查里的属主 | TestTheQuestionRewriteOnPostgres |
+| 爬到根 | TestTheSubAgentRunsOfAnEvaluationAreNotCounted |
+| 把 `lock_timeout` 设回去 | TestTheLimitOnTheWaitForATurnDoesNotGovernTheRestOfTheCreation |
+| `UNAVAILABLE` 不是拒绝 | TestACreationThatCannotHaveItsTurnIsUnavailable |
+| 换号 | TestAProviderThatRepeatsACallIDInOneRunIsAnsweredOnce、TestAProviderThatRepeatsACallIDInALaterRunIsAnsweredOnce、TestARenamedCallThatNeedsAConfirmationIsConfirmedAndRuns、TestAWorkerThatStopsDuringARenamedCallIsResumed、TestEveryProviderIsSentIDsThatMatchAfterOneThatRepeatsThem |
+| 先选好的消息编号 | TestACallStoredWithAnIDOfAnEarlierRunIsAnsweredUnderAnotherMessageID |
+| 结算处的兜底 | TestACallIDThatCannotBeRecordedFailsTheRunAtOnce |
+| 契约测试的嵌套检查 | TestTheContractCheckLooksInsideTheObjects |

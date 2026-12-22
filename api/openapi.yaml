@@ -138,7 +138,7 @@ paths:
       responses: {'200': {description: policy, content: {application/json: {schema: {$ref: '#/components/schemas/Policy'}}}}, '422': {$ref: '#/components/responses/Problem'}}
   /api/v1/usage:
     get:
-      summary: The tenant's consumption against its policy (active runs, rolling-day runs and tokens)
+      summary: The tenant's consumption against its policy (active runs, without those of evaluations and the sub-agent runs under them; rolling-day runs and tokens)
       responses: {'200': {description: usage}}
   /api/v1/audit:
     get:
@@ -189,7 +189,7 @@ paths:
       summary: Queue a run (RunAgentInput); Idempotency-Key makes retries safe
       parameters: [{name: Idempotency-Key, in: header, required: false, schema: {type: string}, description: defaults to runId}]
       requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/RunAgentInput'}}}}
-      responses: {'202': {description: queued, content: {application/json: {schema: {$ref: '#/components/schemas/Run'}}}}, '200': {description: replayed (same key, same content)}, '403': {$ref: '#/components/responses/Problem'}, '409': {$ref: '#/components/responses/Problem'}, '422': {$ref: '#/components/responses/Problem'}}
+      responses: {'202': {description: queued, content: {application/json: {schema: {$ref: '#/components/schemas/Run'}}}}, '200': {description: replayed (same key, same content)}, '403': {$ref: '#/components/responses/Problem'}, '409': {$ref: '#/components/responses/Problem'}, '422': {$ref: '#/components/responses/Problem'}, '429': {description: 'QUOTA_EXCEEDED: the tenant''s concurrent runs, the part of them one owner may have (ADR-0001 D320), or the tenant''s daily token budget', content: {application/json: {schema: {type: object}}}}, '503': {description: 'UNAVAILABLE: too many runs were being created at this moment; try again (ADR-0001 D321)', content: {application/json: {schema: {type: object}}}}}
   /v1/runs/{id}:
     parameters: [{$ref: '#/components/parameters/id'}]
     get: {summary: Get a run, responses: {'200': {description: run, content: {application/json: {schema: {$ref: '#/components/schemas/Run'}}}}, '404': {$ref: '#/components/responses/Problem'}}}
@@ -250,7 +250,7 @@ paths:
     post:
       summary: AG-UI run - RunAgentInput in, AG-UI events out (Server-Sent Events); X-Run-Id names the run
       requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/RunAgentInput'}}}}
-      responses: {'200': {description: event stream, content: {text/event-stream: {}}}, '403': {$ref: '#/components/responses/Problem'}, '409': {$ref: '#/components/responses/Problem'}, '422': {$ref: '#/components/responses/Problem'}}
+      responses: {'200': {description: event stream, content: {text/event-stream: {}}}, '403': {$ref: '#/components/responses/Problem'}, '409': {$ref: '#/components/responses/Problem'}, '422': {$ref: '#/components/responses/Problem'}, '429': {description: 'QUOTA_EXCEEDED: the tenant''s concurrent runs, the part of them one owner may have (ADR-0001 D320), or the tenant''s daily token budget', content: {application/json: {schema: {type: object}}}}, '503': {description: 'UNAVAILABLE: too many runs were being created at this moment; try again (ADR-0001 D321)', content: {application/json: {schema: {type: object}}}}}
 components:
   securitySchemes:
     bearerAuth: {type: http, scheme: bearer, bearerFormat: JWT}

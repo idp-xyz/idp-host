@@ -90,6 +90,13 @@ func (r *Refusal) Error() string { return r.Code + ": " + r.Message }
 // run canceled or finished by someone else). The worker stops without writing anything.
 var ErrFenced = errors.New("claim is no longer valid")
 
+// ErrMessageExists and ErrCallIDRepeated are what the store's conflicts unwrap to when a message has the id of another of its thread and when a tool call has
+// the id of another of its run (D325): conflicts that stay, however often the write is made again. The error itself is the store's, for the API.
+var (
+	ErrMessageExists  = errors.New("the thread has a message of this id")
+	ErrCallIDRepeated = errors.New("the run has a tool call of this id")
+)
+
 // ErrStepLimit is returned by StartStep when the release's step limit is reached.
 var ErrStepLimit = errors.New("step limit reached")
 

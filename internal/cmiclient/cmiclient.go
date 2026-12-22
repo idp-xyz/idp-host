@@ -1,7 +1,8 @@
 // Package cmiclient is the HOST's client of the CMI's context API (ADR-0001 D32): at run creation
 // it asks the CMI for a sealed ContextPackage for the caller's question and turns the package's
 // items into caller context the model reads. The package id is recorded on the run so audit can
-// answer "what did the model see". The CMI is idp-cmi (contract idp.telos.cmi 1.0.0).
+// answer "what did the model see". The CMI is idp-cmi; what is read of its answers is
+// checked against the pinned contract (idp.telos.cmi 1.9.0, tests/contracts).
 package cmiclient
 
 import (
@@ -247,6 +248,21 @@ func (c *Client) Verify(ctx context.Context, bearer, packageID string) (*Verific
 // MaxRedactionIDs is how many ids one redaction request carries (package ids and run refs together); the outbox splits longer lists.
 const MaxRedactionIDs = 200
 
+// redaction is what the HOST reads of the CMI's answer to a redaction (idp.telos.cmi HostRedaction).
+type redaction struct {
+	Tenant   string            `json:"tenant"`
+	Packages []redactedPackage `json:"packages"`
+	RunRefs  []redactedRunRef  `json:"runRefs"`
+}
+
+type redactedPackage struct {
+	Status string `json:"status"` // redacted | not_found
+}
+
+type redactedRunRef struct {
+	Status string `json:"status"` // erased | none
+}
+
 // Redact asks the CMI to redact what these context packages and these runs' memories hold (POST /internal/v1/hosts/redactions, H6 design
 // 6.1): bearer is the HOST's own service credential, packageIds the ids of the packages the conversation made, runRefs the
 // "run:<id>" provenance references of the memories it wrote. The CMI answers a result per id and the call is idempotent, so the outbox
@@ -290,15 +306,7 @@ func (c *Client) Redact(ctx context.Context, bearer, tenant, subject string, pac
 	}
 	// idp-cmi 1.9.0: {packages: [{id, status: redacted|not_found}], runRefs: [{ref, status: erased|none, records, erasureId?}]}; not_found and none are
 	// done (nothing there, or erased before). Anything else, and a body that is not this shape, is a failure to retry.
-	var out struct {
-		Tenant   string `json:"tenant"`
-		Packages []struct {
-			Status string `json:"status"`
-		} `json:"packages"`
-		RunRefs []struct {
-			Status string `json:"status"`
-		} `json:"runRefs"`
-	}
+	var out redaction
 	if err := json.Unmarshal(raw, &out); err != nil || len(out.Packages) != len(packageIDs) || len(out.RunRefs) != len(runRefs) {
 		return fmt.Errorf("%w: the answer is not the redaction result", ErrCMI)
 	}

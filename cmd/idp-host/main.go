@@ -27,6 +27,8 @@
 //	IDP_HOST_MEMBER_ROLES        comma-separated roles of the people who use the HOST as themselves; only they get the knowledge tools (D68);
 //	                             none set: nobody does
 //	IDP_HOST_REWRITE_TIMEOUT     how long the model call that rewrites a follow-up question may take, in all (default 8s, D66);
+//	IDP_HOST_OWNER_RUN_SHARE     how much of a tenant's concurrent runs one owner may have, in percent (0 to 100; default 0: no limit per owner; D320);
+//	                             it overrides runs.ownerShare of the file; leave it off where one identity stands for many people
 //	IDP_HOST_STOP_GRACE          on SIGTERM, how long runs in progress may finish before they are cut short (default 20s, D47);
 //	                             keep it below the termination grace period of the platform
 //	IDP_HOST_CREDENTIAL_KEY[_FILE]  32-byte key (64 hex chars) that encrypts delegated gateway tokens
@@ -254,6 +256,9 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 		if cfg, err = config.Load(path); err != nil {
 			return err
 		}
+	}
+	if store.OwnerShare, err = cfg.OwnerRunShare(env("IDP_HOST_OWNER_RUN_SHARE", "")); err != nil { // D320: the API creates runs, the worker sub-agent runs
+		return err
 	}
 	var providers []model.Provider
 	retry := map[string]model.RetryPolicy{}   // D45

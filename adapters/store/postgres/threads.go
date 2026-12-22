@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
 	"idp-host/internal/agui"
+	"idp-host/internal/run"
 )
 
 // Session groups a user's threads.
@@ -207,7 +209,7 @@ func insertMessages(ctx context.Context, tx pgx.Tx, seal *stateSealer, tenant, t
 		if _, err := tx.Exec(ctx, `INSERT INTO thread_messages (tenant_id, thread_id, seq, id, run_id, message, provider_state, state_endpoint, state_bytes) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
 			tenant, threadID, seq, m.ID, rid, raw, sealed, endpoint, size); err != nil {
 			if isUniqueViolation(err) {
-				return n, fail("CONFLICT", "message %s already exists on the thread", m.ID)
+				return n, &Error{Code: "CONFLICT", Message: fmt.Sprintf("message %s already exists on the thread", m.ID), cause: run.ErrMessageExists}
 			}
 			return n, err
 		}

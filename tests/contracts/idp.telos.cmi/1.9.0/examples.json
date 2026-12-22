@@ -1,5 +1,5 @@
 {
-  "description": "idp.telos.cmi 1.7.0 的示例：每一个都是 idp-cmi 实际产出的文档（ContextPackage 经 cmi.Seal 密封，其余是 API 返回的记录）。",
+  "description": "idp.telos.cmi 1.9.0 的示例：每一个都是 idp-cmi 实际产出的文档（ContextPackage 经 cmi.Seal 密封，其余是 API 返回的记录）。",
   "generatedBy": "go test ./internal/cmi -run TestContract -update",
   "examples": [
     {
@@ -579,6 +579,9 @@
       "definition": "KnowledgeDocument",
       "value": {
         "acl": {},
+        "aliases": [
+          "kb://handbook/old/pickup-copy.pdf"
+        ],
         "byteSize": 56,
         "chunkCount": 1,
         "contentSha256": "sha256:ca2636bae99d12371279ee8b00bea64837b9f09ef3d76438f091adb2366e6ee6",
@@ -608,6 +611,55 @@
         "uri": "handbook://pickup",
         "validFrom": "2026-11-02T09:00:00Z",
         "version": 2
+      }
+    },
+    {
+      "definition": "KnowledgeDocument",
+      "value": {
+        "acl": {},
+        "byteSize": 35,
+        "chunkCount": 1,
+        "contentSha256": "sha256:3ba3367e1309e825a7db8a530e34584b6ac61ba1a49d35ec71d28432eeac8dfc",
+        "createdAt": "2026-11-04T08:30:00Z",
+        "createdBy": "alice",
+        "documentId": "e1f0a9b8-0000-4000-8000-000000000083",
+        "duplicateOf": {
+          "documentId": "5b6c7d8e-0000-4000-8000-000000000020",
+          "uri": "handbook://pickup"
+        },
+        "knowledgeBase": "handbook",
+        "revision": 2,
+        "sensitivity": "internal",
+        "source": "handbook",
+        "status": "duplicate",
+        "title": "pickup-copy",
+        "uri": "kb://handbook/old/pickup-copy.pdf",
+        "version": 1
+      }
+    },
+    {
+      "definition": "KnowledgeDocument",
+      "value": {
+        "acl": {},
+        "byteSize": 34,
+        "chunkCount": 1,
+        "contentSha256": "sha256:ef03c46b4375e657647bc7f0ec6cfc4b3e997e7ce5b5f16079ce42e0802faa25",
+        "createdAt": "2026-11-04T08:40:00Z",
+        "createdBy": "alice",
+        "documentId": "f2a1b0c9-0000-4000-8000-000000000093",
+        "duplicateOf": {
+          "documentId": "5b6c7d8e-0000-4000-8000-000000000021",
+          "reason": "withdrawn",
+          "uri": "kb://handbook/rates.xlsx"
+        },
+        "knowledgeBase": "handbook",
+        "revision": 2,
+        "sensitivity": "internal",
+        "source": "handbook",
+        "status": "orphaned",
+        "title": "rates-copy",
+        "uri": "kb://handbook/old/rates-copy.pdf",
+        "version": 1
       }
     },
     {
@@ -721,6 +773,421 @@
         "sensitivityCeiling": "restricted",
         "source": "handbook",
         "status": "active"
+      }
+    },
+    {
+      "definition": "KnowledgeReport",
+      "value": {
+        "documentId": "5b6c7d8e-0000-4000-8000-000000000020",
+        "reportId": "f2a1b0c9-0000-4000-8000-000000000084",
+        "reportedAt": "2026-11-04T07:00:00Z",
+        "reportedBy": "carol",
+        "status": "open",
+        "text": "The evening surcharge is 7 euro here but 8 euro on the rate card.",
+        "title": "Pickup handbook",
+        "uri": "handbook://pickup",
+        "where": "Pickup › Surcharges, p. 4"
+      }
+    },
+    {
+      "definition": "KnowledgeReport",
+      "value": {
+        "documentId": "5b6c7d8e-0000-4000-8000-000000000020",
+        "note": "Replaced by version 2.",
+        "reportId": "a3b2c1d0-0000-4000-8000-000000000085",
+        "reportedAt": "2026-11-03T07:00:00Z",
+        "reportedBy": "dan",
+        "resolvedAt": "2026-11-04T08:00:00Z",
+        "resolvedBy": "alice",
+        "status": "resolved",
+        "text": "Out of date.",
+        "title": "Pickup handbook",
+        "uri": "handbook://pickup"
+      }
+    },
+    {
+      "definition": "KnowledgeImport",
+      "value": {
+        "counts": {
+          "duplicates": 1,
+          "errors": 1,
+          "imported": 2,
+          "total": 4
+        },
+        "entries": [
+          {
+            "documentId": "c9d8e7f6-0000-4000-8000-000000000081",
+            "path": "policies/travel.pdf",
+            "uri": "kb://handbook/policies/travel.pdf"
+          },
+          {
+            "documentId": "d0e9f8a7-0000-4000-8000-000000000082",
+            "path": "policies/notes.md",
+            "uri": "kb://handbook/policies/notes.md"
+          },
+          {
+            "documentId": "e1f0a9b8-0000-4000-8000-000000000083",
+            "duplicateOf": {
+              "documentId": "d0e9f8a7-0000-4000-8000-000000000082",
+              "uri": "kb://handbook/policies/notes.md"
+            },
+            "path": "policies/copy of notes.md",
+            "uri": "kb://handbook/policies/copy%20of%20notes.md"
+          },
+          {
+            "error": "the path has a .. component",
+            "path": "../outside.md",
+            "uri": ""
+          }
+        ],
+        "importId": "b4c3d2e1-0000-4000-8000-000000000086",
+        "status": "done"
+      }
+    },
+    {
+      "definition": "KnowledgeImport",
+      "value": {
+        "counts": {
+          "duplicates": 0,
+          "errors": 0,
+          "imported": 0,
+          "total": 0
+        },
+        "entries": [],
+        "error": "the archive has more than 1000 entries",
+        "importId": "c5d4e3f2-0000-4000-8000-000000000087",
+        "status": "failed"
+      }
+    },
+    {
+      "definition": "KnowledgeImport",
+      "value": {
+        "counts": {
+          "duplicates": 0,
+          "errors": 0,
+          "imported": 3,
+          "total": 3
+        },
+        "entries": [
+          {
+            "documentId": "d0e9f8a7-0000-4000-8000-000000000082",
+            "path": "a.md",
+            "uri": "kb://handbook/a.md"
+          }
+        ],
+        "importId": "d6e5f4a3-0000-4000-8000-000000000094",
+        "next": "1",
+        "status": "running"
+      }
+    },
+    {
+      "definition": "DocumentOutline",
+      "value": {
+        "documentId": "5b6c7d8e-0000-4000-8000-000000000020",
+        "outline": [
+          {
+            "chunkCount": 2,
+            "label": "Pickup · Page 1",
+            "locator": {
+              "headings": [
+                "Pickup"
+              ],
+              "page": 1
+            }
+          },
+          {
+            "chunkCount": 1,
+            "label": "Pickup › Surcharges · Page 4",
+            "locator": {
+              "headings": [
+                "Pickup",
+                "Surcharges"
+              ],
+              "page": 4
+            }
+          },
+          {
+            "chunkCount": 3,
+            "label": "Rates 2026!A1:C40",
+            "locator": {
+              "range": "A1:C40",
+              "sheet": "Rates 2026"
+            }
+          },
+          {
+            "chunkCount": 1,
+            "label": "Slide 7",
+            "locator": {
+              "slide": 7
+            }
+          }
+        ],
+        "version": 2
+      }
+    },
+    {
+      "definition": "MemberKnowledgeBase",
+      "value": {
+        "canManage": true,
+        "canWrite": true,
+        "displayName": "lane-docs",
+        "name": "lane-docs",
+        "scope": {
+          "kind": "team"
+        },
+        "source": "handbook",
+        "status": "active"
+      }
+    },
+    {
+      "definition": "MemberKnowledgeBase",
+      "value": {
+        "canManage": false,
+        "canWrite": true,
+        "displayName": "personal-carol-1a2b3c4d5e6f",
+        "name": "personal-carol-1a2b3c4d5e6f",
+        "scope": {
+          "kind": "subject"
+        },
+        "source": "member-notes",
+        "status": "active"
+      }
+    },
+    {
+      "definition": "MemberKnowledgeBase",
+      "value": {
+        "canManage": false,
+        "canWrite": false,
+        "displayName": "handbook",
+        "name": "handbook",
+        "scope": {
+          "kind": "tenant"
+        },
+        "source": "handbook",
+        "status": "archived"
+      }
+    },
+    {
+      "definition": "Erasure",
+      "value": {
+        "attempts": 0,
+        "createdAt": "2026-11-04T09:00:00Z",
+        "documentIds": [],
+        "domains": {
+          "audit": {
+            "rows": 0,
+            "status": "pending"
+          },
+          "content": {
+            "rows": 0,
+            "status": "pending"
+          },
+          "entities": {
+            "rows": 0,
+            "status": "pending"
+          },
+          "idempotency": {
+            "rows": 0,
+            "status": "pending"
+          },
+          "index": {
+            "rows": 0,
+            "status": "pending"
+          },
+          "originals": {
+            "rows": 0,
+            "status": "pending"
+          },
+          "packages": {
+            "rows": 0,
+            "status": "pending"
+          },
+          "vectors": {
+            "rows": 0,
+            "status": "pending"
+          },
+          "verify": {
+            "rows": 0,
+            "status": "pending"
+          }
+        },
+        "erasureId": "e5f6a7b8-0000-4000-8000-000000000100",
+        "reasonSha256": "70a4b9e0e384a34929bd4a5d092354c3d895ed39e757b1dcb0afbdafb14ff7c8",
+        "recordIds": [],
+        "requestedBy": "eraser-1",
+        "selector": {},
+        "status": "awaiting_approval",
+        "subjectErasure": true,
+        "updatedAt": "2026-11-04T09:00:00Z"
+      }
+    },
+    {
+      "definition": "Erasure",
+      "value": {
+        "approvedBy": "eraser-2",
+        "attempts": 1,
+        "createdAt": "2026-11-04T09:00:00Z",
+        "documentIds": [
+          "5b6c7d8e-0000-4000-8000-000000000020"
+        ],
+        "domains": {
+          "audit": {
+            "at": "2026-11-04T09:01:00Z",
+            "rows": 1,
+            "status": "done"
+          },
+          "content": {
+            "at": "2026-11-04T09:01:00Z",
+            "rows": 1,
+            "status": "done"
+          },
+          "entities": {
+            "at": "2026-11-04T09:01:00Z",
+            "rows": 1,
+            "status": "done"
+          },
+          "idempotency": {
+            "at": "2026-11-04T09:01:00Z",
+            "rows": 1,
+            "status": "done"
+          },
+          "index": {
+            "at": "2026-11-04T09:01:00Z",
+            "rows": 1,
+            "status": "done"
+          },
+          "originals": {
+            "at": "2026-11-04T09:01:00Z",
+            "rows": 1,
+            "status": "done"
+          },
+          "packages": {
+            "at": "2026-11-04T09:01:00Z",
+            "rows": 1,
+            "status": "done"
+          },
+          "vectors": {
+            "at": "2026-11-04T09:01:00Z",
+            "rows": 1,
+            "status": "done"
+          },
+          "verify": {
+            "at": "2026-11-04T09:01:00Z",
+            "rows": 1,
+            "status": "done"
+          }
+        },
+        "erasureId": "e5f6a7b8-0000-4000-8000-000000000101",
+        "reasonSha256": "70a4b9e0e384a34929bd4a5d092354c3d895ed39e757b1dcb0afbdafb14ff7c8",
+        "recordIds": [
+          "6c7d8e9f-0000-4000-8000-000000000030"
+        ],
+        "requestedBy": "eraser-1",
+        "selector": {},
+        "status": "verified",
+        "subjectErasure": true,
+        "updatedAt": "2026-11-04T09:01:00Z"
+      }
+    },
+    {
+      "definition": "Erasure",
+      "value": {
+        "approvedBy": "eraser-2",
+        "attempts": 0,
+        "createdAt": "2026-11-04T09:00:00Z",
+        "documentIds": [],
+        "domains": {
+          "audit": {
+            "rows": 0,
+            "status": "pending"
+          },
+          "content": {
+            "rows": 0,
+            "status": "pending"
+          },
+          "entities": {
+            "rows": 0,
+            "status": "pending"
+          },
+          "idempotency": {
+            "rows": 0,
+            "status": "pending"
+          },
+          "index": {
+            "rows": 0,
+            "status": "pending"
+          },
+          "originals": {
+            "rows": 0,
+            "status": "pending"
+          },
+          "packages": {
+            "rows": 0,
+            "status": "pending"
+          },
+          "vectors": {
+            "rows": 0,
+            "status": "pending"
+          },
+          "verify": {
+            "rows": 0,
+            "status": "pending"
+          }
+        },
+        "erasureId": "e5f6a7b8-0000-4000-8000-000000000102",
+        "reasonSha256": "70a4b9e0e384a34929bd4a5d092354c3d895ed39e757b1dcb0afbdafb14ff7c8",
+        "recordIds": [
+          "7d8e9fa0-0000-4000-8000-000000000040"
+        ],
+        "requestedBy": "eraser-1",
+        "selector": {
+          "entity": {
+            "id": "carol-7001",
+            "type": "customer"
+          },
+          "ref": "order:7001"
+        },
+        "status": "pending",
+        "subjectErasure": false,
+        "updatedAt": "2026-11-04T09:00:00Z"
+      }
+    },
+    {
+      "definition": "HostRedaction",
+      "value": {
+        "packages": [
+          {
+            "id": "3f2a9c1e-0000-4000-8000-000000000010",
+            "status": "redacted"
+          },
+          {
+            "id": "3f2a9c1e-0000-4000-8000-0000000000ff",
+            "status": "not_found"
+          }
+        ],
+        "runRefs": [
+          {
+            "erasureId": "e5f6a7b8-0000-4000-8000-000000000101",
+            "records": 2,
+            "ref": "run:7d8e9fa0",
+            "status": "erased"
+          },
+          {
+            "records": 0,
+            "ref": "run:none",
+            "status": "none"
+          }
+        ],
+        "tenant": "51beaf8c-7846-40f9-9a61-b0c7c17101a3"
+      }
+    },
+    {
+      "definition": "OriginalDuplicate",
+      "value": {
+        "duplicateOf": {
+          "documentId": "5b6c7d8e-0000-4000-8000-000000000020",
+          "uri": "handbook://pickup"
+        }
       }
     },
     {

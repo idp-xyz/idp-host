@@ -241,7 +241,6 @@ func (p *Provider) Complete(ctx context.Context, req model.Request, onDelta func
 	var text, reasoning strings.Builder
 	var usage model.Usage
 	finish := ""
-	calls := 0
 	sc := bufio.NewScanner(stream)
 	sc.Buffer(make([]byte, 64<<10), 4<<20)
 	var data []string
@@ -279,9 +278,8 @@ func (p *Provider) Complete(ctx context.Context, req model.Request, onDelta func
 					if pt.FunctionCall.Name == "" || !json.Valid([]byte(args)) {
 						return &model.Error{Code: "schema"}
 					}
-					calls++
 					req.Watch.Output()
-					msg.ToolCalls = append(msg.ToolCalls, agui.ToolCall{ID: fmt.Sprintf("%s-call-%d", msg.ID, calls), Type: "function",
+					msg.ToolCalls = append(msg.ToolCalls, agui.ToolCall{ID: model.NewID("call"), Type: "function",
 						Function: agui.FunctionCall{Name: pt.FunctionCall.Name, Arguments: args}})
 				case pt.Thought:
 					reasoning.WriteString(pt.Text)

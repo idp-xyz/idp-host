@@ -329,12 +329,11 @@ func (t *turn) salvageCall(name string, args map[string]any) (bool, *mcpclient.C
 		canon = raw
 	}
 	digest, _ := canonical.Digest(json.RawMessage(canon))
-	t.salvageN++
 	// The call is on the thread as the assistant message that makes it, written with its record in one transaction like any model step (D47); its answer is
 	// the tool message that follows. Without the message the thread would hold a tool message that answers nothing, and the next request of the thread is
-	// a 400 at an OpenAI-compatible API (review of 306b629). The ids carry the run: a thread that is salvaged twice has the ids of both (D198).
-	msg := agui.Message{ID: fmt.Sprintf("salvage_msg_%s_%d", t.rc.Run.ID, t.salvageN), Role: agui.RoleAssistant,
-		ToolCalls: []agui.ToolCall{{ID: fmt.Sprintf("salvage_%s_%d", t.rc.Run.ID, t.salvageN), Type: "function", Function: agui.FunctionCall{Name: name, Arguments: string(canon)}}}}
+	// a 400 at an OpenAI-compatible API (review of 306b629). The ids are random (D323): a thread that is salvaged twice, or by two claims of one run, has the ids of both.
+	msg := agui.Message{ID: t.h.NewMessageID(), Role: agui.RoleAssistant,
+		ToolCalls: []agui.ToolCall{{ID: model.NewID("call"), Type: "function", Function: agui.FunctionCall{Name: name, Arguments: string(canon)}}}}
 	tc := run.ToolCall{
 		RunID: t.rc.Run.ID, ID: msg.ToolCalls[0].ID, Step: t.def.Limits.MaxSteps,
 		MessageID: msg.ID, Tool: name, Arguments: string(canon), ArgumentsSHA256: digest,

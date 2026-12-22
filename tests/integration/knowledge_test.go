@@ -597,6 +597,22 @@ func TestTheQuestionRewriteOnPostgres(t *testing.T) {
 			t.Fatalf("%d %v rewrites %d -> %d", st, out, before, rewrites())
 		}
 	})
+
+	t.Run("an owner at its share makes no rewrite call either (D320)", func(t *testing.T) {
+		e.must(200, "PUT", "/api/v1/policy", "alice", map[string]any{"maxConcurrentRuns": 10})
+		e.store.OwnerShare = 10 // 1
+		defer func() {
+			e.store.OwnerShare = 0
+			e.must(200, "PUT", "/api/v1/policy", "alice", map[string]any{"maxConcurrentRuns": 0})
+			e.drive()
+		}()
+		e.must(202, "POST", "/v1/agents/rewriter/runs", "carol", runBody("rw-share", "one"), "Idempotency-Key", "rw9")
+		before := rewrites()
+		st, out := e.call("POST", "/v1/agents/rewriter/runs", "carol", turns("and the tenth one?", true), "Idempotency-Key", "rw10")
+		if st != 429 || !strings.Contains(fmt.Sprint(out), "the member's limit of 1 concurrent runs") || rewrites() != before {
+			t.Fatalf("%d %v rewrites %d -> %d", st, out, before, rewrites())
+		}
+	})
 }
 
 // stepTokens is what the run's step 0 (the question rewrite) was charged.

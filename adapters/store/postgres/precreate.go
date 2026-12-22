@@ -3,6 +3,8 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -42,15 +44,34 @@ func requestHash(agentID string, in CreateRunInput) (string, error) {
 	return canonical.Digest(hashSrc)
 }
 
-// checkQuota is the tenant governance of D15 for a new run: concurrency and the daily token budget.
-func (s *Store) checkQuota(ctx context.Context, tx pgx.Tx, policy Policy) error {
-	if policy.MaxConcurrentRuns > 0 {
-		n, err := activeRuns(ctx, tx)
+// ownerLimit is how many of the tenant's concurrent runs one owner may have (D320): the owner's share of the tenant's limit, rounded up, at least one;
+// 0 (no limit) without a share or where the tenant has no limit.
+func ownerLimit(tenantLimit, share int) int {
+	if tenantLimit <= 0 || share <= 0 {
+		return 0
+	}
+	return max(1, (tenantLimit*share+99)/100)
+}
+
+// checkQuota is the governance of a new run (D15, D320): the tenant's concurrency, the owner's part of it, and the tenant's daily token budget. With
+// creating, the transaction goes on to insert the run: the creations of a tenant take turns from here to their commit (D321), so that two at once cannot
+// both be the last one allowed.
+func (s *Store) checkQuota(ctx context.Context, tx pgx.Tx, tenant, owner string, policy Policy, creating bool) error {
+	if policy.MaxConcurrentRuns > 0 { // (without the tenant's limit there is none of the owner's either)
+		if creating {
+			if err := s.lockQuota(ctx, tx, tenant); err != nil {
+				return err
+			}
+		}
+		all, own, err := activeRuns(ctx, tx, tenant, owner)
 		if err != nil {
 			return err
 		}
-		if n >= policy.MaxConcurrentRuns {
+		if all >= policy.MaxConcurrentRuns {
 			return fail("QUOTA_EXCEEDED", "the tenant's limit of %d concurrent runs is reached", policy.MaxConcurrentRuns)
+		}
+		if limit := ownerLimit(policy.MaxConcurrentRuns, s.OwnerShare); limit > 0 && own >= limit {
+			return fail("QUOTA_EXCEEDED", "the member's limit of %d concurrent runs is reached", limit)
 		}
 	}
 	if policy.TokensPerDay > 0 {
@@ -65,15 +86,44 @@ func (s *Store) checkQuota(ctx context.Context, tx pgx.Tx, policy Policy) error 
 	return nil
 }
 
-// CheckQuota refuses with QUOTA_EXCEEDED when the tenant could not create a run now (D15). The question rewrite asks it before it
-// spends a model call (D66).
-func (s *Store) CheckQuota(ctx context.Context, tenant string) error {
+// lockQuota waits for the transaction's turn among the creations of runs of the tenant (D321); the turn ends with the transaction. It is taken after the
+// rows of the thread or of the parent run, right before the count, so that a creation that waits for a thread does not keep the whole tenant waiting; whoever
+// has the turn waits for no row that another creation holds. A turn that does not come in time is UNAVAILABLE. The limit on the wait is the turn's
+// alone: it is put back once the turn is had.
+func (s *Store) lockQuota(ctx context.Context, tx pgx.Tx, tenant string) error {
+	wait := s.QuotaLockTimeout
+	if wait <= 0 {
+		wait = 5 * time.Second // below the heartbeat of a parent's worker, whose row is locked meanwhile
+	}
+	var before string
+	if err := tx.QueryRow(ctx, `SELECT current_setting('lock_timeout')`).Scan(&before); err != nil {
+		return err
+	}
+	set := func(v string) error {
+		_, err := tx.Exec(ctx, `SELECT set_config('lock_timeout', $1, true)`, v)
+		return err
+	}
+	if err := set(fmt.Sprintf("%dms", wait.Milliseconds())); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('runs/' || $1, 0))`, tenant); err != nil {
+		if isLockTimeout(err) {
+			return fail("UNAVAILABLE", "too many runs are being created at this moment; try again shortly")
+		}
+		return err
+	}
+	return set(before)
+}
+
+// CheckQuota refuses with QUOTA_EXCEEDED when the owner could not create a run now (D15, D320). The question rewrite asks it before it
+// spends a model call (D66). It takes no turn: the check that counts is made when the run is created.
+func (s *Store) CheckQuota(ctx context.Context, tenant, owner string) error {
 	return s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
 		policy, err := policyOf(ctx, tx, tenant)
 		if err != nil {
 			return err
 		}
-		return s.checkQuota(ctx, tx, policy)
+		return s.checkQuota(ctx, tx, tenant, owner, policy, false)
 	})
 }
 

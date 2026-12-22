@@ -945,10 +945,10 @@ func (a *API) resolveContext(r *http.Request, p authorization.Principal, doc *ag
 	}
 	// D66: the question of a thread that has earlier turns is rewritten before the first retrieval, when the release lets the
 	// HOST. The managed model call falls back to the original question; the event says what the query was and why. The tenant's
-	// budget is asked first: a tenant that could not create the run is not charged a model call.
+	// budget and the owner's share are asked first: a caller who could not create the run is not charged a model call.
 	if pol.RewritesQuestion() && a.Rewriter != nil {
 		if pi, ok := cmiclient.PriorTurns(a.rewriteHistory(r.Context(), p, in)); ok {
-			if err := a.Store.CheckQuota(r.Context(), p.Tenant); err != nil {
+			if err := a.Store.CheckQuota(r.Context(), p.Tenant, p.Subject); err != nil {
 				return "", nil, nil, err
 			}
 			if policy, err := a.Store.GetPolicy(r.Context(), p.Tenant); err != nil {

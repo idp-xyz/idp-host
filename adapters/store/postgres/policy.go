@@ -120,10 +120,16 @@ func (s *Store) tokensLastDay(ctx context.Context, tx pgx.Tx) (int64, error) {
 	return n, err
 }
 
-func activeRuns(ctx context.Context, tx pgx.Tx) (int, error) {
-	var n int
-	err := tx.QueryRow(ctx, `SELECT count(*) FROM runs WHERE status IN ('QUEUED', 'RUNNING', 'AWAITING_INPUT', 'AWAITING_SUBAGENT') AND coalesce(purpose, '') <> 'evaluation'`).Scan(&n)
-	return n, err
+// activeRuns counts the active runs of the tenant and, of those, the owner's. A sub-agent run is its parent's owner's. The runs of an evaluation and every
+// run under one are left out (D322): a run's purpose is not inherited, so each active run is followed to its root, over parents that may have ended, and
+// the root says what it is for. UNION ALL: a UNION would make one row of two runs that look alike.
+func activeRuns(ctx context.Context, tx pgx.Tx, tenant, owner string) (all, own int, err error) {
+	err = tx.QueryRow(ctx, `WITH RECURSIVE up AS (
+		SELECT owner, parent_run_id, purpose FROM runs WHERE tenant_id = $1 AND status IN `+activeStatuses+`
+		UNION ALL
+		SELECT up.owner, p.parent_run_id, p.purpose FROM up JOIN runs p ON p.tenant_id = $1 AND p.id = up.parent_run_id
+	) SELECT count(*), count(*) FILTER (WHERE owner = $2) FROM up WHERE parent_run_id IS NULL AND coalesce(purpose, '') <> 'evaluation'`, tenant, owner).Scan(&all, &own)
+	return all, own, err
 }
 
 // GetUsage reports the tenant's consumption against its policy.
@@ -135,7 +141,7 @@ func (s *Store) GetUsage(ctx context.Context, tenant string) (*Usage, error) {
 			return err
 		}
 		u.TokensPerDay, u.MaxConcurrency = p.TokensPerDay, p.MaxConcurrentRuns
-		if u.ActiveRuns, err = activeRuns(ctx, tx); err != nil {
+		if u.ActiveRuns, _, err = activeRuns(ctx, tx, tenant, ""); err != nil {
 			return err
 		}
 		if u.TokensLast24h, err = s.tokensLastDay(ctx, tx); err != nil {
