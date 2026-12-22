@@ -363,7 +363,7 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 			// D288: no delivery service configured: no tool of the gateway that delivers files is offered
 			log.Warn("gateway has no deliveries configured: the HOST offers none of its tools that deliver files", "gateway", g.Name)
 		}
-		gw := &harness.Gateway{Name: g.Name, Deliveries: deliveries, Endpoint: endpoint, ExternalTools: g.ExternalTools, ConfirmTools: g.ConfirmTools, NeverResendTools: g.NeverResendTools, ParallelCalls: g.ParallelCalls, SequentialTools: g.SequentialTools, Client: &mcpclient.Client{HTTP: mcpclient.NewHTTPClient(max(60*time.Second, cfg.ToolTimeout()+5*time.Second), tlsCfg), Info: mcpclient.ClientInfo{Name: "idp-host", Version: version}}}
+		gw := &harness.Gateway{Name: g.Name, Deliveries: deliveries, Endpoint: endpoint, ExternalTools: g.ExternalTools, ConfirmTools: g.ConfirmTools, DataTools: g.DataTools, NeverResendTools: g.NeverResendTools, ParallelCalls: g.ParallelCalls, SequentialTools: g.SequentialTools, Client: &mcpclient.Client{HTTP: mcpclient.NewHTTPClient(max(60*time.Second, cfg.ToolTimeout()+5*time.Second), tlsCfg), Info: mcpclient.ClientInfo{Name: "idp-host", Version: version}}}
 		auth := api.GatewayAuth{Endpoint: endpoint, Client: gw.Client} // D51: the API reads the catalogue at run creation
 		switch g.Auth.Mode {
 		case "static":

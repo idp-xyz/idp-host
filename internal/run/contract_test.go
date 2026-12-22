@@ -32,7 +32,7 @@ var update = flag.Bool("update", false, "regenerate api/contracts/examples.json 
 
 const (
 	contractDir = "../../api/contracts"
-	contractID  = "urn:idp:telos:host:1.18.0"
+	contractID  = "urn:idp:telos:host:1.19.0"
 )
 
 type noLoader struct{}
@@ -147,6 +147,16 @@ func exampleDocuments() (full, minimal *agent.Document) {
 	return full, minimal
 }
 
+// exampleSurface is a release whose answer is a surface the HOST binds (1.19.0, D299).
+func exampleSurface() *agent.Document {
+	return &agent.Document{SchemaVersion: agent.SchemaVersion, ReleaseID: "6d7e8f90-5b6d-4c8e-9f01-23456789abd2", TenantID: "1a2b3c4d-0000-4000-8000-000000000001",
+		AgentID: "b7c8d9e0-0000-4000-8000-000000000006", AgentName: "shipment-profit", Version: 1, CreatedAt: "2026-12-22T11:00:00Z", CreatedBy: "alice", ApprovedBy: "bob",
+		Definition: agent.Definition{Instructions: "Lay out the profit of the shipments.", Model: agent.ModelProfile{Provider: "local", Model: "qwen3.8-flash", Effort: "off"},
+			Tools: agent.ToolPolicy{Gateway: "edge"},
+			Output: &agent.Output{Format: "json", Delivery: agent.DeliverActivity, Surface: &agent.Surface{Catalog: "https://idp.xyz/eii/catalogs/profit-lab/v2", Spec: "profit-lab",
+				Currency: "CNY", Sources: map[string]agent.SurfaceSource{"shipment_profit": {Tool: "fin__shipment_profit"}}, Session: map[string]any{"legalEntity": "SH01"}}}}}
+}
+
 // exampleStructured is a release whose answer is structured output (1.16.0, D128): no tools, a thinking effort, delivered as an activity.
 func exampleStructured() *agent.Document {
 	return &agent.Document{SchemaVersion: agent.SchemaVersion, ReleaseID: "5c6d7e8f-5b6d-4c8e-9f01-23456789abd1", TenantID: "1a2b3c4d-0000-4000-8000-000000000001",
@@ -252,6 +262,11 @@ func buildExamples(t *testing.T) []byte {
 		t.Fatal(err)
 	}
 	add("AgentRelease", json.RawMessage(structEnv.Document))
+	surfaceEnv, err := agent.Seal(exampleSurface())
+	if err != nil {
+		t.Fatal(err)
+	}
+	add("AgentRelease", json.RawMessage(surfaceEnv.Document))
 	skillEnv, err := agent.SealSkill(exampleSkill())
 	if err != nil {
 		t.Fatal(err)
@@ -275,7 +290,7 @@ func buildExamples(t *testing.T) []byte {
 	add("StagedDelivery", run.StagedDelivery{Size: 48213, Verdict: "active_content", Detail: "docx.field.DDEAUTO", Name: "季度报告.docx", SHA256: strings.Repeat("3b", 32), MediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"})
 	add("StagedDelivery", run.StagedDelivery{Stage: strings.Repeat("e5", 16), Size: 48213, Verdict: "unreadable", Detail: "zip.overlap", Name: "report.docx", SHA256: strings.Repeat("7a", 32), MediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"})
 	b, err := json.MarshalIndent(examplesFile{
-		Description: "idp.telos.host 1.18.0 的示例：每一个都是 idp-host 实际产出或原样接受的文档（AgentRelease 经 agent.Seal 密封，AgentRun 是 API 返回的运行记录，RunOptions 经 run.ParseOptions 解析后原样往返）。",
+		Description: "idp.telos.host 1.19.0 的示例：每一个都是 idp-host 实际产出或原样接受的文档（AgentRelease 经 agent.Seal 密封，AgentRun 是 API 返回的运行记录，RunOptions 经 run.ParseOptions 解析后原样往返）。",
 		GeneratedBy: "go test ./internal/run -run TestContract -update",
 		Examples:    out,
 	}, "", "  ")
@@ -391,7 +406,8 @@ func TestContractFieldsMatchGo(t *testing.T) {
 		"RunOptions": run.Options{}, "SubagentRef": agent.SubagentRef{}, "EmbeddedSubagent": agent.EmbeddedSubagent{}, "SkillMerge": agent.SkillMerge{}, "Resource": agent.Resource{},
 		"Guards": agent.Guards{}, "InputGuard": agent.InputGuard{}, "OutputGuard": agent.OutputGuard{}, "Evaluation": agent.Evaluation{}, "EvalCase": agent.EvalCase{}, "Expectation": agent.Expectation{},
 		"Routing": agent.Routing{}, "Output": agent.Output{}, "Candidate": agent.Candidate{}, "A2ARef": agent.A2ARef{}, "ContextPolicy": agent.ContextPolicy{},
-		"FileAttachment": run.Attachment{}, "FileDelivery": run.Delivery{}, "RunSource": run.WebSource{}, "KnowledgeSource": run.KnowledgeSource{}, "SourceLocator": run.Locator{}, "Erasure": postgres.Erasure{}, "ErasureDomain": postgres.Domain{}, "StagedDelivery": run.StagedDelivery{}}
+		"FileAttachment": run.Attachment{}, "FileDelivery": run.Delivery{}, "RunSource": run.WebSource{}, "KnowledgeSource": run.KnowledgeSource{}, "SourceLocator": run.Locator{}, "Erasure": postgres.Erasure{}, "ErasureDomain": postgres.Domain{}, "StagedDelivery": run.StagedDelivery{},
+		"Surface": agent.Surface{}, "SurfaceSource": agent.SurfaceSource{}}
 	for def, zero := range closed {
 		d, ok := defs[def].(map[string]any)
 		if !ok {
@@ -988,6 +1004,29 @@ func TestTheStagedDeliveriesAreFoundWhateverTheyAreWrappedIn(t *testing.T) {
 		got, err := stagedDeliveriesIn([]byte(doc))
 		if err != nil || len(got) != 2 {
 			t.Errorf("%s: %d %v", name, len(got), err)
+		}
+	}
+}
+
+// D299: the contract refuses the surface declarations the compiler refuses for their shape.
+func TestContractSurfaceRules(t *testing.T) {
+	k := loadContract(t)
+	const surface = `"surface":{"catalog":"c","spec":"profit-lab","currency":"CNY","sources":{"shipment_profit":{"tool":"fin__x"}}}`
+	if err := k.validate("Output", []byte(`{"format":"json","delivery":"activity",`+surface+`}`)); err != nil {
+		t.Error(err)
+	}
+	for name, doc := range map[string]string{
+		"a schema beside a surface":    `{"format":"json","delivery":"activity","schema":{"type":"object"},` + surface + `}`,
+		"an activity type of its own":  `{"format":"json","delivery":"activity","activityType":"example/x",` + surface + `}`,
+		"delivery message":             `{"format":"json","delivery":"message",` + surface + `}`,
+		"no delivery":                  `{"format":"json",` + surface + `}`,
+		"maxBytes over the limit":      `{"format":"json","delivery":"activity","maxBytes":70000,` + surface + `}`,
+		"neither a schema nor surface": `{"format":"json"}`,
+		"a surface without sources":    `{"format":"json","delivery":"activity","surface":{"catalog":"c","spec":"s","currency":"CNY"}}`,
+		"a source without a tool":      `{"format":"json","delivery":"activity","surface":{"catalog":"c","spec":"s","currency":"CNY","sources":{"a":{}}}}`,
+	} {
+		if k.validate("Output", []byte(doc)) == nil {
+			t.Errorf("%s is accepted", name)
 		}
 	}
 }

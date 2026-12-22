@@ -108,6 +108,8 @@ type Gateway struct {
 	SequentialTools []string
 	// Deliveries is the gateway's delivery service, when the operator configured one (D268): the gateway delivers in two stages.
 	Deliveries []Delivery
+	// DataTools are the names of the tools a surface release may read data from (ADR-0001 D300): the operator names each one.
+	DataTools []string
 }
 
 // credentialLeeway: a delegated credential this close to its expiry is renewed before a gateway call.
@@ -187,6 +189,8 @@ type Harness struct {
 
 	DeltaFlush  time.Duration // how often streamed text is persisted (default 50 ms)
 	ToolTimeout time.Duration // per tool call (default 60 s)
+	// The bounds of a surface's data (ADR-0001 D303): one fetch (default 10 s) and the whole binding (default 30 s). Only tests set them.
+	SurfaceFetchTimeout, SurfaceBindTimeout time.Duration
 	// D40, D52: ToolResultLimit is the bytes of one tool result handed to the model (default 16 KiB), the model reads the
 	// last KeepToolResults tool results whole (default 6), an older one longer than OldToolResultBytes (default 1200) is
 	// shown as its head and tail. Left zero, they are derived from the model's context window when the configuration gives
@@ -312,6 +316,7 @@ type turn struct {
 	cmiFailed      bool                                 // the member's CMI credential could not be renewed: no more calls this turn (D68)
 	kTools         []string                             // the knowledge tools this turn offers (setupKnowledge)
 	structDoc      *structout.Document                  // the structured answer of the attempt being judged (D130)
+	surface        *surfaceState                        // a surface release's data tools and surface id (D301); nil otherwise
 	openStep       *run.Step                            // the step of a call that returned, until FinishStep: a panic in between records its real usage
 	inCall         bool                                 // a model call is in progress (the open step's usage is not recorded yet)
 	callPrompt     int                                  // its estimated prompt tokens
@@ -697,6 +702,29 @@ func (t *turn) ours() bool {
 	return errors.Is(cause, errDeadline) || errors.Is(cause, errCancelRequested)
 }
 
+// processorFailed ends a step whose answer the output processor could not deliver: no event of it is written and no assistant message is stored.
+func (t *turn) processorFailed(st run.Step, perr error) error {
+	h := t.h
+	if errors.Is(perr, run.ErrFenced) {
+		t.recordSpentStep(st)
+		return run.ErrFenced
+	}
+	if errors.Is(perr, errInterrupted) || t.callCtx.Err() != nil {
+		st.ErrorCode = t.interruptCode()
+		if t.ours() {
+			_ = h.Store.FinishStep(t.ctx, t.claim, st, nil)
+		} else {
+			t.recordSpentStep(st)
+		}
+		return t.settle(errInterrupted)
+	}
+	_ = h.Store.FinishStep(t.ctx, t.claim, st, nil)
+	if code, message, ok := surfaceFailureOf(perr); ok && t.surface != nil {
+		return h.fail(t.ctx, t.claim, code, message)
+	}
+	return h.fail(t.ctx, t.claim, run.FailInternal, "the output processor failed")
+}
+
 // interruptCode is the error code of the step a call cut short ends (D46): deadline or canceled.
 func (t *turn) interruptCode() string {
 	if errors.Is(context.Cause(t.callCtx), errDeadline) {
@@ -740,11 +768,47 @@ func (h *Harness) fail(ctx context.Context, c *run.Claim, code, msg string) erro
 	return &run.Failure{Code: code, Message: msg}
 }
 
+// listGatewayTools is the gateway's catalogue as it is listed to the run's caller now; a failure has ended the run (or is errInterrupted).
+func (t *turn) listGatewayTools(gw *Gateway) ([]mcpclient.Tool, error) {
+	h := t.h
+	bearer, err := t.gatewayBearer()
+	if err != nil {
+		return nil, t.credentialFailure(nil, err)
+	}
+	lctx, cancel := context.WithTimeout(t.callCtx, h.ToolTimeout)
+	tools, err := gw.Client.ListTools(lctx, gw.Endpoint, bearer)
+	cancel()
+	if err != nil && t.callCtx.Err() != nil {
+		return nil, errInterrupted
+	}
+	if mcpclient.Unauthorized(err) { // D38: renewed once; a credential the gateway still refuses ends the run
+		if bearer, err = t.refusedBearer(bearer); err != nil {
+			return nil, t.credentialFailure(nil, err)
+		}
+		lctx, cancel := context.WithTimeout(t.callCtx, h.ToolTimeout)
+		tools, err = gw.Client.ListTools(lctx, gw.Endpoint, bearer)
+		cancel()
+		if err != nil && t.callCtx.Err() != nil {
+			return nil, errInterrupted
+		}
+		if mcpclient.Unauthorized(err) {
+			return nil, t.credentialFailure(nil, refusedCredential())
+		}
+	}
+	if err != nil {
+		return nil, h.fail(t.ctx, t.claim, run.FailGateway, "tools/list failed: "+sanitize(err))
+	}
+	return tools, nil
+}
+
 // prepareTools resolves the gateway credential and the tool catalog the model may use.
 func (t *turn) prepareTools() error {
 	h := t.h
 	if err := t.setupKnowledge(); err != nil {
 		return err
+	}
+	if decl := t.surfaceDecl(); decl != nil {
+		return t.prepareSurface(decl) // D301: the data tools are the HOST's: nothing is planned, shown or offered
 	}
 	if len(t.def.Tools.Allow) > 0 {
 		gw := h.Gateways[t.def.Tools.Gateway]
@@ -752,32 +816,9 @@ func (t *turn) prepareTools() error {
 			return h.fail(t.ctx, t.claim, run.FailGateway, "gateway "+t.def.Tools.Gateway+" is not configured")
 		}
 		t.gateway = gw
-		bearer, err := t.gatewayBearer()
+		tools, err := t.listGatewayTools(gw)
 		if err != nil {
-			return t.credentialFailure(nil, err)
-		}
-		lctx, cancel := context.WithTimeout(t.callCtx, h.ToolTimeout)
-		tools, err := gw.Client.ListTools(lctx, gw.Endpoint, bearer)
-		cancel()
-		if err != nil && t.callCtx.Err() != nil {
-			return errInterrupted
-		}
-		if mcpclient.Unauthorized(err) { // D38: renewed once; a credential the gateway still refuses ends the run
-			if bearer, err = t.refusedBearer(bearer); err != nil {
-				return t.credentialFailure(nil, err)
-			}
-			lctx, cancel := context.WithTimeout(t.callCtx, h.ToolTimeout)
-			tools, err = gw.Client.ListTools(lctx, gw.Endpoint, bearer)
-			cancel()
-			if err != nil && t.callCtx.Err() != nil {
-				return errInterrupted
-			}
-			if mcpclient.Unauthorized(err) {
-				return t.credentialFailure(nil, refusedCredential())
-			}
-		}
-		if err != nil {
-			return h.fail(t.ctx, t.claim, run.FailGateway, "tools/list failed: "+sanitize(err))
+			return err
 		}
 		t.planDeliveries(gw, tools) // D268: the delivery service's own tools, and the staging tools that may be offered
 		for _, tool := range tools {
@@ -1957,12 +1998,16 @@ func (t *turn) loop() error {
 		}
 		events := []agui.Event{}
 		if o := t.def.Output; o != nil && o.Delivery == agent.DeliverActivity && resp.Message.Content != "" {
-			events = append(events, agui.ActivitySnapshot(resp.Message.ID, o.ActivityType, json.RawMessage(resp.Message.Content)))
-			if h.Processor != nil { // D133: it sees the validated answer and returns events; the thread already holds the answer
-				more, perr := h.Processor.Process(t.callCtx, ProcessInput{ThreadID: t.rc.Run.ThreadID, RunID: t.claim.RunID, ActivityType: o.ActivityType, Output: json.RawMessage(resp.Message.Content)})
+			processor := h.Processor
+			if o.Surface != nil {
+				processor = surfaceProcessor{t} // D304: no generic snapshot: its content is the model's JSON, which no renderer reads
+			} else {
+				events = append(events, agui.ActivitySnapshot(resp.Message.ID, o.ActivityType, json.RawMessage(resp.Message.Content)))
+			}
+			if processor != nil { // D133: it sees the validated answer and returns events; the thread already holds the answer
+				more, perr := processor.Process(t.callCtx, ProcessInput{ThreadID: t.rc.Run.ThreadID, RunID: t.claim.RunID, ActivityType: o.Activity(), Output: json.RawMessage(resp.Message.Content)})
 				if perr != nil {
-					_ = h.Store.FinishStep(t.ctx, t.claim, st, nil)
-					return h.fail(t.ctx, t.claim, run.FailInternal, "the output processor failed")
+					return t.processorFailed(st, perr)
 				}
 				events = append(events, more...)
 			}
@@ -2307,7 +2352,7 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 			s := &streamer{t: t, msgID: msgID, last: h.Now(), cancel: cancel, out: t.output, strict: t.def.Guards.Output.Strict || t.def.Output != nil, structured: t.def.Output != nil}
 			start := h.Now()
 			watch := model.NewStopwatch(h.Now) // D54: the adapter says when the request was sent and when the first output came
-			resp, err := p.Complete(mctx, model.Request{Model: ref.Model, Instructions: t.def.Instructions, Messages: ci.msgs, Images: ci.images, Tools: tools, ToolChoiceNone: t.forbidAll(),
+			resp, err := p.Complete(mctx, model.Request{Model: ref.Model, Instructions: t.def.Instructions, Messages: ci.msgs, Images: ci.images, Tools: tools, ToolChoiceNone: t.forbidAll() || t.surface != nil,
 				Temperature: temperature, PresencePenalty: presence, MaxOutputTokens: lim.tokens, Effort: effort, Reasoning: sentReasoning, Output: t.structuredRequest(), Watch: watch}, s.delta)
 			cancel()
 			h.hook("model-call")
@@ -2437,7 +2482,7 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 					return nil, st, kerr
 				}
 				if o := t.def.Output; o != nil && o.Delivery == agent.DeliverActivity {
-					resp.Message.ID, resp.Message.Kind, resp.Message.ActivityType = ActivityMessageID(t.claim.RunID), agui.KindActivity, o.ActivityType // D133: the HOST's id, the release's type
+					resp.Message.ID, resp.Message.Kind, resp.Message.ActivityType = ActivityMessageID(t.claim.RunID), agui.KindActivity, o.Activity() // D133: the HOST's id, the release's type (a2ui-surface for a surface)
 				}
 				if resp.Message.Content != "" && !s.started && (t.def.Output == nil || t.def.Output.Delivery == agent.DeliverMessage) { // non-streaming provider or strict mode: emit the text now
 					if err := h.Store.AppendEvents(t.ctx, t.claim, []agui.Event{agui.TextMessageStart(msgID, agui.RoleAssistant), agui.TextMessageContent(msgID, resp.Message.Content)}); err != nil {

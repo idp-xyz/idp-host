@@ -495,6 +495,9 @@ func (d *Definition) Validate() error {
 			bad("a release with structured output has no %s (output)", what)
 		}
 		o.validate(bad)
+		if o.Surface != nil && !gatewayRE.MatchString(d.Tools.Gateway) {
+			bad("tools.gateway is required with output.surface")
+		}
 	}
 	if path := nulField(d); path != "" {
 		// a json column accepts U+0000 where jsonb refused it, and a NUL then breaks every query that reads the definition as jsonb (D138)

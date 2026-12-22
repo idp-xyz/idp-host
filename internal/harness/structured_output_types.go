@@ -71,11 +71,15 @@ func (t *turn) structuredRequest() *model.StructuredRequest {
 	if t.def.Output == nil {
 		return nil
 	}
-	return &model.StructuredRequest{Name: "answer", Schema: t.def.Output.Schema}
+	schema, err := t.def.Output.AnswerSchema()
+	if err != nil {
+		schema = nil // a release that compiled has one; checkAnswer refuses every answer without it
+	}
+	return &model.StructuredRequest{Name: "answer", Schema: schema}
 }
 
 // checkAnswer judges the answer of one attempt (D130, D131): not cut, no tool call, within the size and depth the release allows, one strict
-// JSON value, valid against the full schema within the work budget. It returns the parsed answer, or the fields of the output.invalid event
+// JSON value, valid against the full schema within the work budget (a surface's answer: EII's check instead, D311). It returns the parsed answer, or the fields of the output.invalid event
 // (locations, never a value); an error only when the call context ended while it was validating.
 func (t *turn) checkAnswer(resp *model.Response) (*structout.Document, map[string]any, error) {
 	o := t.def.Output
@@ -94,7 +98,20 @@ func (t *turn) checkAnswer(resp *model.Response) (*structout.Document, map[strin
 		}
 		return nil, map[string]any{"stage": stage}, nil
 	}
-	sch, err := answerSchema(o.Schema)
+	if o.Surface != nil {
+		// D311: a surface's schema is the HOST's own (Binder.Schema), and EII's check holds the answer to that schema with its own interpreter and limits
+		// (64 KiB, 64 nodes, depth 10). The generic validator's budget is there to bound a schema a release author wrote: it is not run, so that a legal
+		// graph is never refused for its cost. What needs no data is judged here (D302), so that a wrong graph is the model's fault.
+		if bad := checkSurface(o.Surface, doc); bad != nil {
+			return nil, bad, nil
+		}
+		return doc, nil, nil
+	}
+	raw, err := o.AnswerSchema()
+	if err != nil {
+		return nil, map[string]any{"stage": "schema"}, nil
+	}
+	sch, err := answerSchema(raw)
 	if err != nil {
 		return nil, map[string]any{"stage": "schema"}, nil
 	}

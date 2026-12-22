@@ -150,7 +150,7 @@ paths:
       summary: 'Subject erasure (H6, D104; role host-eraser): idempotent per (tenant, subject) and Idempotency-Key; 201 new (awaiting_approval) or 200 the existing one; 409 for self-erasure'
       parameters: [{name: Idempotency-Key, in: header, required: true, schema: {type: string}}]
       requestBody: {required: true, content: {application/json: {schema: {type: object, required: [subject, reason], properties: {subject: {type: string}, reason: {type: string}}}}}}
-      responses: {'201': {description: erasure, content: {application/json: {schema: {type: object, description: 'urn:idp:telos:host:1.18.0#/$defs/Erasure'}}}}, '200': {description: the existing erasure}, '409': {$ref: '#/components/responses/Problem'}}
+      responses: {'201': {description: erasure, content: {application/json: {schema: {type: object, description: 'urn:idp:telos:host:1.19.0#/$defs/Erasure'}}}}, '200': {description: the existing erasure}, '409': {$ref: '#/components/responses/Problem'}}
   /api/v1/erasures/{id}:
     parameters: [{$ref: '#/components/parameters/id'}]
     get: {summary: 'An erasure and its domains (host-eraser; another tenant 404)', responses: {'200': {description: erasure}, '404': {$ref: '#/components/responses/Problem'}}}
@@ -310,7 +310,7 @@ components:
     ForwardedProps:
       description: >-
         Caller options (ADR-0001 D19). The idp.host/ keys are the published contract object
-        urn:idp:telos:host:1.18.0#/$defs/RunOptions; keys outside the idp.host/ namespace are kept with
+        urn:idp:telos:host:1.19.0#/$defs/RunOptions; keys outside the idp.host/ namespace are kept with
         the run and ignored; an unknown idp.host/ key is rejected (422).
       type: object
       properties:

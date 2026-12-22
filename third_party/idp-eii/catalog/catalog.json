@@ -1,0 +1,77 @@
+{
+  "catalogId": "https://idp.xyz/eii/catalogs/profit-lab/v2",
+  "version": "1.0",
+  "components": {
+    "Column": {
+      "children": "ids"
+    },
+    "Row": {
+      "children": "ids"
+    },
+    "Card": {
+      "children": "ids",
+      "title": "text"
+    },
+    "Text": {
+      "text": "text"
+    },
+    "MoneyMetric": {
+      "label": "text",
+      "value": "moneyBinding"
+    },
+    "MarginMetric": {
+      "label": "text",
+      "value": "percentBinding"
+    },
+    "MarginSlider": {
+      "label": "text",
+      "value": "targetBinding"
+    },
+    "ShipmentTable": {
+      "label": "text",
+      "rows": "rowsBinding",
+      "filter": "filter"
+    },
+    "RevenueChart": {
+      "label": "text",
+      "rows": "rowsBinding"
+    },
+    "PreviewButton": {
+      "label": "text",
+      "action": "previewAction"
+    },
+    "DataGrid": {
+      "label": "text",
+      "rows": "rowsBinding",
+      "filter": "filter"
+    },
+    "DynamicForm": {
+      "label": "text",
+      "value": "targetBinding"
+    },
+    "MasterDetail": {
+      "label": "text",
+      "rows": "rowsBinding"
+    },
+    "MetricChart": {
+      "label": "text",
+      "rows": "rowsBinding",
+      "metric": "chartMetric"
+    },
+    "ApprovalPreview": {
+      "label": "text",
+      "rows": "rowsBinding",
+      "action": "reviewAction"
+    }
+  },
+  "paths": {
+    "/revenueCents": "moneyBinding",
+    "/costCents": "moneyBinding",
+    "/profitCents": "moneyBinding",
+    "/requiredRevenueCents": "moneyBinding",
+    "/gapCents": "moneyBinding",
+    "/marginPct": "percentBinding",
+    "/targetPct": "targetBinding",
+    "/shipments": "rowsBinding"
+  }
+}

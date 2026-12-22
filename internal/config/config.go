@@ -654,6 +654,8 @@ type Gateway struct {
 	// Deliveries is the delivery service of the gateway (D268): the staging tools, and the commit and discard tools the HOST calls with the run's write ticket.
 	// Without it the HOST offers none of the gateway's tools that deliver files: there is no mode that delivers a file unchecked (D288).
 	Deliveries []Delivery `yaml:"deliveries"`
+	// DataTools are the exact names of the tools a surface release may read data from (ADR-0001 D300); empty: none.
+	DataTools []string `yaml:"dataTools"`
 }
 
 // GatewayAuth is how the HOST authenticates to the gateway on the user's behalf.
@@ -694,6 +696,9 @@ func serviceAuth(where string, a *GatewayAuth) error {
 	}
 	return nil
 }
+
+// dataToolRE is an exact tool name: a pattern in dataTools would let a release widen what the operator named (D300).
+var dataToolRE = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
 
 var nameRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$`)
 
@@ -964,6 +969,13 @@ func Load(path string) (*File, error) {
 		}
 		if g.ParallelCalls < 0 || g.ParallelCalls > 32 {
 			return nil, fmt.Errorf("gateway %s: parallelCalls must be within [0, 32] (0 is the default, 1 is one call at a time)", g.Name)
+		}
+		named := map[string]bool{}
+		for _, n := range g.DataTools {
+			if !dataToolRE.MatchString(n) || named[n] {
+				return nil, fmt.Errorf("gateway %s: dataTools entry %q is not one exact tool name, or is named twice", g.Name, n)
+			}
+			named[n] = true
 		}
 		for key, patterns := range map[string][]string{"externalTools": g.ExternalTools, "confirmTools": g.ConfirmTools, "neverResendTools": g.NeverResendTools, "sequentialTools": g.SequentialTools} {
 			for _, pat := range patterns {

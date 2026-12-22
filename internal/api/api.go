@@ -326,7 +326,7 @@ func (a *API) Handler() http.Handler {
 			return 0, nil, transport.Fail(http.StatusGone, "GONE", "release document is corrupt")
 		}
 		var cred *credential.Token
-		if gw := doc.Effective().Tools.Gateway; len(doc.Effective().Tools.Allow) > 0 && gw != "" {
+		if gw := doc.Effective().Tools.Gateway; needsGatewayCredential(&doc, true) && gw != "" {
 			auth, ok := a.Gateways[gw]
 			if !ok {
 				return 0, nil, transport.Fail(http.StatusConflict, "CONFLICT", "gateway "+gw+" is not configured on this host")
@@ -647,6 +647,16 @@ func ownerScope(p authorization.Principal) string {
 	return p.Subject
 }
 
+// needsGatewayCredential says whether a run of the release is given the caller's gateway credential: it has tools, or it is a surface release, whose
+// data tools the HOST calls for the member (D301). An evaluation run of a surface release is the evaluator's and fetches nothing (D305).
+func needsGatewayCredential(doc *agent.Document, evaluation bool) bool {
+	if len(doc.Effective().Tools.Allow) > 0 {
+		return true
+	}
+	o := doc.Definition.Output
+	return !evaluation && o != nil && o.Surface != nil
+}
+
 // createRun validates the request, obtains the gateway credential the run needs and queues it.
 func (a *API) createRun(r *http.Request, p authorization.Principal, ref, key string, in agui.RunAgentInput) (*run.Run, bool, error) {
 	if err := in.Validate(); err != nil {
@@ -716,7 +726,7 @@ func (a *API) createRun(r *http.Request, p authorization.Principal, ref, key str
 	}
 	var cred *credential.Token
 	// With caller-executed tools the run never reaches the gateway, so it needs no credential.
-	if gw := doc.Effective().Tools.Gateway; opts.ToolExecution == "" && len(doc.Effective().Tools.Allow) > 0 && gw != "" {
+	if gw := doc.Effective().Tools.Gateway; opts.ToolExecution == "" && needsGatewayCredential(doc, false) && gw != "" {
 		auth, ok := a.Gateways[gw]
 		if !ok {
 			return nil, false, transport.Fail(http.StatusConflict, "CONFLICT", "gateway "+gw+" is not configured on this host")

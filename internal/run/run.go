@@ -71,6 +71,9 @@ const (
 	FailOutputInvalid = "OUTPUT_INVALID" // a structured answer did not conform to the release's schema on any attempt (D131)
 	FailToolLoop      = "TOOL_LOOP"      // the model went on calling tools the HOST had withdrawn, and its provider could not be told to call none (D165)
 	FailContext       = "CONTEXT_STALE"  // the CMI package the run drew on went stale and the release said fail (CMI D24)
+	// The failures of a surface (D300, D303): a data tool that may not be used (found before the model is asked), and data that could not be had.
+	FailSurfaceSource = "surface.source_unusable"
+	FailSurfaceFetch  = "surface.fetch_failed"
 )
 
 // Refusal is a store decision against a worker's request (quota, missing release) as opposed to an

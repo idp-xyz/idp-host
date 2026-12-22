@@ -16,13 +16,15 @@ import (
 type Output struct {
 	Format string `json:"format"` // json
 	// Schema is kept as it was written, the order of its keys included: a provider generates the fields in the order the schema lists them.
-	Schema   json.RawMessage `json:"schema"`
+	Schema   json.RawMessage `json:"schema,omitempty"`
 	Delivery string          `json:"delivery,omitempty"` // message (default): the answer is a JSON text message; activity: an ACTIVITY_SNAPSHOT
 	// ActivityType is the type of the activity an answer is delivered as; the release alone names it, never the model.
 	ActivityType string `json:"activityType,omitempty"`
 	MaxBytes     int    `json:"maxBytes,omitempty"`    // the longest answer in bytes; default 64 KiB, at most 256 KiB
 	MaxDepth     int    `json:"maxDepth,omitempty"`    // the deepest nesting of the answer; default 32, at most 64
 	MaxAttempts  int    `json:"maxAttempts,omitempty"` // model calls in all for an answer that does not hold (the first and the others): default 2, at most 2
+	// Surface makes the answer an A2UI component graph that the HOST binds to business data outside the model (ADR-0001 D297-D310).
+	Surface *Surface `json:"surface,omitempty"`
 }
 
 // Delivery modes of an Output.
@@ -76,6 +78,19 @@ func (o *Output) validate(bad func(format string, a ...any)) {
 	if o.Format != "json" {
 		bad("output.format must be json")
 	}
+	if o.MaxBytes < 1 || o.MaxBytes > structout.MaxMaxBytes {
+		bad("output.maxBytes must be within [1, %d]", structout.MaxMaxBytes)
+	}
+	if o.MaxDepth < 1 || o.MaxDepth > structout.MaxMaxDepth {
+		bad("output.maxDepth must be within [1, %d]", structout.MaxMaxDepth)
+	}
+	if o.MaxAttempts < 1 || o.MaxAttempts > 2 {
+		bad("output.maxAttempts must be 1 or 2")
+	}
+	if o.Surface != nil {
+		o.validateSurface(bad)
+		return
+	}
 	switch o.Delivery {
 	case DeliverMessage:
 		if o.ActivityType != "" {
@@ -87,15 +102,6 @@ func (o *Output) validate(bad func(format string, a ...any)) {
 		}
 	default:
 		bad("output.delivery must be message or activity")
-	}
-	if o.MaxBytes < 1 || o.MaxBytes > structout.MaxMaxBytes {
-		bad("output.maxBytes must be within [1, %d]", structout.MaxMaxBytes)
-	}
-	if o.MaxDepth < 1 || o.MaxDepth > structout.MaxMaxDepth {
-		bad("output.maxDepth must be within [1, %d]", structout.MaxMaxDepth)
-	}
-	if o.MaxAttempts < 1 || o.MaxAttempts > 2 {
-		bad("output.maxAttempts must be 1 or 2")
 	}
 	if _, err := structout.Compile(o.Schema); err != nil {
 		bad("output.schema: %v", err)

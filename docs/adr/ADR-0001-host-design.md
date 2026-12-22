@@ -3257,3 +3257,39 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 不共用的：`finalName`（NFKC、全角分隔符改连字符）只在 HOST 有，不在向量里。
 
 **移除行（已跑）：** 在 `isInvisible` 里让 U+2066 返回 false → `TestTheNotShownSetIsTheSharedOne` 红（报 U+2066），`TestSafeNameFollowsTheSharedVectors` 与 `TestExportNameFollowsTheSharedVectors` 也红；恢复后绿。改本仓库复制的一个字节 → `platform.py check` 报 golden file differ。
+
+## 界面结果处理器（第 7 批，H4；D297–D311；设计在平台仓库 `docs/adr/host-surface-handler-design.md` 第二版，以它为准；契约 1.18.0 → 1.19.0）
+
+结构化输出的 Agent 交出 A2UI 组件图，HOST 在模型之外、用受信任的代码，经只读的 MCP 数据工具、带成员的委托凭证取业务数据，用 idp-eii 绑定，发一条 `a2ui-surface` 活动快照。只到事件为止：Workspace 渲染、不经模型的刷新、界面动作是后面各批。
+
+| 条目 | 决定 | 来源 |
+| --- | --- | --- |
+| D297 | **不变量（D63-11）：业务数据永远不进模型。** 任何请求（首次、换候选、同线程后面的轮次）、记忆、线程消息、日志、事件（快照本身除外）、错误信息、追踪属性里都没有数据值。模型请求里工具列表为空、`ToolChoiceNone`。 | 设计 §0、S1 |
+| D298 | **idp-eii 以逐字节副本进 `third_party/idp-eii/`（修订 D63-5）。** 包 `a2ui`、`a2ui/agui`、`binding`、`catalog`、`surface`、`validate`、`contract` 的非测试文件、内嵌的 JSON、`go.mod`、`LICENSE`，加 `SOURCE`（提交号与每个文件的 sha256）；`go.mod` 用 `require` 加 `replace`。`bash third_party/update-idp-eii.sh <检出> [提交]` 从 git 对象重新生成。`TestTheEIICopyMatchesItsManifest` 核对清单，本机有该提交的检出时再逐字节比较，没有时明说只核对了清单。理由：不给 CI 新建密钥，镜像构建本来就离线；版本固定、可复现、可审。负责人给 idp-host 配了读 idp-eii 的部署密钥之后改回直接钉提交。副本只读。`contract` 引了 `testing`，只从测试里引用。代价：`go.sum` 与 `go mod verify` 不覆盖目录替换；二进制构建信息里是占位版本号，SBOM 说不出提交号，BOM 里 idp-host 一项要带 `SOURCE` 的提交号；`./...` 不进嵌套模块，EII 自己的测试不在这里跑。 | 设计 §2.1、S12 |
+| D299 | **发布件声明 `output.surface {catalog, spec, currency, sources: {<源>: {tool}}, session}`。** 有它时：`schema` 与 `activityType` 不许写（schema 是 `Binder.Schema()`，类型是 `a2ui-surface`），`delivery` 必须是 `activity`，`tools.gateway` 必须写，`tools.allow` 仍为空；`maxBytes` ≤ 65 536、`maxDepth` ≤ 32（EII 解析器的上限）；`catalog` 等于副本的目录 id；`spec` 是代码里的表（本批只有 `profit-lab`）；`sources` 恰好是 Spec 的源；行形的源拒绝；`session` 的每个值用 EII 自己的声明检查判（把它当缺省值交给 `binding.New`），没有源声明的参数拒绝；生成的 schema 要过 HOST 的编译上限。`session` 是筛选，不是授权。`output.schema` 的 JSON 标签改为 `omitempty`：只在原来会被拒绝的情形下为空，已有发布件的摘要不变。 | 设计 §2.2、S8 |
+| D300 | **数据工具：单独的判定函数（`usableDataTool`），运行开始时逐个核对网关现在列出的工具，任何一条不满足运行以 `surface.source_unusable` 失败、不调模型。** 清单里恰好一个同名工具；在 `gateways[].dataTools`（新配置项，只收完整工具名，不收模式，缺省为空）；`readOnlyHint` 为 true；`openWorldHint` **显式**为 false（MCP 里它缺省是 true，所以缺省不算 false；`mcpclient.Tool.ClosedWorld`）；不是外部工具（标记与 `externalTools`）；不匹配 `confirmTools`，发布件对它的策略是自动；不是保留名；不是任何交付服务的暂存、提交、丢弃工具；`inputSchema` 任何深度都没有 `idp-` 开头的 `format`；有 `outputSchema` 且 `structout.SafeCompile` 编译得过（编译不了不当作没有）。不复用"对模型可见"才成立的现有函数。 | 设计 §2.3、S3、S18 |
+| D301 | **`prepareTools` 里 surface 自己的分支**：不调 `planDeliveries`，不把任何工具标成对模型可见，只取一次工具清单。有 surface 的发布件创建运行时照带工具的发布件委托网关凭证（`needsGatewayCredential`）；取数用这次运行自己的凭证，续期走 D38 的路径，401 续一次。 | 设计 §2.3、S9 |
+| D302 | **答案在取数之前判完。** 严格解析（大小、深度、重新编码）与护栏照旧，schema 的校验由 EII 做（D311）；模型写的每个字符串（含键）过不显示码位检查；`surface.Renderer.Check`（EII 校验器与 `Binder.Check`）。不过是 `output.invalid`，照 D131 换候选。事件只放固定的 `stage`（`graph` 或 `bind`）与 binder 的错误类别 `kind`，不放 EII 的文字（里面有模型起的名字）。检查与绑定用同一份 `doc.Bytes`（D130）。 | 设计 §2.4 第 1 步、S2 |
+| D303 | **取数**：`mcpclient.CallToolWithin`，响应上限 1 MiB；每次 10 秒，整段绑定 30 秒，次数不超过 `binding.MaxDataRequests`，都受运行截止时间约束；参数就是 Binder 校验过的那一组；只取 `structuredContent`，按 HOST 的严格解析（深度 32）读，按开始时编译的 `outputSchema` 在工作预算内校验，`content` 里的文字一律不用。任何失败是 `surface.fetch_failed`，给成员固定的一句；操作日志只记源名与固定的类别词。凭证本身用不了仍是 D38 的 `CREDENTIAL_EXPIRED`。 | 设计 §2.3、S4、S5、S13 |
+| D304 | **事件与线程。** surface 发布件不发通用快照，只发 `Render` 出来的那一条（原样，不加 `timestamp`，与 EII 的契约一致）：`ACTIVITY_SNAPSHOT`，`activityType: a2ui-surface`，`replace: true`，再发 `idp.host/surface.bound`。线程消息照 D133：校验并重新编码的模型输出（组件图与数据请求），id `act_<runId>`。绑定失败的运行不留助手消息，不发 `deleteSurface`（还没有发过快照）。 | 设计 §2.4、S6、S7 |
+| D305 | **评测运行**：属主是评测者。不委托凭证、不取工具清单、不取数；只做 D302 的检查，线程消息照存，发 `idp.host/surface.checked {catalog, spec, sources}`，不发快照。 | 设计 §2.3 第 8 条、S17 |
+| D306 | **要显示的字符串**：快照里任何字符串（含键）有不显示码位（`guard.NotShown`，与 `names.json` 同一集合），整次失败 `surface.fetch_failed`。看起来和实际不一样的编号宁可不显示。 | 设计 §2.5、S10 |
+| D307 | **`idp.host/surface.bound` 逐字段拼**：`{sources: [{source, params: {名字: session|model|default}, rows}], ms}`。`binding.Report` 带参数值与模型起的请求 id，从不整体序列化。 | 设计 §2.4 第 3 条、S16 |
+| D308 | **界面 id** 是 SHA-256(租户 ‖ 0x00 ‖ 运行号) 的前 32 位十六进制（调模型前算好；`messageId` 与 `surfaceId` 为 `eii_…`）：调用方自选的运行号既不相撞也不会被 EII 拒绝。调用方消息 id 的 `eii_` 前缀与 `act_` 一样保留。 | 设计 §2.4 第 3、4 条、S15 |
+| D309 | **已知的残余。** (1) 快照事件照常存进 `run_events`（续流要重放），业务数据因此落在 HOST 库里，寿命同会话，受同样的租户隔离，随删除与擦除清掉；租户管理员读得到，与工具结果进线程消息同一级别。`run_events` 只被事件接口与擦除读。(2) 绑定失败的运行不留助手消息，同一线程下一轮的模型能看出上一轮成没成（一比特）。(3) `readOnlyHint` 是上游自己的话（随批准的目录钉住），所以另要运维点名。(4) 租户与发布件的禁用模式只看模型输出，不看绑定进界面的数据。(5) 结构化运行只有一步且步在开始时计数：取数之后、提交之前丢了认领的运行，接手的 worker 以 `STEP_LIMIT` 结束它，不重做（对所有结构化 agent 都如此，不是本批引入的）。(6) 校验预算对界面答复的问题见 D311（已解决）。 | 设计 §2.4 第 6、7 条 |
+| D310 | **契约 `idp.telos.host` 1.19.0**（只增不改）：`Output.surface`（`$defs/Surface`、`SurfaceSource`）；`Output` 的 `required` 只剩 `format`，没有 `surface` 时 `schema` 仍必填；事件与失败代码写在描述里。EII 的 `contract.Run`（101 例：32 接受、69 拒绝）对 HOST 的路径跑：带数据请求的例子走整次运行（界面 id 换成例子的），静态 schema 的例子走 HOST 的取数器与编码器。 | 设计 §4 |
+| D311 | **界面答复由 EII 的检查校验，不用 HOST 的通用校验器；HOST 的解析、各项上限与护栏照旧。** `checkAnswer` 对 surface 发布件：`structout.Parse`（大小、深度、严格 JSON、HOST 重新编码的字节）、拒绝工具调用、护栏与不显示码位检查不变，然后 `checkSurface`（`Renderer.Check`）就是 schema 检查。理由：通用校验器的工作预算（`structured.validationBudget`）是为了约束发布件作者写的 schema；surface 的 schema 由受信任的代码生成（`Binder.Schema`），EII 用自己的解释器按同一份 schema 校验，并有自己的上限（64 KiB、64 个节点、深度 10）。合法的图不能因为校验太贵被拒：原做法下 60 段 480 字要约 8 300 万单位，超过可配置的最大值 5 000 万。编译时生成的 schema 仍要过 HOST 的编译上限（供应商按它约束）；没有 `surface` 的发布件不变。surface 的 schema 类错误因此是 `output.invalid` 的 `stage: graph`，不再有 `instanceLocation`、`keywordLocation`。测量（本机 20 核，有其他负载，不带 `-race`，三次取中位数）：最大的合法图（64 节点、深度 10、65 536 字节）2.3 ms；构造的被拒输入（都不超过 64 KiB）1.2 到 7.2 ms，最贵的是上千个最小 Text 节点（EII 的 schema 不限节点数，节点数在形状检查之后才判）。测试：`TestTheLargestLegalSurfaceGraphIsAcceptedUnderTheDefaultBudget`、`TestASurfaceAnswerThatBreaksTheGeneratedSchemaIsStillRefused`。移除行（跑过）：把通用校验放回给 surface → 前者变红（`stage: budget`）。 | 决策人委托维护方决定 |
+
+**移除行（跑过：拿掉控制，指定的测试变红，再恢复）：**
+
+| 拿掉 | 变红 |
+| --- | --- |
+| 把数据工具放进模型的工具列表 | TestNoModelRequestOfASurfaceRunCarriesAToolOrAValue |
+| `readOnlyHint` 的核对 | TestASourceWiredToAToolThatIsNotReadOnlyNeverRuns |
+| 取数失败时把上游文字放进失败消息 | TestAnUpstreamErrorTextReachesNothingTheMemberOrTheModelSees |
+| 把绑定结果写进线程消息 | TestTheThreadKeepsTheGraphAndNeverTheData |
+| `checkAnswer` 里的取数前检查 | TestAGraphThatNamesAnythingOutsideTheSpecFetchesNothing（`Render` 里同样的检查仍在取数前拒绝，所以变红的是代码与换候选，不是取数次数；次数为 0 由 idp-eii 的多源测试证明） |
+| 不显示码位的检查 | TestAStringWithANotShownCharacterFailsTheSurface |
+| `dataTools` 的核对 | TestASourceWiredToAToolThatIsNotReadOnlyNeverRuns（两行） |
+| 直接序列化 `Report` | TestTheBoundReportCarriesNamesAndCountsOnly |
+| 评测运行照常委托凭证 | TestAnEvaluationRunOfASurfaceReleaseFetchesNothing |

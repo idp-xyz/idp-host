@@ -117,6 +117,11 @@ func (c *Client) meta() map[string]any {
 
 // Call sends one request with the caller's bearer credential and returns its result object.
 func (c *Client) Call(ctx context.Context, endpoint, bearer, method string, params map[string]any) (json.RawMessage, error) {
+	return c.call(ctx, endpoint, bearer, method, params, MaxResponse)
+}
+
+// call is Call with the longest response that is read.
+func (c *Client) call(ctx context.Context, endpoint, bearer, method string, params map[string]any, maxResponse int) (json.RawMessage, error) {
 	if params == nil {
 		params = map[string]any{}
 	}
@@ -149,7 +154,7 @@ func (c *Client) Call(ctx context.Context, endpoint, bearer, method string, para
 		return nil, fmt.Errorf("gateway unreachable: %w", err)
 	}
 	defer resp.Body.Close()
-	raw, err := transport.ReadBounded(resp.Body, MaxResponse)
+	raw, err := transport.ReadBounded(resp.Body, int64(maxResponse))
 	if err != nil {
 		return nil, fmt.Errorf("gateway response: %w", err)
 	}
@@ -231,6 +236,9 @@ type Tool struct {
 	// when it is exactly true; a missing key, any other value and every other key of _meta count for nothing, since the
 	// other keys come from the upstream. ListTools sets it; a Tool decoded any other way is not external.
 	External bool `json:"-"`
+	// ClosedWorld says the annotations state openWorldHint false. The MCP default of that hint is true, so an absent one is not this; ListTools sets
+	// it (D300).
+	ClosedWorld bool `json:"-"`
 	// Meta is the raw _meta as the gateway sent it. ListTools reads ExternalMetaKey from it and clears it, so that nothing
 	// of an upstream's own _meta travels further.
 	Meta json.RawMessage `json:"_meta,omitempty"`
@@ -288,6 +296,18 @@ func (c *Client) ListTools(ctx context.Context, endpoint, bearer string) ([]Tool
 				return nil, errors.New("tools/list entry without a name")
 			}
 			t.External, t.Meta = externalMarker(t.Meta), nil
+		}
+		var hints struct {
+			Tools []struct {
+				Annotations struct {
+					OpenWorldHint *bool `json:"openWorldHint"`
+				} `json:"annotations"`
+			} `json:"tools"`
+		}
+		if json.Unmarshal(raw, &hints) == nil && len(hints.Tools) == len(res.Tools) {
+			for i, h := range hints.Tools {
+				res.Tools[i].ClosedWorld = h.Annotations.OpenWorldHint != nil && !*h.Annotations.OpenWorldHint
+			}
 		}
 		all = append(all, res.Tools...)
 		if len(all) > 1000 {
@@ -470,6 +490,11 @@ func (r *CallResult) render(limit int) *capped {
 
 // CallTool calls one tool with JSON arguments.
 func (c *Client) CallTool(ctx context.Context, endpoint, bearer, name string, args json.RawMessage) (res *CallResult, err error) {
+	return c.CallToolWithin(ctx, endpoint, bearer, name, args, MaxResponse)
+}
+
+// CallToolWithin is CallTool that reads at most maxResponse bytes of the answer: a longer one is an error (D303).
+func (c *Client) CallToolWithin(ctx context.Context, endpoint, bearer, name string, args json.RawMessage, maxResponse int) (res *CallResult, err error) {
 	ctx, end := observability.StartToolCall(ctx, name) // D57: a span per call when the run's turn is traced
 	defer func() { end(toolOutcome(res, err)) }()
 	params := map[string]any{"name": name}
@@ -478,7 +503,7 @@ func (c *Client) CallTool(ctx context.Context, endpoint, bearer, name string, ar
 	} else {
 		params["arguments"] = map[string]any{}
 	}
-	raw, err := c.Call(ctx, endpoint, bearer, "tools/call", params)
+	raw, err := c.call(ctx, endpoint, bearer, "tools/call", params, maxResponse)
 	if err != nil {
 		return nil, err
 	}

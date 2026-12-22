@@ -408,9 +408,15 @@ const (
 	CustomConfirmationDecided  = "idp.host/confirmation.decided"
 	CustomUsage                = "idp.host/model.usage"
 	// CustomOutputInvalid: a structured answer did not hold (D131): {step, attempt, provider, model, stage (truncated | tool_call | size | parse |
-	// schema), instanceLocation?, keywordLocation?}. Locations only; never the model's text or a value of it.
+	// schema | budget | graph | bind), instanceLocation?, keywordLocation?, kind?}. Locations and fixed words only; never the model's text or a value of it.
+	// graph and bind are the checks of a surface answer (D302); kind is the binder's kind of failure.
 	CustomOutputInvalid = "idp.host/output.invalid"
-	CustomToolDenied    = "idp.host/tool.denied"
+	// CustomSurfaceBound (D307): a surface was bound: {sources: [{source, params: {name: session | model | default}, rows}], ms}. Names and counts,
+	// never a value.
+	CustomSurfaceBound = "idp.host/surface.bound"
+	// CustomSurfaceChecked (D305): an evaluation run's answer passed the checks of a surface and nothing was fetched: {catalog, spec, sources: []}.
+	CustomSurfaceChecked = "idp.host/surface.checked"
+	CustomToolDenied     = "idp.host/tool.denied"
 	// CustomToolLoop: a tool failed the same way again and again (D152-D154): {tool, class, code, count, action (advise | withdraw)}. It never
 	// carries the text of the error.
 	CustomToolLoop = "idp.host/tool.loop"

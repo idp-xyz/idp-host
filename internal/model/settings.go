@@ -250,7 +250,11 @@ func CheckOutput(settings map[string]ProviderSettings, def agent.Definition) ([]
 		if mode == "" {
 			mode = StructuredNone
 		}
-		_, st, err := structout.View(def.Output.Schema, pol.Transform())
+		schema, err := def.Output.AnswerSchema()
+		if err != nil {
+			return nil, fmt.Errorf("output.schema: %w", err)
+		}
+		_, st, err := structout.View(schema, pol.Transform())
 		if err != nil {
 			return nil, fmt.Errorf("output.schema for %s/%s: %w", ref.Provider, ref.Model, err)
 		}
