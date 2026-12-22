@@ -3294,3 +3294,33 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 | `dataTools` 的核对 | TestASourceWiredToAToolThatIsNotReadOnlyNeverRuns（两行） |
 | 直接序列化 `Report` | TestTheBoundReportCarriesNamesAndCountsOnly |
 | 评测运行照常委托凭证 | TestAnEvaluationRunOfASurfaceReleaseFetchesNothing |
+
+## 界面数据的刷新与成员改参数（第 9 批，H8；D313–D319；设计在平台仓库 `docs/adr/surface-refresh-design.md` 第二版，以它为准；契约 1.20.0 → 1.21.0）
+
+成员对一个已完成的界面点"刷新"，或在控件上改一个参数（目标毛利率），HOST 用库里存着的、重新校验过的同一张组件图再取一次数，同步返回整张快照。没有模型参与，成员设的值也到不了模型。
+
+| 条目 | 决定 | 来源 |
+| --- | --- | --- |
+| D313 | **刷新不是运行（对 D63-8 的偏离，记在这里）。** `POST /v1/runs/{id}/surface/refresh` 在 API 进程里同步完成：不建运行、步骤、事件、线程消息，不调模型，不占 worker，不计入 `MaxConcurrentRuns`。理由：它没有模型步骤，是对已有界面的一次读数；做成运行会进线程的运行列表（历史按下标配对、`LIMIT 500`）、占租户的并发名额而没有预算拦它，写进线程的东西还会被下一轮的模型读到。D63-8 说的审计，刷新也不记（D319，第二处偏离）。取数与渲染和运行共用一份实现：`surfaceFetcher` 不再挂在 `turn` 上，而是挂在接口 `surfaceCaller`（核对过的数据工具、网关、凭证）上，`turn` 与刷新的 `memberFetch` 各实现一次；`usableDataTools`、`renderSurface`、`surfaceBound`、`surfaceClass` 两边都用。API 经 `run.SurfaceRefresher` 接口用它（`harness.SurfaceRefresher`），与 `Rewriter` 同样的办法。 | 设计 §2.1、§7 |
+| D314 | **成员能设什么。** 体只有 `{"set": {路径: 值或 null}}`，`set` 可省；至多 4 KiB。`structout` 严格解析（重复键、多余的键、值后面的内容都拒绝），再按原来的写法读一次数字，因为 `structout` 会把 `30.0` 写成 `30`，而整数必须写成整数。每个键（包括值为 `null` 的，EII 会忽略它）都要在 `Renderer.Inputs` 给出的路径里：图里显示的、发布件没有钉住的；其余由 `Renderer.Check` 判。与上次存下的值合并，`null` 取消；`{}` 沿用。不合格一律 422 `surface.set_invalid`，只说固定的阶段与类别，什么也不取。体是空的而存下的值今天通不过（Spec 收窄了）算 `surface.refresh_unavailable`，不怪成员。`idp.host/surface.bound` 多 `inputs`（路径、种类、范围）与 `refresh: true`，两个都有或都没有：成员自己的运行（用途为空、不是子运行）有，子运行没有；评测运行不发 `surface.bound`。类型 `run.SurfaceBound` 没有装得下值的字段。 | 设计 §2.2、F3、F19、F20 |
+| D315 | **只有属主。** 存储层的 `SurfaceRun`、`SurfaceRefreshed` 只按 `owner = p.Subject` 查，没有"任意属主"的写法，不用 `ownerScope`：租户管理员也是 404。不是属主、别的租户、不存在、已删除是同一个响应体，在读请求体之前就定了。取数用调用者此刻委托来的网关凭证，只在这次请求的内存里：不落库、不续期，网关不认就是 403；会话绑定的网关连同签发的刷新令牌也一起丢掉，随成员的登录会话失效。 | 设计 §2.1 第 1、6 步，F2、F8 |
+| D316 | **发布件的门。** 运行的发布件要是 APPROVED、摘要与运行记的一致、今天 `Open` 得了，而且仍是智能体当前的发布件；否则 409 `surface.refresh_unavailable`。智能体换了发布件，旧界面就不再刷新，成员重新问一次；按摘要钉住旧发布件的运行因此也不能刷新。HOST 没有"撤回发布件"，这道门是旧的 `session` 与 `sources` 停用的唯一途径。存着的图（`act_<runId>`，`run_id` 是本运行，调用方带来的消息没有它）按答案的检查再过一遍，不过也是这个代码。数据工具按现在的清单与 `dataTools` 重新判定，不合格 409 `surface.source_unusable`。 | 设计 §2.1 第 2、3、6 步，F5、F6、F7 |
+| D317 | **界限。** 单次取数（与取工具清单）10 秒、绑定 30 秒、整个请求 45 秒。每成员每分钟 20 次，在 API 进程里数：**N 个副本就是 N×20**。每成员同时在刷新的界面至多 2 个，在库里数（同一成员的占位用事务级咨询锁排队），跨副本成立。同一个界面的几次刷新只算一个界面，新的赢；它们的并发由下面进程内的一道约束。超过是 429。失败的尝试立刻不再算在途；进程死了，45 秒后自己过期。**另有进程内的一道：每成员同时至多 2 个刷新请求，不论是不是同一个界面**，第三个在认人之后、做别的之前就是 429，请求结束（不论怎么结束）就让出；它补上"同一个界面的几次刷新在库里只算一个"的空子：每个请求可以占 45 秒和一次上游调用。这一道按副本计，N 个副本是 N×2；库里的上限仍跨副本成立。 | 设计 §2.1，F10、F22 |
+| D318 | **存什么、存多久（迁移 0022，新表 `surface_refreshes`）。** 每个运行一行，覆盖写，主键是（租户，运行）——运行号只在租户内唯一。尝试号、在途期限、成员的值（列名 `member_set`）、快照、报告、时间。写回在一个事务里：先以 `FOR SHARE` 锁运行行，与删除、擦除的屏障排队，墓碑不可见，回 410 不写；再按尝试号更新，不是最新的回 409 `superseded` 不写。占位也先锁运行，所以净化之后不会再长出一行。业务数据在 HOST 里因此至多两份：原运行的快照事件与这一行，寿命都同会话；删除与擦除的净化删掉它，验证扫描整行（不在 `declared` 里，也没有 `keyColumns`）。强制行级安全；应用角色 SELECT、INSERT、UPDATE，擦除角色 SELECT、DELETE。**成员后来失去了数据的访问权：刷新会失败，存下的快照仍读得到**（同 D309-1）；`GET` 因此不看发布件，也不碰网关。**迁移的规矩：** 库到 22 之后，上一版的副本一重启就拒绝启动（`schema at version 22, binary needs 21`），退回上一版要恢复数据库。迁移 0021 的注释为"结束的运行不留封存列"的 CHECK 约束预留了编号 22；0022 被本批用了，那个约束取以后的编号（0021 不改）。 | 设计 §2.3，F11、F12、F13 |
+| D319 | **观测与契约。** 指标 `idp_host_surface_refresh_total{outcome}`：`ok`、`not_found`、`unavailable`、`set_invalid`、`rate_limited`、`credential`、`source_unusable`、`fetch_failed`、`superseded`、`gone`、`error`。每次一行操作日志：结果、固定的类别词、源名、运行号（`not_found` 不写运行号，那是调用方随便写的）。日志行不写成员与租户。**刷新不记审计**（设计原文说要记，2026-12-22 改定）：`audit_events` 是管理行为的问责记录，按 D107 在主体擦除之后仍留着名字；成员发起运行都不记，刷新比运行还轻，记了就等于让一个普通成员的名字与运行号活过他的擦除。取数这件事网关自己有记录：idp-mcp 对每次调用写一条 `invocations`，带委托令牌里的主体、工具与结果类别，参数只有摘要（核对过 `internal/gateway/mcp.go`、`federate.go`；它经缓冲异步写，缓冲满了会丢并计数），有保留期，擦除时主体换成标记。契约 `idp.telos.host` 1.21.0，只增不改：`SurfaceRefreshRequest`、`SurfaceView`、`SurfaceBound`、`SurfaceBoundSource`、`SurfaceInput`。idp-eii 的副本升到 4896d8b；它的 14 个 `member/` 例走刷新的路径，另核对取数的参数与来源。 | 设计 §2.1、§2.5 |
+
+**移除行（跑过：拿掉控制，指定的测试变红，再恢复）：**
+
+| 拿掉 | 变红 |
+| --- | --- |
+| 刷新时不写线程消息（改成写一条） | TestAfterARefreshTheNextTurnSendsTheModelWhatItWouldHaveSentWithoutIt |
+| 按 `p.Subject` 认人（改用 `ownerScope`） | TestOnlyTheRunsOwnerMayRefreshOrReadASurfaceAndEveryoneElseGetsTheSame404 |
+| 取数前的 `Check` | TestAValueTheMemberMayNotSetIsRefusedBeforeAnythingIsFetched |
+| "仍是当前发布件" | TestASurfaceIsRefreshedOnlyUnderTheAgentsCurrentReleaseAndAUsableDataTool |
+| 凭证不落库（改成封存进运行行） | TestARefreshIsFetchedAsTheMemberWhoAsksAndItsCredentialIsStoredNowhere |
+| 进程内的请求上限 | TestAThirdRefreshRequestOfOneMemberInProgressIsRefusedWhateverItsSurface |
+| 请求结束时让出名额 | TestARefreshThatEndsBadlyGivesItsPlaceBack |
+| 库里的在途上限 | TestAThirdSurfaceInFlightOfOneMemberIsRefused |
+| 写回时的尝试号 | TestAnEarlierRefreshThatFinishesLaterDoesNotReplaceTheNewerOne |
+| 写回前核对运行还在 | TestARefreshThatFinishesAfterTheConversationIsGoneWritesNothing |
+| 净化语句里的新表 | TestDeletionAndErasureRemoveTheRefreshedDataAndTheVerifierLooksForIt |

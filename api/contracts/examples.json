@@ -1,5 +1,5 @@
 {
-  "description": "idp.telos.host 1.20.0 的示例：每一个都是 idp-host 实际产出或原样接受的文档（AgentRelease 经 agent.Seal 密封，AgentRun 是 API 返回的运行记录，RunOptions 经 run.ParseOptions 解析后原样往返）。",
+  "description": "idp.telos.host 1.21.0 的示例：每一个都是 idp-host 实际产出或原样接受的文档（AgentRelease 经 agent.Seal 密封，AgentRun 是 API 返回的运行记录，RunOptions 经 run.ParseOptions 解析后原样往返）。",
   "generatedBy": "go test ./internal/run -run TestContract -update",
   "examples": [
     {
@@ -981,6 +981,117 @@
         "requestedBy": "eraser-1",
         "status": "pending",
         "updatedAt": "2026-12-02T09:00:00Z"
+      }
+    },
+    {
+      "definition": "SurfaceRefreshRequest",
+      "value": {}
+    },
+    {
+      "definition": "SurfaceRefreshRequest",
+      "value": {
+        "set": {
+          "/targetPct": 41
+        }
+      }
+    },
+    {
+      "definition": "SurfaceRefreshRequest",
+      "value": {
+        "set": {
+          "/targetPct": null
+        }
+      }
+    },
+    {
+      "definition": "SurfaceView",
+      "value": {
+        "asOf": "2026-12-22T09:30:00Z",
+        "bound": {
+          "inputs": [
+            {
+              "kind": "int",
+              "max": 50,
+              "min": 0,
+              "path": "/targetPct"
+            }
+          ],
+          "ms": 84,
+          "refresh": true,
+          "sources": [
+            {
+              "params": {
+                "lossOnly": "default",
+                "order": "default",
+                "target": "member"
+              },
+              "rows": 1,
+              "source": "shipment_profit"
+            }
+          ]
+        },
+        "snapshot": {
+          "activityType": "a2ui-surface",
+          "content": {
+            "a2ui_operations": [
+              {
+                "createSurface": {
+                  "catalogId": "https://idp.xyz/eii/catalogs/profit-lab/v2",
+                  "surfaceId": "eii_0123456789abcdef0123456789abcdef"
+                },
+                "version": "1.0"
+              },
+              {
+                "updateDataModel": {
+                  "path": "/",
+                  "surfaceId": "eii_0123456789abcdef0123456789abcdef",
+                  "value": {
+                    "gapCents": 2411017,
+                    "targetPct": 41
+                  }
+                },
+                "version": "1.0"
+              },
+              {
+                "updateComponents": {
+                  "components": [
+                    {
+                      "children": [
+                        "target",
+                        "gap"
+                      ],
+                      "component": "Column",
+                      "id": "root"
+                    },
+                    {
+                      "component": "MarginSlider",
+                      "id": "target",
+                      "label": "目标毛利率",
+                      "value": {
+                        "@path": "/targetPct"
+                      }
+                    },
+                    {
+                      "component": "MoneyMetric",
+                      "id": "gap",
+                      "label": "差额",
+                      "value": {
+                        "@path": "/gapCents"
+                      }
+                    }
+                  ],
+                  "surfaceId": "eii_0123456789abcdef0123456789abcdef"
+                },
+                "version": "1.0"
+              }
+            ],
+            "currency": "CNY",
+            "minorDigits": 2
+          },
+          "messageId": "eii_0123456789abcdef0123456789abcdef",
+          "replace": true,
+          "type": "ACTIVITY_SNAPSHOT"
+        }
       }
     },
     {

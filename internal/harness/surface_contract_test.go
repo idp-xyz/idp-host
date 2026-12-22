@@ -5,13 +5,15 @@ package harness
 //
 // A case with Requests is run as a whole run of the harness (the HOST's schema, check, processor and events). The surface id of a run is the HOST's
 // (tenant and run), so it is mapped to the case's before the comparison. A case without Requests is a graph under EII's static schema, which the
-// HOST never asks a model for: it is run through the HOST's fetcher and encoder with a renderer that takes no data requests.
+// HOST never asks a model for: it is run through the HOST's fetcher and encoder with a renderer that takes no data requests. A "member/" case carries
+// values the member set, which no run has: it goes the way of a refresh (SurfaceRefresher), and its origins are read from the report.
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +30,7 @@ import (
 
 func TestTheHostsSurfacePathKeepsEIIsContract(t *testing.T) {
 	t.Log(contract.Summary())
+	members := 0
 	contract.Run(t, func(ctx context.Context, c contract.Case) ([]byte, error) {
 		rows := c.Data["shipment_profit"]
 		tool := fakemcp.ShipmentProfit(surfaceTool, nil)
@@ -60,7 +63,10 @@ func TestTheHostsSurfacePathKeepsEIIsContract(t *testing.T) {
 		}
 		var event []byte
 		var err error
-		if c.Requests {
+		if c.Class == "member" {
+			members++
+			event, err = memberSurface(ctx, t, e.h, compiled, c)
+		} else if c.Requests {
 			m := e.run(d, nil)
 			if m.status != run.StatusCompleted {
 				err = errors.New(m.failCode)
@@ -79,6 +85,37 @@ func TestTheHostsSurfacePathKeepsEIIsContract(t *testing.T) {
 		assertFetches(t, c, fx)
 		return event, err
 	})
+	if members != 14 {
+		t.Errorf("%d member cases went through the refresh", members)
+	}
+}
+
+// memberSurface is the HOST's path of a refresh: the stored graph is opened under its release, the member's values are checked, then it is rendered.
+func memberSurface(ctx context.Context, t *testing.T, h *Harness, d agent.Definition, c contract.Case) ([]byte, error) {
+	s, err := (&SurfaceRefresher{Gateways: h.Gateways}).OpenSurface(&agent.Document{Definition: d}, string(c.ModelOutput))
+	if err != nil {
+		t.Errorf("the graph of a member case does not open: %v", err)
+		return nil, err
+	}
+	if bad := s.CheckSet(c.Request.Set); bad != nil {
+		if bad["stage"] != c.Stage || bad["kind"] != "bad_parameter" {
+			t.Errorf("refused with %v, the case says %s", bad, c.Stage)
+		}
+		return nil, errors.New("refused")
+	}
+	out, err := s.Render(ctx, "t", "run_1", c.Request.Set, "")
+	if err != nil {
+		return nil, err
+	}
+	got := map[string]map[string]string{}
+	for _, src := range out.Bound.Sources {
+		got[src.Source] = src.Params
+	}
+	if !reflect.DeepEqual(got, c.Origins) {
+		t.Errorf("origins %v, want %v", got, c.Origins)
+	}
+	raw, err := json.Marshal(out.Snapshot)
+	return []byte(strings.ReplaceAll(string(raw), expectedSurfaceID("t", "run_1"), "eii_"+c.RunID)), err
 }
 
 // staticSurface is the HOST's path for a graph without data requests: parse, the check of the strings, then the HOST's fetcher and encoder.

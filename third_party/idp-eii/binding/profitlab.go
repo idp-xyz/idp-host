@@ -8,7 +8,8 @@ const ProfitLabSource = "shipment_profit"
 // currency, a margin target). It is the reference fixture of the contract tests, and what the lab's FIN adapter and
 // HOST's first slice bind with until the fin-loss catalog (ADR-0001 D8) exists.
 //
-// The source's parameters (the model may set all but legalEntity, ADR-0001 D5; the session wins over the model):
+// The source's parameters (the model may set all but legalEntity, ADR-0001 D5; the member may set target, by the path
+// /targetPct, D31; HOST's pinned values win over the member's, the member's over the model's):
 //
 //	target       int 0..50, default 22: the margin target in whole percent
 //	limit        int 1..200, optional: show only this many rows, after the order (the totals are those of the rows shown)
@@ -50,5 +51,6 @@ func ProfitLab(currency string) Spec {
 			}},
 		},
 		Equations: []Equation{{Result: "/profitCents", Plus: "/revenueCents", Minus: "/costCents"}},
+		Inputs:    map[string]string{"/targetPct": "target"},
 	}
 }

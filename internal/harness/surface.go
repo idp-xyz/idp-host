@@ -91,21 +91,30 @@ func (t *turn) prepareSurface(decl *agent.Surface) error {
 	if err != nil {
 		return err
 	}
-	sources := make([]string, 0, len(decl.Sources))
-	for s := range decl.Sources {
-		sources = append(sources, s)
+	usable, bad := usableDataTools(gw, t.def.Confirmation, decl, tools)
+	if bad != nil {
+		h.Log.Warn("a data source of a surface cannot be used", "run", t.claim.RunID, "gateway", name, "source", bad.source, "tool", bad.tool, "class", bad.class)
+		return h.fail(t.ctx, t.claim, run.FailSurfaceSource, surfaceSourceMessage)
 	}
-	sort.Strings(sources)
-	for _, source := range sources {
-		tool := decl.Sources[source].Tool
-		schema, why := usableDataTool(gw, t.def.Confirmation, tool, tools)
-		if why != "" {
-			h.Log.Warn("a data source of a surface cannot be used", "run", t.claim.RunID, "gateway", name, "source", source, "tool", tool, "class", why)
-			return h.fail(t.ctx, t.claim, run.FailSurfaceSource, surfaceSourceMessage)
-		}
-		t.surface.tools[source] = dataTool{name: tool, schema: schema}
-	}
+	t.surface.tools = usable
 	return nil
+}
+
+// unusable says which source of a surface has no usable data tool, and why (a fixed word).
+type unusable struct{ source, tool, class string }
+
+// usableDataTools holds the tool of every source of the declaration to usableDataTool.
+func usableDataTools(gw *Gateway, confirm agent.ConfirmationPolicy, decl *agent.Surface, listed []mcpclient.Tool) (map[string]dataTool, *unusable) {
+	out := map[string]dataTool{}
+	for _, source := range sourceNames(decl) {
+		tool := decl.Sources[source].Tool
+		schema, why := usableDataTool(gw, confirm, tool, listed)
+		if why != "" {
+			return nil, &unusable{source, tool, why}
+		}
+		out[source] = dataTool{name: tool, schema: schema}
+	}
+	return out, nil
 }
 
 // usableDataTool is the whole predicate of a data tool (D300), on the gateway's own listing: it does not reuse the checks of the tools a model is
@@ -209,6 +218,11 @@ func checkSurface(decl *agent.Surface, doc *structout.Document) map[string]any {
 	if err == nil {
 		return nil
 	}
+	return surfaceRefusal(err)
+}
+
+// surfaceRefusal is what may be said of a refusal of EII's checks: the fixed stage and the binding's kind.
+func surfaceRefusal(err error) map[string]any {
 	out := map[string]any{"stage": eiisurface.StageGraph}
 	var se *eiisurface.Error
 	if errors.As(err, &se) {
@@ -258,14 +272,22 @@ func (p surfaceProcessor) Process(ctx context.Context, in ProcessInput) ([]agui.
 	bound, cancel := context.WithTimeout(ctx, durationOr(t.h.SurfaceBindTimeout, surfaceBindTimeout))
 	defer cancel()
 	start := t.h.Now()
-	event, report, err := renderSurface(bound, r, s.runID, in.Output, binding.Request{Params: s.decl.SessionParams()})
+	req := binding.Request{Params: s.decl.SessionParams()}
+	event, report, err := renderSurface(bound, r, s.runID, in.Output, req)
 	if err != nil {
 		if t.callCtx.Err() != nil {
 			return nil, errInterrupted
 		}
 		return nil, t.surfaceError(err)
 	}
-	return []agui.Event{event, surfaceBound(report, t.h.Now().Sub(start))}, nil
+	took := t.h.Now().Sub(start)
+	var inputs []binding.Input
+	if t.rc.Run.SurfaceRefreshable() {
+		if inputs, err = r.Inputs(in.Output, req); err != nil { // Render has made the same checks
+			return nil, t.surfaceFailed("", "inputs")
+		}
+	}
+	return []agui.Event{event, agui.Custom(agui.CustomSurfaceBound, surfaceBound(report, inputs, took))}, nil
 }
 
 func durationOr(d, otherwise time.Duration) time.Duration {
@@ -326,17 +348,24 @@ func renderSurface(ctx context.Context, r *eiisurface.Renderer, runID string, ou
 }
 
 // surfaceBound is idp.host/surface.bound, built field by field (D307): the Report holds parameter values (the session's legal entity, the model's
-// job id) and request ids the model chose, so it is never marshalled whole.
-func surfaceBound(report binding.Report, took time.Duration) agui.Event {
-	sources := []map[string]any{}
+// job id) and request ids the model chose, so it is never marshalled whole. inputs are the declarations of what the member may set (path, kind, range)
+// and never a value (D314); nil is a surface that this HOST does not refresh, whose report has neither inputs nor refresh.
+func surfaceBound(report binding.Report, inputs []binding.Input, took time.Duration) run.SurfaceBound {
+	out := run.SurfaceBound{Sources: []run.SurfaceBoundSource{}, Ms: took.Milliseconds()}
 	for _, s := range report.Sources {
 		params := map[string]string{}
 		for name, origin := range s.Origins {
 			params[name] = origin
 		}
-		sources = append(sources, map[string]any{"source": s.Name, "params": params, "rows": s.Rows})
+		out.Sources = append(out.Sources, run.SurfaceBoundSource{Source: s.Name, Params: params, Rows: s.Rows})
 	}
-	return agui.Custom(agui.CustomSurfaceBound, map[string]any{"sources": sources, "ms": took.Milliseconds()})
+	if inputs != nil {
+		out.Refresh, out.Inputs = true, []run.SurfaceInput{}
+		for _, in := range inputs {
+			out.Inputs = append(out.Inputs, run.SurfaceInput{Path: in.Path, Kind: in.Kind, Min: in.Min, Max: in.Max, Enum: in.Enum})
+		}
+	}
+	return out
 }
 
 // surfaceFailed writes the operator's line (the source and a fixed word for what happened, never a value or an upstream's text) and returns the
@@ -355,7 +384,12 @@ func (t *turn) surfaceError(err error) error {
 	if errors.Is(err, run.ErrFenced) {
 		return run.ErrFenced
 	}
-	source, class := "", "encode"
+	return t.surfaceFailed(surfaceClass(err))
+}
+
+// surfaceClass is the operator's account of a Render that failed: the source, when there is one, and a fixed word.
+func surfaceClass(err error) (source, class string) {
+	class = "encode"
 	var be *binding.Error
 	var fe *fetchError
 	switch {
@@ -367,7 +401,7 @@ func (t *turn) surfaceError(err error) error {
 			class = fe.class
 		}
 	}
-	return t.surfaceFailed(source, class)
+	return source, class
 }
 
 // fetchError carries a fixed word only: nothing of the upstream's answer travels in an error.
@@ -375,16 +409,35 @@ type fetchError struct{ class string }
 
 func (e *fetchError) Error() string { return "data tool: " + e.class }
 
-// surfaceFetcher is the binder's Fetcher over the gateway (D303): the run's own delegated credential, the parameters the binder checked and nothing
+// surfaceCaller is whoever a surface's data is fetched for: a turn of a run, or a member's refresh (D313). It has the verified data tools and the
+// credential; everything else of a fetch is the same for both.
+type surfaceCaller interface {
+	dataToolOf(source string) (dataTool, bool)
+	dataGateway() *Gateway
+	fetchTimeout() time.Duration
+	gatewayBearer() (string, error)
+	refusedBearer(refused string) (string, error) // the bearer to try once more after a 401, or the failure
+}
+
+func (t *turn) dataToolOf(source string) (dataTool, bool) {
+	tool, ok := t.surface.tools[source]
+	return tool, ok
+}
+func (t *turn) dataGateway() *Gateway { return t.gateway }
+func (t *turn) fetchTimeout() time.Duration {
+	return durationOr(t.h.SurfaceFetchTimeout, surfaceFetchTimeout)
+}
+
+// surfaceFetcher is the binder's Fetcher over the gateway (D303): the caller's own delegated credential, the parameters the binder checked and nothing
 // else, the structuredContent only, valid against the schema the gateway listed.
 type surfaceFetcher struct {
-	t *turn
+	t surfaceCaller
 	n int
 }
 
 func (f *surfaceFetcher) Fetch(ctx context.Context, source string, params map[string]any) ([]binding.Row, error) {
-	t := f.t
-	tool, ok := t.surface.tools[source]
+	t, gw := f.t, f.t.dataGateway()
+	tool, ok := t.dataToolOf(source)
 	if f.n++; !ok || f.n > binding.MaxDataRequests {
 		return nil, &fetchError{"not_verified"}
 	}
@@ -396,10 +449,10 @@ func (f *surfaceFetcher) Fetch(ctx context.Context, source string, params map[st
 	if err != nil {
 		return nil, err
 	}
-	cctx, cancel := context.WithTimeout(ctx, durationOr(t.h.SurfaceFetchTimeout, surfaceFetchTimeout))
+	cctx, cancel := context.WithTimeout(ctx, t.fetchTimeout())
 	defer cancel()
 	call := func(b string) (*mcpclient.CallResult, error) {
-		return t.gateway.Client.CallToolWithin(cctx, t.gateway.Endpoint, b, tool.name, args, surfaceResponseBytes)
+		return gw.Client.CallToolWithin(cctx, gw.Endpoint, b, tool.name, args, surfaceResponseBytes)
 	}
 	res, err := call(bearer)
 	if mcpclient.Unauthorized(err) { // D38: renewed once

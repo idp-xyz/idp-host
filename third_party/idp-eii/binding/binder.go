@@ -43,6 +43,10 @@ func New(spec Spec, f Fetcher) (*Binder, error) {
 	for k, v := range spec.Alternatives {
 		b.spec.Alternatives[k] = append([]Binding(nil), v...)
 	}
+	b.spec.Inputs = map[string]string{}
+	for k, v := range spec.Inputs {
+		b.spec.Inputs[k] = v
+	}
 	schema, err := catalog.SchemaFor(b.spec.DataSpec())
 	if err != nil {
 		return nil, failf(ErrInvalidSpec, "", "", "", "no schema for the spec: %v", err)
@@ -61,12 +65,21 @@ func (b *Binder) SnapshotCurrency() string {
 	return b.spec.Currency
 }
 
-// Request carries what HOST knows besides the graph: the session's parameters and the model's data requests.
+// Request carries what HOST knows besides the graph: the values it pins, the member's values and the model's data
+// requests.
 type Request struct {
-	// Params are the parameters by source name, from HOST's session and the user's action, never from the model. They may
-	// set every declared parameter, including the session-only ones. A source of the graph without an entry gets the
-	// model's values, then the defaults.
+	// Params are the values HOST pins, by source name: the release's session values, for example the legal entity. They
+	// never come from the model or the member, nobody else can override them, and they may set every declared parameter,
+	// including the session-only ones. A parameter without an entry gets the member's value, then the model's, then the
+	// default.
 	Params map[string]map[string]any
+	// Set are the values the member set with controls of the surface, by data-model path (a key of Spec.Inputs), for
+	// example {"/targetPct": 30}. A value applies to the source the path is read from in this graph. The Go types accepted
+	// are, for an integer: int, int64, a float64 with an integral value, and a json.Number written as an integer (not
+	// "30.0" or "3e1"); for a boolean: bool; for an enumeration: string. A nil value means "not set" and is ignored,
+	// whatever its path. Everything else that does not fit is refused with ErrBadParameter before any fetch: a path that
+	// is not an input or that the graph does not show, a parameter that Params pins, a value outside the declaration.
+	Set map[string]any
 	// Model are the data requests of the model, as validate.ParseGraphWith returned them (nil when the model was not
 	// given the Spec's schema). Bind checks every one against the Spec before any fetch.
 	Model []DataRequest
@@ -74,9 +87,10 @@ type Request struct {
 
 // Where a parameter's value came from (SourceReport.Origins).
 const (
-	OriginSession = "session"
-	OriginModel   = "model"
-	OriginDefault = "default"
+	OriginSession = "session" // pinned by HOST (Request.Params)
+	OriginMember  = "member"  // set by the member (Request.Set)
+	OriginModel   = "model"   // the model's data request
+	OriginDefault = "default" // the Spec's default
 )
 
 // Result is what a Bind produced. DataModel goes to agui.SurfaceSnapshot (updateDataModel) and nowhere else: see the
@@ -86,7 +100,7 @@ type Result struct {
 	Report    Report
 }
 
-// Report says what was bound, with no data value in it.
+// Report says what was bound, with no data value and no value of the member in it.
 type Report struct {
 	Requests []RequestReport // the model's data requests, in the order given
 	Sources  []SourceReport  // fetched sources, by name
@@ -97,8 +111,8 @@ type Report struct {
 // SourceReport is one Fetcher call.
 type SourceReport struct {
 	Name    string
-	Params  map[string]any    // the checked parameters, defaults applied
-	Origins map[string]string // for each of Params: OriginSession, OriginModel or OriginDefault
+	Params  map[string]any    // the checked parameters, defaults applied, without those the member set
+	Origins map[string]string // for each parameter passed: OriginSession, OriginMember, OriginModel or OriginDefault
 	Request string            // the id of the model's request that picked this source, or ""
 	Rows    int               // rows the source returned
 }
@@ -121,7 +135,7 @@ type PathReport struct {
 }
 
 // Check does every check of Bind that does not depend on fetched data, and fetches nothing: the graph's declarations
-// against the Spec, the model's data requests, the parameters of every source Bind would fetch (required ones present;
+// against the Spec, the model's data requests, the member's values, the parameters of every source Bind would fetch (required ones present;
 // type, range, enum, pattern; session-only; precedence) and that the source of an equation's result serves its operands.
 // Bind starts with the same code, so Check fails exactly when Bind would fail without calling the Fetcher, with the same
 // kind of *Error; after a Check that passed, Bind can only fail for reasons that come from the data (the fetch, a
@@ -179,8 +193,12 @@ func (b *Binder) prepare(nodes []a2ui.Object, req Request) (*plan, error) {
 	}
 	sort.Strings(pl.order)
 	pl.names = sortedKeys(bySource)
+	member, err := b.checkSet(req, pl.chosen)
+	if err != nil {
+		return nil, err
+	}
 	for _, name := range pl.names {
-		params, origins, err := mergeParams(name, b.spec.Sources[name], picked.bySource[name].Params, req.Params[name])
+		params, origins, err := mergeParams(name, b.spec.Sources[name], picked.bySource[name].Params, member[name], req.Params[name])
 		if err != nil {
 			return nil, err
 		}
@@ -209,9 +227,10 @@ func (b *Binder) prepare(nodes []a2ui.Object, req Request) (*plan, error) {
 // Everything that needs no data is checked first, before any fetch (see Check); a bad data request refuses the whole
 // graph (see checkRequests). A request picks the source of the paths it binds and sets parameters of that source.
 //
-// Precedence of a parameter's value, for each source: the session (req.Params) wins over the model's request, which
-// wins over the Spec's default. A session-only parameter can only come from the session or the default; a model that
-// names one is refused rather than ignored. The origin of each value is in Report.Sources[].Origins.
+// Precedence of a parameter's value, for each source: what HOST pins (req.Params) wins over what the member set
+// (req.Set), which wins over the model's request, which wins over the Spec's default. A member's value for a pinned
+// parameter is refused rather than ignored, and so is a model's for a session-only one, which can only be pinned or
+// default. The origin of each value is in Report.Sources[].Origins.
 func (b *Binder) Bind(ctx context.Context, nodes []a2ui.Object, req Request) (*Result, error) {
 	pl, err := b.prepare(nodes, req)
 	if err != nil {
@@ -239,7 +258,7 @@ func (b *Binder) Bind(ctx context.Context, nodes []a2ui.Object, req Request) (*R
 			return nil, failf(ErrBadValue, name, "", "", "an object source must return exactly one row")
 		}
 		rows[name] = got
-		res.Report.Sources = append(res.Report.Sources, SourceReport{Name: name, Params: params, Origins: origins, Request: picked.bySource[name].ID, Rows: len(got)})
+		res.Report.Sources = append(res.Report.Sources, SourceReport{Name: name, Params: reportParams(params, origins), Origins: origins, Request: picked.bySource[name].ID, Rows: len(got)})
 	}
 	for _, p := range order {
 		bd := chosen[p]
@@ -325,6 +344,17 @@ func declared(nodes []a2ui.Object) (map[string]bool, error) {
 		}
 	}
 	return out, nil
+}
+
+// reportParams is params without the values the member set: a Report names them in Origins only.
+func reportParams(params map[string]any, origins map[string]string) map[string]any {
+	out := cloneParams(params)
+	for name, origin := range origins {
+		if origin == OriginMember {
+			delete(out, name)
+		}
+	}
+	return out
 }
 
 func cloneParams(p map[string]any) map[string]any {
@@ -696,9 +726,9 @@ func (b *Binder) checkRequests(reqs []DataRequest, shown map[string]bool) (picks
 	return out, nil
 }
 
-// mergeParams applies the precedence rule: session over model over default. It returns the canonical parameters and
-// where each value came from. A null (nil) value of the model means "not set".
-func mergeParams(source string, src Source, model, session map[string]any) (map[string]any, map[string]string, error) {
+// mergeParams applies the precedence rule: pinned over member over model over default. It returns the canonical
+// parameters and where each value came from. A null (nil) value of the model means "not set"; member is from checkSet.
+func mergeParams(source string, src Source, model, member, pinned map[string]any) (map[string]any, map[string]string, error) {
 	merged := map[string]any{}
 	origins := map[string]string{}
 	for name, v := range model {
@@ -706,7 +736,10 @@ func mergeParams(source string, src Source, model, session map[string]any) (map[
 			merged[name], origins[name] = v, OriginModel
 		}
 	}
-	for name, v := range session {
+	for name, v := range member {
+		merged[name], origins[name] = v, OriginMember
+	}
+	for name, v := range pinned {
 		merged[name], origins[name] = v, OriginSession
 	}
 	params, err := checkParams(source, src, merged)

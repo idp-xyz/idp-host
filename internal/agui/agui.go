@@ -411,8 +411,9 @@ const (
 	// schema | budget | graph | bind), instanceLocation?, keywordLocation?, kind?}. Locations and fixed words only; never the model's text or a value of it.
 	// graph and bind are the checks of a surface answer (D302); kind is the binder's kind of failure.
 	CustomOutputInvalid = "idp.host/output.invalid"
-	// CustomSurfaceBound (D307): a surface was bound: {sources: [{source, params: {name: session | model | default}, rows}], ms}. Names and counts,
-	// never a value.
+	// CustomSurfaceBound (D307): a surface was bound: {sources: [{source, params: {name: session | member | model | default}, rows}], ms, inputs?: [{path, kind,
+	// min?, max?, enum?}], refresh?: true}. Names, counts and declarations, never a value. refresh and inputs (what the member may set, D314) are there
+	// when the surface can be refreshed at POST /v1/runs/{id}/surface/refresh; member is said by a refresh only.
 	CustomSurfaceBound = "idp.host/surface.bound"
 	// CustomSurfaceChecked (D305): an evaluation run's answer passed the checks of a surface and nothing was fetched: {catalog, spec, sources: []}.
 	CustomSurfaceChecked = "idp.host/surface.checked"

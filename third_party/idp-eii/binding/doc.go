@@ -11,7 +11,7 @@
 // returned to the model, a log line that is fed back to a model, or an error message shown to one.
 //
 // To make that easy to keep, three things are true of this package:
-//   - Result.Report holds names, counts and checked parameters, never a data value;
+//   - Result.Report holds names, counts and checked parameters, never a data value, and no value the member set;
 //   - an Error's text holds source, path and field names, never a value, and does not repeat the text of the Fetcher's
 //     error (that text may carry data); Unwrap gives the cause to the operator's log;
 //   - nothing in the package keeps fetched data after Bind returns.
@@ -39,21 +39,30 @@
 // # Check before Bind
 //
 // Binder.Check runs everything of Bind that needs no data and calls no Fetcher: the declarations, the data requests,
-// the parameters of every source that would be fetched and the source of each equation's operands. Bind starts with
+// the member's values, the parameters of every source that would be fetched and the source of each equation's operands. Bind starts with
 // the same code. HOST can so tell a wrong answer of the model (Check fails) from a failure of the data (Bind fails
 // after a Check that passed) before it fetches anything.
 //
 // # Parameters and who wins
 //
 // Each parameter of a source is checked against its declaration: known name, type, range, enum or pattern, length. A
-// parameter that is not declared is an error. Values come from three places, and the precedence is
+// parameter that is not declared is an error. Values come from four places, and the precedence is
 //
-//	session (Request.Params)  >  the model's data request  >  the Spec's default
+//	pinned by HOST (Request.Params)  >  the member (Request.Set)  >  the model's data request  >  the Spec's default
 //
-// The session is HOST's own knowledge and the user's explicit action (a slider, the tenant's legal entity); the model's
-// choice never overrides it. A parameter marked SessionOnly (scope: the legal entity) cannot be set by the model at all:
-// it is not in the model's schema, and a request that names it is refused. Report.Sources[].Origins says where each
-// value came from.
+// Pinned values are HOST's own: the release's session values, such as the legal entity. A parameter marked SessionOnly
+// cannot be set by anybody else: it is not in the model's schema, a request that names it is refused, and it cannot be
+// an input.
+//
+// The member's values come from controls of the surface (the margin target slider), when HOST fetches the data again
+// without a model. The member says "this path has this value" and names no source and no parameter; Spec.Inputs maps the
+// path to a parameter. Only a bounded integer, a boolean or an enumeration can be an input, so that such a value cannot
+// carry data, and its kind and range must be those the catalog type of the path can show (today: an integer within the
+// range of targetBinding), so that a wrong Spec fails in New and not after a fetch. A value for a pinned parameter, for a path that is not an input or for one the graph does not show is
+// refused, not ignored. It applies to the source its path is read from, and to no other source of the graph.
+// Binder.Inputs lists what the member may set for a graph.
+//
+// Report.Sources[].Origins says where each value came from; a value of the member is not in the Report.
 //
 // # What the Binder checks
 //

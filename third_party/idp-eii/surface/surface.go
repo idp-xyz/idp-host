@@ -70,6 +70,21 @@ func (r *Renderer) Check(modelOutput []byte, req binding.Request) error {
 	return nil
 }
 
+// Inputs lists what the member may set on the surface of modelOutput under req (binding.Binder.Inputs): paths, kinds and
+// ranges, never a value. It makes the checks of Check, with the same refusals, and fetches nothing, so a caller that
+// needs the list does not have to call Check as well.
+func (r *Renderer) Inputs(modelOutput []byte, req binding.Request) ([]binding.Input, error) {
+	nodes, req, err := r.parse(modelOutput, req)
+	if err != nil {
+		return nil, err
+	}
+	inputs, err := r.Binder.Inputs(nodes, req)
+	if err != nil {
+		return nil, &Error{StageBind, err}
+	}
+	return inputs, nil
+}
+
 // parse is the part of Render and Check before the binder. On success r.Binder is not nil.
 func (r *Renderer) parse(modelOutput []byte, req binding.Request) ([]a2ui.Object, binding.Request, error) {
 	var nodes []a2ui.Object
@@ -94,8 +109,8 @@ func (r *Renderer) parse(modelOutput []byte, req binding.Request) ([]a2ui.Object
 	return nodes, req, nil
 }
 
-// Render turns a model's structured output into the ACTIVITY_SNAPSHOT of run runID. req holds the session's parameters
-// (req.Params); req.Model is always overwritten by what the model's own output asked for. On any refusal it returns an
+// Render turns a model's structured output into the ACTIVITY_SNAPSHOT of run runID. req holds the values HOST pins
+// (req.Params) and those the member set (req.Set), both passed on as they are; req.Model is always overwritten by what the model's own output asked for. On any refusal it returns an
 // *Error and no event; the caller then sends agui.DeleteSnapshot if it has already sent a snapshot, and ends the run
 // with its own error event.
 func (r *Renderer) Render(ctx context.Context, runID string, modelOutput []byte, req binding.Request) (*Rendered, error) {

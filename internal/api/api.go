@@ -90,10 +90,18 @@ type API struct {
 	StreamKeepAlive time.Duration
 	// CatalogueTimeout bounds each tools/list a run's creation makes (D51); default 8 s.
 	CatalogueTimeout time.Duration
+	// Surfaces renders a stored surface again for the member who owns it (D313); nil: this host refreshes none. The harness implements it.
+	Surfaces run.SurfaceRefresher
+	// SurfaceRefreshTimeout bounds one refresh as a whole (default 45 s, D317). Only tests set it.
+	SurfaceRefreshTimeout time.Duration
 
 	actorMu    chan struct{}
 	actorToken *credential.Token
 	quota      *observability.CounterVec
+
+	surfaceRefreshes *observability.CounterVec
+	refreshRate      minuteRate
+	refreshing       inProgress
 }
 
 func quotaKind(message string) string {
@@ -205,6 +213,7 @@ func (a *API) Handler() http.Handler {
 	}
 	if a.Metrics != nil {
 		a.quota = a.Metrics.Counter("idp_host_quota_rejections_total", "Run requests refused by tenant governance, by kind.", "kind")
+		a.surfaceRefreshes = a.Metrics.Counter("idp_host_surface_refresh_total", "Refreshes of a surface's data (D319), by outcome.", "outcome")
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
@@ -605,6 +614,8 @@ func (a *API) Handler() http.Handler {
 		}
 		transport.WriteJSON(w, 200, map[string]any{"events": out})
 	}))
+	mux.Handle("POST /v1/runs/{id}/surface/refresh", a.role(user, a.refreshSurface))
+	mux.Handle("GET /v1/runs/{id}/surface", a.role(user, a.readSurface))
 	mux.Handle("POST /ag-ui/agents/{ref}", a.authOnly(func(w http.ResponseWriter, r *http.Request, p authorization.Principal) {
 		if !p.Has(user) && !p.Has(admin) {
 			transport.WriteProblem(w, transport.Fail(http.StatusForbidden, "FORBIDDEN", "role "+user+" required"))

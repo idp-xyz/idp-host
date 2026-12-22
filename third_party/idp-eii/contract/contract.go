@@ -9,6 +9,10 @@
 // A case with Requests set is a model output under binding.SchemaFor(Spec): it may choose a source of the Spec and set the
 // parameters declared for it (ADR-0001 D5, D25), and the case says which parameters the Fetcher must receive (Fetch).
 //
+// A "member/..." case carries values the member set on the surface (Request.Set, by data-model path; ADR-0001 D31): HOST
+// passes them on to the binder, which puts them over the model's and refuses the ones the member may not set. Origins
+// says where each parameter must come from.
+//
 // HOST writes one function, Impl, that runs its own path (its handler for the structured output, its fetcher over a
 // mock of the MCP tool, its encoder) and calls Run in a test:
 //
@@ -40,8 +44,8 @@ var goldenJSON []byte
 
 // Case is one input of the contract and what must come out.
 type Case struct {
-	Name  string // "vector/V01", "binding/..."
-	Class string // the class of the shared vector, or "binding"
+	Name  string // "vector/V01", "binding/...", "request/...", "member/..."
+	Class string // the class of the shared vector, or "binding", "request", "member"
 	// ModelOutput is what the model returned: JSON that should match catalog.ComponentGraphSchema, or, when Requests is
 	// true, binding.SchemaFor(Spec).
 	ModelOutput []byte
@@ -49,12 +53,15 @@ type Case struct {
 	// with that schema and Request.Model comes from the output (surface.Renderer{Requests: true}). False: the static
 	// schema, where an output with dataRequests must be refused.
 	Requests bool
-	// Fetch, when not nil, is what the Fetcher must be called with, by source name: the checked parameters (session over
-	// model over default). An empty map means no fetch at all (a refused request is refused before any fetch). The
+	// Fetch, when not nil, is what the Fetcher must be called with, by source name: the checked parameters (pinned by
+	// HOST over member over model over default). An empty map means no fetch at all (a refused request is refused before any fetch). The
 	// contract's own test checks it on the reference path; a HOST test double should assert the same.
 	Fetch map[string]map[string]any
-	RunID string
-	Spec  binding.Spec
+	// Origins, when not nil, is the origin of every parameter in Fetch, by source name (binding.SourceReport.Origins). The
+	// contract's own test checks it on the reference path; a HOST that reports origins should assert the same.
+	Origins map[string]map[string]string
+	RunID   string
+	Spec    binding.Spec
 	// Data is what each source returns for this case.
 	Data    map[string][]binding.Row
 	Request binding.Request
@@ -69,16 +76,18 @@ type Case struct {
 type Impl func(ctx context.Context, c Case) (event []byte, err error)
 
 type goldenCase struct {
-	Name        string                    `json:"name"`
-	Class       string                    `json:"class"`
-	RunID       string                    `json:"runId"`
-	ModelOutput json.RawMessage           `json:"modelOutput"`
-	Requests    bool                      `json:"requests,omitempty"`
-	Params      map[string]map[string]any `json:"params,omitempty"`
-	Fetch       json.RawMessage           `json:"fetch,omitempty"` // {} is "no fetch"
-	Data        map[string][]binding.Row  `json:"data,omitempty"`
-	Event       json.RawMessage           `json:"event"`
-	Stage       string                    `json:"stage,omitempty"`
+	Name        string                       `json:"name"`
+	Class       string                       `json:"class"`
+	RunID       string                       `json:"runId"`
+	ModelOutput json.RawMessage              `json:"modelOutput"`
+	Requests    bool                         `json:"requests,omitempty"`
+	Params      map[string]map[string]any    `json:"params,omitempty"`
+	Set         map[string]any               `json:"set,omitempty"`
+	Fetch       json.RawMessage              `json:"fetch,omitempty"` // {} is "no fetch"
+	Origins     map[string]map[string]string `json:"origins,omitempty"`
+	Data        map[string][]binding.Row     `json:"data,omitempty"`
+	Event       json.RawMessage              `json:"event"`
+	Stage       string                       `json:"stage,omitempty"`
 }
 
 type goldenFile struct {
@@ -113,7 +122,7 @@ func Cases() []Case {
 		if data == nil {
 			data = StandardData()
 		}
-		k := Case{Name: c.Name, Class: c.Class, ModelOutput: []byte(c.ModelOutput), RunID: c.RunID, Requests: c.Requests, Spec: binding.ProfitLab("USD"), Data: data, Request: binding.Request{Params: c.Params}, Stage: c.Stage}
+		k := Case{Name: c.Name, Class: c.Class, ModelOutput: []byte(c.ModelOutput), RunID: c.RunID, Requests: c.Requests, Spec: binding.ProfitLab("USD"), Data: data, Request: binding.Request{Params: c.Params, Set: c.Set}, Origins: c.Origins, Stage: c.Stage}
 		if len(c.Fetch) > 0 {
 			k.Fetch = map[string]map[string]any{}
 			decode(c.Fetch, &k.Fetch)

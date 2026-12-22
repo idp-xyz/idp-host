@@ -65,7 +65,15 @@ type Spec struct {
 	// Equations are checked over scalar money paths on the source's own fields whenever the result path is bound, even if
 	// the graph does not show the operands (result = plus - minus). The three paths must come from one source.
 	Equations []Equation
-	Limits    Limits
+	// Inputs maps a data-model path to the parameter the member sets by editing the control bound to that path: the value
+	// arrives in Request.Set under the path, so a client never names a source or a parameter (ADR-0001 D31). The path must
+	// be bound by the Spec and be of a type a control of the catalog edits (targetBinding). The parameter must be declared,
+	// identically, on every source that can serve the path, because the model picks the source; it must not be
+	// SessionOnly, and it must be an integer with both Min and Max, a boolean, or a string with an Enum, so that a
+	// member's value cannot carry an identifier or a data value. Its kind and range must be those the catalog type of the
+	// path can show: for targetBinding, the only such type today, an integer within 0..50. Two paths that share a source must not name one parameter.
+	Inputs map[string]string
+	Limits Limits
 }
 
 // Limits bound what a source may return and what the data model may weigh. Zero means the default.
@@ -83,11 +91,12 @@ type Source struct {
 // Param declares one parameter of a source. A string parameter needs an Enum or a Pattern: free text is not a
 // parameter.
 //
-// Who may set it: the session (Request.Params) may set every parameter; the model (a data request) may set only the
-// parameters that are not SessionOnly. When both set one, the session wins (see Binder.Bind).
+// Who may set it: HOST (Request.Params) may pin every parameter; the member (Request.Set) may set only those that
+// Spec.Inputs gives a path; the model (a data request) only those that are not SessionOnly. HOST wins over the member,
+// the member over the model (see Binder.Bind).
 type Param struct {
 	Type string
-	// Required: a value must come from somewhere (the session, or the model when it is model-settable) unless Default is
+	// Required: a value must come from somewhere (HOST, the member or the model, where each may set it) unless Default is
 	// set. In the model's schema a required parameter with no default is not nullable.
 	Required bool
 	// SessionOnly marks a scope parameter, for example the tenant's legal entity: HOST's session sets it, the model can
@@ -204,7 +213,7 @@ func (s *Spec) validate() error {
 			}
 		}
 	}
-	return nil
+	return s.validateInputs()
 }
 
 // checkBinding checks one binding of a path (the default or an alternative) against the catalog and the Spec's sources.

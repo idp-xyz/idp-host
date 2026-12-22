@@ -258,6 +258,7 @@ func newEnv(t *testing.T) *env {
 	sess := mc(xs3.URL)
 	sess.Name, sess.Refresh = "session", sessionX.Refresh
 	h := &harness.Harness{Store: store, Providers: model.NewRegistry(prov), Gateways: map[string]*harness.Gateway{"edge": edge, "delegated": deleg, "session": sess}, Log: log, DeltaFlush: time.Millisecond}
+	a.Surfaces = &harness.SurfaceRefresher{Gateways: h.Gateways} // as main wires it (D313)
 	w := &worker.Worker{ID: "it-worker", Store: store, Harness: h, Lease: 30 * time.Second, Log: log}
 	return &env{t: t, store: store, host: a, harness: h, api: srv, worker: w, model: fm, mcp: fx, mcpDeleg: fx2, mcpSession: fx3, tokens: tokens, tenantA: tenantA, tenantB: tenantB, ownerURL: ownerURL}
 }

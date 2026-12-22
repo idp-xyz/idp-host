@@ -662,12 +662,24 @@ func TestTheBoundReportCarriesNamesAndCountsOnly(t *testing.T) {
 			Params map[string]string `json:"params"`
 			Rows   int               `json:"rows"`
 		} `json:"sources"`
-		Ms *int64 `json:"ms"`
+		Ms     *int64 `json:"ms"`
+		Inputs []struct {
+			Path string   `json:"path"`
+			Kind string   `json:"kind"`
+			Min  *int64   `json:"min"`
+			Max  *int64   `json:"max"`
+			Enum []string `json:"enum"`
+		} `json:"inputs"`
+		Refresh bool `json:"refresh"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&got); err != nil || got.Ms == nil || len(got.Sources) != 1 {
 		t.Fatalf("%v %s", err, raw)
+	}
+	// D314: what the member may set is a declaration: the path, the kind and the range
+	if len(got.Inputs) != 1 || got.Inputs[0].Path != "/targetPct" || got.Inputs[0].Kind != "int" || *got.Inputs[0].Min != 0 || *got.Inputs[0].Max != 50 || got.Inputs[0].Enum != nil || !got.Refresh {
+		t.Errorf("%s", raw)
 	}
 	s := got.Sources[0]
 	want := map[string]string{"legalEntity": "session", "jobId": "model", "target": "model", "order": "default", "lossOnly": "default"}
@@ -685,6 +697,29 @@ func TestTheBoundReportCarriesNamesAndCountsOnly(t *testing.T) {
 		if one, _ := json.Marshal(ev); holds(string(one), append([]string{"JOB-SECRET-77", "SH-SECRET-01", "q1"}, surfaceValues...)) != nil {
 			t.Errorf("a value in %s", one)
 		}
+	}
+}
+
+// D314: a parameter the release pins is no input; a run the HOST would not refresh says neither inputs nor refresh, as an older HOST does.
+func TestTheBoundReportOffersOnlyWhatTheMemberMayDo(t *testing.T) {
+	bound := func(d agent.Definition, mutate func(*memStore)) string {
+		e := newSurfaceEnv(t, []soReply{{text: surfaceGood}}, nil, nil)
+		m := e.run(d, mutate)
+		evs := eventsNamed(m, "idp.host/surface.bound")
+		if len(evs) != 1 {
+			t.Fatalf("%s %s", m.status, m.failMessage)
+		}
+		raw, _ := json.Marshal(evs[0])
+		return string(raw)
+	}
+	pinned := surfaceDef()
+	pinned.Output.Surface.Session = map[string]any{"target": 30}
+	if raw := bound(pinned, nil); !strings.Contains(raw, `"inputs":[]`) || !strings.Contains(raw, `"refresh":true`) || strings.Contains(raw, "30") {
+		t.Errorf("pinned: %s", raw)
+	}
+	child := bound(surfaceDef(), func(m *memStore) { m.rc.Run.ParentRunID = "run_0" })
+	if strings.Contains(child, "inputs") || strings.Contains(child, "refresh") {
+		t.Errorf("a sub-agent run: %s", child)
 	}
 }
 

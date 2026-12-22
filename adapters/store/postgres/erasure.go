@@ -585,7 +585,7 @@ func packageIDsOf(ctx context.Context, tx pgx.Tx, tenant string, runs []string) 
 }
 
 // purge deletes the content of the threads and runs a deletion or an erasure tombstoned (erased_by): the messages, the events, the tool
-// calls and their results, the sources, and the citation counter of the thread. run_steps stay (the usage tombstone: no content, and the
+// calls and their results, the sources, the refreshed surfaces, and the citation counter of the thread. run_steps stay (the usage tombstone: no content, and the
 // tenant's daily budget must not be refundable by deleting a conversation). It returns the rows deleted and is safe to repeat.
 func (e *Eraser) purge(ctx context.Context, tx pgx.Tx, tenant, by string) (int, error) {
 	total := 0
@@ -596,6 +596,7 @@ func (e *Eraser) purge(ctx context.Context, tx pgx.Tx, tenant, by string) (int, 
 		`DELETE FROM run_events WHERE tenant_id = $1 AND run_id IN ` + runs,
 		`DELETE FROM tool_calls WHERE tenant_id = $1 AND run_id IN ` + runs,
 		`DELETE FROM run_sources WHERE tenant_id = $1 AND run_id IN ` + runs,
+		`DELETE FROM surface_refreshes WHERE tenant_id = $1 AND run_id IN ` + runs, // D318: the refreshed data of a surface, and what the member set
 		`DELETE FROM citation_known WHERE tenant_id = $1 AND thread_id IN ` + threads,
 		`DELETE FROM citation_counters WHERE tenant_id = $1 AND thread_id IN ` + threads,
 	} {
@@ -1049,7 +1050,8 @@ var declared = map[string]bool{
 	"erasures": true, "thread_deletions": true, "cmi_redaction_outbox": true, "schema_migrations": true, "tenants": true,
 }
 
-// keyColumns are the columns of a tombstone that stay: its ids (burnt for ever) and the usage row's run id.
+// keyColumns are the columns of a tombstone that stay: its ids (burnt for ever) and the usage row's run id. A table without an entry is scanned whole:
+// nothing of a surface_refreshes row, say, outlives its run (D318).
 var keyColumns = map[string][]string{"runs": {"id", "thread_id", "parent_run_id"}, "threads": {"id"}, "run_steps": {"run_id"}}
 
 // verify scans every table of the schema, except the declared ones, for the subject's id and for the ids of the runs and threads this

@@ -9,6 +9,7 @@ package run_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -20,6 +21,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/idp-xyz/idp-eii/binding"
+	"github.com/idp-xyz/idp-eii/surface"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 
 	"idp-host/adapters/store/postgres"
@@ -32,7 +35,7 @@ var update = flag.Bool("update", false, "regenerate api/contracts/examples.json 
 
 const (
 	contractDir = "../../api/contracts"
-	contractID  = "urn:idp:telos:host:1.20.0"
+	contractID  = "urn:idp:telos:host:1.21.0"
 )
 
 type noLoader struct{}
@@ -225,6 +228,30 @@ func exampleOptions(digest string) []run.Options {
 // exampleTicket has the shape of a ticket (the HOST does not read it).
 const exampleTicket = "eyJhbGciOiJFUzI1NiIsImtpZCI6IndzLTEifQ.eyJhdWQiOiJpZHAtd29ya3NwYWNlLWZpbGVzIn0.c2lnbmF0dXJl"
 
+// exampleSurfaceView is what a refresh with the member's target returns (1.21.0): the snapshot is EII's own rendering of the example data.
+func exampleSurfaceView(t *testing.T) run.SurfaceView {
+	t.Helper()
+	row := binding.Row{"revenueCents": 4250000, "costCents": 3930000, "profitCents": 320000, "marginPct": 7.5, "targetPct": 41, "requiredRevenueCents": 6661017, "gapCents": 2411017, "shipments": []any{}}
+	b, err := binding.New(binding.ProfitLab("CNY"), &binding.MemoryFetcher{Data: map[string][]binding.Row{"shipment_profit": {row}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph := `{"components":[{"id":"root","component":"Column","children":["target","gap"]},{"id":"target","component":"MarginSlider","label":"目标毛利率","value":{"@path":"/targetPct"}},` +
+		`{"id":"gap","component":"MoneyMetric","label":"差额","value":{"@path":"/gapCents"}}],"dataRequests":[]}`
+	out, err := (&surface.Renderer{Binder: b, Requests: true}).Render(context.Background(), "0123456789abcdef0123456789abcdef", []byte(graph), binding.Request{Set: map[string]any{"/targetPct": 41}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := json.Marshal(out.Event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lo, hi := int64(0), int64(50)
+	bound, _ := json.Marshal(run.SurfaceBound{Sources: []run.SurfaceBoundSource{{Source: "shipment_profit", Params: map[string]string{"target": "member", "order": "default", "lossOnly": "default"}, Rows: 1}},
+		Ms: 84, Inputs: []run.SurfaceInput{{Path: "/targetPct", Kind: "int", Min: &lo, Max: &hi}}, Refresh: true})
+	return run.SurfaceView{Snapshot: snapshot, Bound: bound, AsOf: time.Date(2026, 12, 22, 9, 30, 0, 0, time.UTC)}
+}
+
 type example struct {
 	Definition string          `json:"definition"`
 	Value      json.RawMessage `json:"value"`
@@ -283,6 +310,10 @@ func buildExamples(t *testing.T) []byte {
 	at := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
 	add("Erasure", postgres.Erasure{ID: "0f9a6c2e-5a3b-4f0e-9a52-2f6f7f0a1c11", Status: "pending", RequestedBy: "eraser-1", ApprovedBy: "eraser-2", ReasonDigest: strings.Repeat("ab", 32), Attempts: 1, CreatedAt: at, UpdatedAt: at,
 		Domains: map[string]postgres.Domain{"conversations": {Status: "done", Rows: 14, At: at}, "credentials": {Status: "pending"}}})
+	for _, set := range []map[string]any{nil, {"/targetPct": 41}, {"/targetPct": nil}} { // 1.21.0: as before, a value of the member's, and taking it back (D314)
+		add("SurfaceRefreshRequest", run.SurfaceRefreshRequest{Set: set})
+	}
+	add("SurfaceView", exampleSurfaceView(t))
 	fullText := "季度报告\x1e一、概述\x1e本季度收入同比增长 12.5%。"
 	add("StagedDelivery", run.StagedDelivery{Stage: strings.Repeat("a1", 16), SHA256: strings.Repeat("3b", 32), Name: "季度报告.docx", Size: 48213, Verdict: "ok",
 		MediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", Forms: &run.StagedForms{Full: &fullText}, Checked: "text"})
@@ -290,7 +321,7 @@ func buildExamples(t *testing.T) []byte {
 	add("StagedDelivery", run.StagedDelivery{Size: 48213, Verdict: "active_content", Detail: "docx.field.DDEAUTO", Name: "季度报告.docx", SHA256: strings.Repeat("3b", 32), MediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"})
 	add("StagedDelivery", run.StagedDelivery{Stage: strings.Repeat("e5", 16), Size: 48213, Verdict: "unreadable", Detail: "zip.overlap", Name: "report.docx", SHA256: strings.Repeat("7a", 32), MediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"})
 	b, err := json.MarshalIndent(examplesFile{
-		Description: "idp.telos.host 1.20.0 的示例：每一个都是 idp-host 实际产出或原样接受的文档（AgentRelease 经 agent.Seal 密封，AgentRun 是 API 返回的运行记录，RunOptions 经 run.ParseOptions 解析后原样往返）。",
+		Description: "idp.telos.host 1.21.0 的示例：每一个都是 idp-host 实际产出或原样接受的文档（AgentRelease 经 agent.Seal 密封，AgentRun 是 API 返回的运行记录，RunOptions 经 run.ParseOptions 解析后原样往返）。",
 		GeneratedBy: "go test ./internal/run -run TestContract -update",
 		Examples:    out,
 	}, "", "  ")
@@ -407,7 +438,8 @@ func TestContractFieldsMatchGo(t *testing.T) {
 		"Guards": agent.Guards{}, "InputGuard": agent.InputGuard{}, "OutputGuard": agent.OutputGuard{}, "Evaluation": agent.Evaluation{}, "EvalCase": agent.EvalCase{}, "Expectation": agent.Expectation{},
 		"Routing": agent.Routing{}, "Output": agent.Output{}, "Candidate": agent.Candidate{}, "A2ARef": agent.A2ARef{}, "ContextPolicy": agent.ContextPolicy{},
 		"FileAttachment": run.Attachment{}, "FileDelivery": run.Delivery{}, "RunSource": run.WebSource{}, "KnowledgeSource": run.KnowledgeSource{}, "SourceLocator": run.Locator{}, "Erasure": postgres.Erasure{}, "ErasureDomain": postgres.Domain{}, "StagedDelivery": run.StagedDelivery{},
-		"Surface": agent.Surface{}, "SurfaceSource": agent.SurfaceSource{}}
+		"Surface": agent.Surface{}, "SurfaceSource": agent.SurfaceSource{},
+		"SurfaceBound": run.SurfaceBound{}, "SurfaceBoundSource": run.SurfaceBoundSource{}, "SurfaceInput": run.SurfaceInput{}, "SurfaceRefreshRequest": run.SurfaceRefreshRequest{}, "SurfaceView": run.SurfaceView{}}
 	for def, zero := range closed {
 		d, ok := defs[def].(map[string]any)
 		if !ok {

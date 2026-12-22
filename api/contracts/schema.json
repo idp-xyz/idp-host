@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:idp:telos:host:1.20.0",
-  "title": "idp.telos.host 1.20.0",
-  "description": "idp-host（Agent Hosting & Coordination）对外发布的契约：AgentRelease（agent 行为的不可变发布件，ADR-0001 D2；1.1.0 起可嵌入 Skill，D17）、SkillRelease（skill 的不可变发布件）、Envelope（发布件加内容摘要）、AgentRun（一次运行的记录，API 返回的形态；1.3.0 起可为子 agent 运行，D22）和 RunOptions（1.2.0 起：创建运行时的调用方选项，D19）。1.3.0 新增：Definition 的 subagents 与 skillMerge（D22、D24）、Limits 的 maxSubagentDepth、SkillDefinition 的 resources（D23）、AgentRelease 的 subagents、AgentRun 的 parentRunId / depth 与状态 AWAITING_SUBAGENT。1.4.0 新增：Definition 的 guards（输入护栏与输出过滤，D27、D28）与 evaluation（评估集，D26），AgentRun 的 purpose。1.5.0 新增：ModelProfile 的 routing（模型路由，D29）、SubagentRef / EmbeddedSubagent 的 a2a（远端 A2A agent，D30）。1.8.0 新增：RunOptions 的 idp.host/attachments 与 idp.host/delivery（成员文件进出运行，D37；定义 FileAttachment、FileDelivery）。1.9.0 新增：FileAttachment 的 sensitivity（敏感级别，D43：高于租户上限的附件不交给可能使用外部模型的发布件）。1.10.0 只改描述（D44）：说明 HOST 对 CMI 条目按敏感级别筛选；没有改动任何形状，新的事件名与事件字段不属于 schema。1.11.0 新增：AgentRun 的 sources 与 unverifiedCitations（运行的网页来源和回答中无法核对的引用编号，D49；定义 RunSource），都是可选字段。1.12.0 新增：ContextPolicy 的 tools 与 rewrite（HOST 自己的知识检索工具 knowledge__search / knowledge__read / knowledge__find，D65；运行开头对有前文的问题的改写，D66），都是可选字段；事件 idp.host/context.package、idp.host/context.rewrite 与 context.resolved 的新字段不属于 schema。1.13.0 新增（只增不改）：RunSource 的可选字段 webN；新定义 KnowledgeSource 与 AgentRun 的可选数组 knowledgeSources（知识来源，D73）；AgentRun 的可选 unlistedCitations（回答引用了、树里给过、但两个列表里都没有的编号）；sources 的 n 现在是 HOST 给的引用编号（整个线程里唯一，回答里的 [n] 指向它），RunSource 的 url 仍必需（D70–D76）。1.13.0 的语义变化（形状之外，消费者要知道）：sources[].n 与 knowledgeSources[].n 是 HOST 的线程编号（整个线程里一个计数器，线程里的后续运行与各运行的子 agent 共用，从不重复，编号最大 999999），不再是 idp-web 的编号，后者只在 webN；unverifiedCitations 只含线程里从没有人给过的号，在线程里别处（前面的运行、父运行、兄弟）有效的号不在其中；unlistedCitations 是回答引用了、线程里给过、但这个运行自己的 sources 与 knowledgeSources 里都没有的号（至多 100 个，最小的先）。1.16.0 新增（只增不改）：ModelProfile 的 effort（思考强度，D126）与 Definition 的 output（结构化输出，D127–D135；定义 Output）。事件不属于 schema，新增的是 ACTIVITY_SNAPSHOT（{type, messageId \"act_<runId>\", activityType, content, replace: true}）与 CUSTOM idp.host/output.invalid（{step, attempt, provider, model, stage（truncated | tool_call | size | parse | schema | budget）, instanceLocation?, keywordLocation?}，只有位置，没有答复的任何内容），usage 事件新增 reasoningTokens、effortRequested、effortApplied，RUN_ERROR 的 code 新增 OUTPUT_INVALID；线程消息（GET /v1/threads/{id}/messages）新增可选字段 kind（activity）与 activityType。1.17.0 新增（只增不改）：FileAttachment 的可选 viewTicket（成员附的图片给能看图的模型看，D202–D214）。事件不属于 schema，新增的是 idp.host/image.shown {ref, mediaType, origWidth, origHeight, width, height, bytes, removed[], resumed}、idp.host/image.refused {ref, reason[, provider, model]}、idp.host/image.unsupported {step, provider, model, images}（都不带图的任何内容），以及 idp.host/tool.loop 的 class progress（code steps, action advise）。部署顺序：先 HOST，后 Workspace：只认 1.16.0 的 HOST 对未知字段 422。1.18.0 新增（只增不改；第 2 批，交给成员的文件分两段交付，D268–D281）：新辅助对象 StagedDelivery（交付服务的暂存工具对它保管的文件说的话：生产者 idp-sandbox，消费者 HOST；它在暂存调用结果的 structuredContent.stagedDelivery 里，HOST 的客户端解码时就把它取出，只有交付代码读它）。forms.full 是 UTF-8 文字，被 U+001E 分成段；段与段之间永远不拼，消费者必须逐段检查；文件内容里本来的 U+001E 由生产者换成空格。工具输入 Schema 的 format 登记：idp-delivery-commit（提交工具的 stage 属性，只有 HOST 调用）、idp-delivery-discard（丢弃工具的 stage 属性）、idp-file-name（交付工具里的文件名属性，沙箱的 SafeName 规则）、idp-pdf-name（document_export 的文件名属性，ExportName 规则），以及 1.8.0 起的 idp-attachment、idp-delivery、1.16.0 之前就有的 idp-member-text。事件不属于 schema，新增 idp.host/file.withheld {toolCallId, reason}（文件没有交付；reason 是固定词，不带名字和文件里的字），idp.host/file.delivered 新增可选的 checked（text、partial、image）。运维配置（不属于 schema）：gateways[].deliveries[]（stage、commit、discard，都是 target__tool 的名字）与 toolTimeoutSeconds（配了 deliveries 时不小于 55）。部署顺序：HOST 与沙箱在同一个窗口一起上线，然后重新发现并批准沙箱 target 的目录；批准之前交付文件被拒。1.19.0 新增（只增不改；第 7 批，界面结果处理器，D297–D310）：Output 的可选 surface（定义 Surface、SurfaceSource）——结构化输出的 Agent 交出 A2UI 组件图，HOST 在模型之外用只读的数据工具取数、绑定，发 activityType 为 a2ui-surface 的 ACTIVITY_SNAPSHOT（messageId \"eii_<32 位十六进制>\"，是租户与运行号的哈希，replace: true；不发通用的活动快照）；有 surface 时 schema 与 activityType 不写，所以 Output 的 required 只剩 format，schema 在没有 surface 时必填。事件不属于 schema，新增 idp.host/surface.bound {sources: [{source, params: {名字: session | model | default}, rows}], ms}（只有名字与数量）与 idp.host/surface.checked {catalog, spec, sources}（评测运行：只检查，不取数）；idp.host/output.invalid 的 stage 新增 graph 与 bind，另有可选 kind；RUN_ERROR 的 code 新增 surface.source_unusable 与 surface.fetch_failed；调用方不能用 eii_ 开头的消息 id。线程消息仍是模型的组件图（kind activity，id act_<runId>），绑定后的业务数据只在快照事件里。运维配置（不属于 schema）：gateways[].dataTools（可以当数据工具的工具名，逐个写全名，缺省为空）；数据工具还要在网关清单里标 readOnlyHint: true 与 openWorldHint: false（显式写出）、有 outputSchema、不是外部工具也不要确认。1.20.0 新增（只增不改；第 8 批，D312）：a2ui-surface 快照的 content 在 a2ui_operations 之外多两个键：currency（发布件 output.surface.currency 的 ISO 4217 代码）与 minorDigits（整数，该币种最小单位的小数位数，例如 CNY 2、JPY 0、KWD 3；数据模型里的金额是以最小单位记的整数），两个键要么都有、要么都没有，本版 HOST 发的每个 surface 快照都有；值来自 idp-eii 的币种表（catalog/currencies.json），HOST 不对事件增删改；1.20.0 之前产生并保存的事件两个键都没有。币种不在表里的 surface 发布件编译时拒绝（API 返回 422），已经编译过的这类发布件不再能打开。idp.host/surface.bound 不变。事件不属于 schema，Surface.currency 的形状不变。生产者是 idp-host，权威副本在 idp-host/api/contracts/，由 go test ./internal/run -run TestContract 保证与实现一致；idp-contracts 中的副本只能与之逐字节相同。JSON Schema 只描述形状与可本地判定的规则；摘要是否匹配由 agent.Open / agent.OpenSkill 判定，运行时不变量由 HOST 的状态机判定。",
+  "$id": "urn:idp:telos:host:1.21.0",
+  "title": "idp.telos.host 1.21.0",
+  "description": "idp-host（Agent Hosting & Coordination）对外发布的契约：AgentRelease（agent 行为的不可变发布件，ADR-0001 D2；1.1.0 起可嵌入 Skill，D17）、SkillRelease（skill 的不可变发布件）、Envelope（发布件加内容摘要）、AgentRun（一次运行的记录，API 返回的形态；1.3.0 起可为子 agent 运行，D22）和 RunOptions（1.2.0 起：创建运行时的调用方选项，D19）。1.3.0 新增：Definition 的 subagents 与 skillMerge（D22、D24）、Limits 的 maxSubagentDepth、SkillDefinition 的 resources（D23）、AgentRelease 的 subagents、AgentRun 的 parentRunId / depth 与状态 AWAITING_SUBAGENT。1.4.0 新增：Definition 的 guards（输入护栏与输出过滤，D27、D28）与 evaluation（评估集，D26），AgentRun 的 purpose。1.5.0 新增：ModelProfile 的 routing（模型路由，D29）、SubagentRef / EmbeddedSubagent 的 a2a（远端 A2A agent，D30）。1.8.0 新增：RunOptions 的 idp.host/attachments 与 idp.host/delivery（成员文件进出运行，D37；定义 FileAttachment、FileDelivery）。1.9.0 新增：FileAttachment 的 sensitivity（敏感级别，D43：高于租户上限的附件不交给可能使用外部模型的发布件）。1.10.0 只改描述（D44）：说明 HOST 对 CMI 条目按敏感级别筛选；没有改动任何形状，新的事件名与事件字段不属于 schema。1.11.0 新增：AgentRun 的 sources 与 unverifiedCitations（运行的网页来源和回答中无法核对的引用编号，D49；定义 RunSource），都是可选字段。1.12.0 新增：ContextPolicy 的 tools 与 rewrite（HOST 自己的知识检索工具 knowledge__search / knowledge__read / knowledge__find，D65；运行开头对有前文的问题的改写，D66），都是可选字段；事件 idp.host/context.package、idp.host/context.rewrite 与 context.resolved 的新字段不属于 schema。1.13.0 新增（只增不改）：RunSource 的可选字段 webN；新定义 KnowledgeSource 与 AgentRun 的可选数组 knowledgeSources（知识来源，D73）；AgentRun 的可选 unlistedCitations（回答引用了、树里给过、但两个列表里都没有的编号）；sources 的 n 现在是 HOST 给的引用编号（整个线程里唯一，回答里的 [n] 指向它），RunSource 的 url 仍必需（D70–D76）。1.13.0 的语义变化（形状之外，消费者要知道）：sources[].n 与 knowledgeSources[].n 是 HOST 的线程编号（整个线程里一个计数器，线程里的后续运行与各运行的子 agent 共用，从不重复，编号最大 999999），不再是 idp-web 的编号，后者只在 webN；unverifiedCitations 只含线程里从没有人给过的号，在线程里别处（前面的运行、父运行、兄弟）有效的号不在其中；unlistedCitations 是回答引用了、线程里给过、但这个运行自己的 sources 与 knowledgeSources 里都没有的号（至多 100 个，最小的先）。1.16.0 新增（只增不改）：ModelProfile 的 effort（思考强度，D126）与 Definition 的 output（结构化输出，D127–D135；定义 Output）。事件不属于 schema，新增的是 ACTIVITY_SNAPSHOT（{type, messageId \"act_<runId>\", activityType, content, replace: true}）与 CUSTOM idp.host/output.invalid（{step, attempt, provider, model, stage（truncated | tool_call | size | parse | schema | budget）, instanceLocation?, keywordLocation?}，只有位置，没有答复的任何内容），usage 事件新增 reasoningTokens、effortRequested、effortApplied，RUN_ERROR 的 code 新增 OUTPUT_INVALID；线程消息（GET /v1/threads/{id}/messages）新增可选字段 kind（activity）与 activityType。1.17.0 新增（只增不改）：FileAttachment 的可选 viewTicket（成员附的图片给能看图的模型看，D202–D214）。事件不属于 schema，新增的是 idp.host/image.shown {ref, mediaType, origWidth, origHeight, width, height, bytes, removed[], resumed}、idp.host/image.refused {ref, reason[, provider, model]}、idp.host/image.unsupported {step, provider, model, images}（都不带图的任何内容），以及 idp.host/tool.loop 的 class progress（code steps, action advise）。部署顺序：先 HOST，后 Workspace：只认 1.16.0 的 HOST 对未知字段 422。1.18.0 新增（只增不改；第 2 批，交给成员的文件分两段交付，D268–D281）：新辅助对象 StagedDelivery（交付服务的暂存工具对它保管的文件说的话：生产者 idp-sandbox，消费者 HOST；它在暂存调用结果的 structuredContent.stagedDelivery 里，HOST 的客户端解码时就把它取出，只有交付代码读它）。forms.full 是 UTF-8 文字，被 U+001E 分成段；段与段之间永远不拼，消费者必须逐段检查；文件内容里本来的 U+001E 由生产者换成空格。工具输入 Schema 的 format 登记：idp-delivery-commit（提交工具的 stage 属性，只有 HOST 调用）、idp-delivery-discard（丢弃工具的 stage 属性）、idp-file-name（交付工具里的文件名属性，沙箱的 SafeName 规则）、idp-pdf-name（document_export 的文件名属性，ExportName 规则），以及 1.8.0 起的 idp-attachment、idp-delivery、1.16.0 之前就有的 idp-member-text。事件不属于 schema，新增 idp.host/file.withheld {toolCallId, reason}（文件没有交付；reason 是固定词，不带名字和文件里的字），idp.host/file.delivered 新增可选的 checked（text、partial、image）。运维配置（不属于 schema）：gateways[].deliveries[]（stage、commit、discard，都是 target__tool 的名字）与 toolTimeoutSeconds（配了 deliveries 时不小于 55）。部署顺序：HOST 与沙箱在同一个窗口一起上线，然后重新发现并批准沙箱 target 的目录；批准之前交付文件被拒。1.19.0 新增（只增不改；第 7 批，界面结果处理器，D297–D310）：Output 的可选 surface（定义 Surface、SurfaceSource）——结构化输出的 Agent 交出 A2UI 组件图，HOST 在模型之外用只读的数据工具取数、绑定，发 activityType 为 a2ui-surface 的 ACTIVITY_SNAPSHOT（messageId \"eii_<32 位十六进制>\"，是租户与运行号的哈希，replace: true；不发通用的活动快照）；有 surface 时 schema 与 activityType 不写，所以 Output 的 required 只剩 format，schema 在没有 surface 时必填。事件不属于 schema，新增 idp.host/surface.bound {sources: [{source, params: {名字: session | model | default}, rows}], ms}（只有名字与数量）与 idp.host/surface.checked {catalog, spec, sources}（评测运行：只检查，不取数）；idp.host/output.invalid 的 stage 新增 graph 与 bind，另有可选 kind；RUN_ERROR 的 code 新增 surface.source_unusable 与 surface.fetch_failed；调用方不能用 eii_ 开头的消息 id。线程消息仍是模型的组件图（kind activity，id act_<runId>），绑定后的业务数据只在快照事件里。运维配置（不属于 schema）：gateways[].dataTools（可以当数据工具的工具名，逐个写全名，缺省为空）；数据工具还要在网关清单里标 readOnlyHint: true 与 openWorldHint: false（显式写出）、有 outputSchema、不是外部工具也不要确认。1.20.0 新增（只增不改；第 8 批，D312）：a2ui-surface 快照的 content 在 a2ui_operations 之外多两个键：currency（发布件 output.surface.currency 的 ISO 4217 代码）与 minorDigits（整数，该币种最小单位的小数位数，例如 CNY 2、JPY 0、KWD 3；数据模型里的金额是以最小单位记的整数），两个键要么都有、要么都没有，本版 HOST 发的每个 surface 快照都有；值来自 idp-eii 的币种表（catalog/currencies.json），HOST 不对事件增删改；1.20.0 之前产生并保存的事件两个键都没有。币种不在表里的 surface 发布件编译时拒绝（API 返回 422），已经编译过的这类发布件不再能打开。idp.host/surface.bound 不变。事件不属于 schema，Surface.currency 的形状不变。1.21.0 新增（只增不改；第 9 批，D313 至 D319）：界面数据的刷新与成员改参数，不建运行、不调模型。POST /v1/runs/{id}/surface/refresh（体 SurfaceRefreshRequest，返回 SurfaceView）与 GET /v1/runs/{id}/surface（最近一次刷新的 SurfaceView；从没刷新过 404）。只有运行的属主本人（租户管理员也不行）；不是属主、别的租户、不存在、已删除是同一个 404 NOT_FOUND，先于其他任何错误。其余拒绝：409 surface.refresh_unavailable（运行没有完成的界面、是评测或子运行、发布件不是 APPROVED、打不开或不再是智能体当前的那个、存着的图过不了今天的校验）、422 surface.set_invalid（体不合格，或成员不能设的路径或值；什么也没取）、429 QUOTA_EXCEEDED（三道上限，都按成员计：每分钟 20 次，按副本计；同时最多 2 个界面在刷新，跨副本；同时最多 2 个刷新请求，不论是不是同一个界面，按副本计）、403 DELEGATION_REFUSED、409 surface.source_unusable、502 surface.fetch_failed、409 superseded（同一界面有更新的一次刷新，这次没有写）、410 GONE（取数期间会话被删除或成员被擦除）。任何拒绝都不改上一次的结果。idp.host/surface.bound 的值是 SurfaceBound，多两个键 inputs 与 refresh，两个都有或都没有：能刷新的界面有；子运行与 1.21.0 之前的事件没有（按只读处理）；评测运行不发 surface.bound。params 的来源多一种 member，只出现在刷新的返回里。快照的形状不变，刷新后的 messageId 与原运行的相同。生产者是 idp-host，权威副本在 idp-host/api/contracts/，由 go test ./internal/run -run TestContract 保证与实现一致；idp-contracts 中的副本只能与之逐字节相同。JSON Schema 只描述形状与可本地判定的规则；摘要是否匹配由 agent.Open / agent.OpenSkill 判定，运行时不变量由 HOST 的状态机判定。",
   "oneOf": [
     {"$ref": "#/$defs/AgentRelease"},
     {"$ref": "#/$defs/SkillRelease"},
@@ -583,6 +583,72 @@
          "then": {"not": {"required": ["forms"]}},
          "else": {"if": {"properties": {"verdict": {"const": "ok"}}, "required": ["verdict"]}, "then": {"required": ["forms"]}}}
       ]
+    },
+    "SurfaceRefreshRequest": {
+      "title": "SurfaceRefreshRequest",
+      "x-idp-telos-owner": "idp.telos.host",
+      "description": "1.21.0（D314）：POST /v1/runs/{id}/surface/refresh 的体，至多 4 KiB，不许重复键与别的键。set：数据模型路径到值；只收 SurfaceBound.inputs 里的路径；整数要写成整数（30.0、3e1 不收）；null 取消成员先前设的值；没写的路径沿用先前设的；空体对象 {} 或空 set 是平常的刷新。",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "set": {"type": "object", "propertyNames": {"type": "string", "pattern": "^/"}, "additionalProperties": {"type": ["integer", "boolean", "string", "null"]}}
+      }
+    },
+    "SurfaceView": {
+      "title": "SurfaceView",
+      "x-idp-telos-owner": "idp.telos.host",
+      "description": "1.21.0（D313）：一次刷新的结果。snapshot 是整条 a2ui-surface 的 ACTIVITY_SNAPSHOT（messageId 与原运行的相同），bound 是这次取数的报告，asOf 是数据的时间。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["snapshot", "bound", "asOf"],
+      "properties": {
+        "snapshot": {"type": "object", "required": ["type", "messageId", "activityType", "content", "replace"], "properties": {"type": {"const": "ACTIVITY_SNAPSHOT"}, "messageId": {"type": "string", "pattern": "^eii_[0-9a-f]{32}$"}, "activityType": {"const": "a2ui-surface"}, "content": {"type": "object"}, "replace": {"const": true}}},
+        "bound": {"$ref": "#/$defs/SurfaceBound"},
+        "asOf": {"type": "string", "format": "date-time"}
+      }
+    },
+    "SurfaceBound": {
+      "title": "SurfaceBound",
+      "x-idp-telos-owner": "idp.telos.host",
+      "description": "1.21.0（D307、D314）：idp.host/surface.bound 的值，也是 SurfaceView.bound。只有名字、行数、来源与声明，没有任何值。inputs 与 refresh 两个都有或都没有。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sources", "ms"],
+      "properties": {
+        "sources": {"type": "array", "items": {"$ref": "#/$defs/SurfaceBoundSource"}},
+        "ms": {"type": "integer", "minimum": 0},
+        "inputs": {"type": "array", "items": {"$ref": "#/$defs/SurfaceInput"}, "description": "成员可以设的输入：图里显示的、发布件没有钉住的；可以为空"},
+        "refresh": {"const": true, "description": "这个界面可以用 POST /v1/runs/{id}/surface/refresh 刷新"}
+      },
+      "dependentRequired": {"inputs": ["refresh"], "refresh": ["inputs"]}
+    },
+    "SurfaceBoundSource": {
+      "title": "SurfaceBoundSource",
+      "x-idp-telos-owner": "idp.telos.host",
+      "description": "1.21.0（D307）：取过数的一个源。params：参数名到它的来源（session 由发布件钉住，member 成员设的，model 模型选的，default 缺省）。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "params", "rows"],
+      "properties": {
+        "source": {"type": "string"},
+        "params": {"type": "object", "additionalProperties": {"enum": ["session", "member", "model", "default"]}},
+        "rows": {"type": "integer", "minimum": 0}
+      }
+    },
+    "SurfaceInput": {
+      "title": "SurfaceInput",
+      "x-idp-telos-owner": "idp.telos.host",
+      "description": "1.21.0（D314）：成员可以设的一个值的声明：path 是 SurfaceRefreshRequest.set 的键，kind 是种类，int 有 min 与 max（含两端），enum 有 enum。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "kind"],
+      "properties": {
+        "path": {"type": "string", "pattern": "^/"},
+        "kind": {"enum": ["int", "bool", "enum"]},
+        "min": {"type": "integer"},
+        "max": {"type": "integer"},
+        "enum": {"type": "array", "items": {"type": "string"}}
+      }
     }
   }
 }

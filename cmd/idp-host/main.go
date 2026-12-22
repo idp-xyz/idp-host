@@ -522,6 +522,7 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 		return nil
 	}
 	srvAPI := &api.API{OutputSettings: settings, Files: filePolicy, Store: store, Auth: verifier, Gateways: gatewayAuth, Providers: registry.Names(), Log: log, Metrics: metrics, Version: version, CMI: cmiClient, CMIKey: cmiKey, CMIToken: cmiToken, CMIAuth: cmiAuth}
+	srvAPI.Surfaces = &harness.SurfaceRefresher{Gateways: gateways}             // D313: a member's refresh binds with the code and the gateways of the runs
 	for _, role := range strings.Split(env("IDP_HOST_MEMBER_ROLES", ""), ",") { // D68: who may have the knowledge tools; none configured: nobody
 		if role = strings.TrimSpace(role); role != "" {
 			srvAPI.MemberRoles = append(srvAPI.MemberRoles, role)
