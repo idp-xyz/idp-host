@@ -238,7 +238,9 @@ type Service struct {
 	Exchanger *Exchanger
 	// Leeway is how long before expiry a token is replaced; default 30s.
 	Leeway time.Duration
-	mu     sync.Mutex
+	once   sync.Once
+	turn   chan struct{} // held by the caller that mints the token; the wait for it ends with the waiter's context
+	mu     sync.Mutex    // guards tok, never held during a call
 	tok    *Token
 }
 
@@ -252,16 +254,26 @@ func (s *Service) Token(ctx context.Context) (string, error) {
 	if leeway <= 0 {
 		leeway = 30 * time.Second
 	}
+	s.once.Do(func() { s.turn = make(chan struct{}, 1) })
+	select {
+	case s.turn <- struct{}{}:
+		defer func() { <-s.turn }()
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.tok != nil && time.Until(s.tok.ExpiresAt) > leeway {
-		return s.tok.AccessToken, nil
+	held := s.tok
+	s.mu.Unlock()
+	if held != nil && time.Until(held.ExpiresAt) > leeway {
+		return held.AccessToken, nil
 	}
 	tok, err := s.Exchanger.ClientCredentials(ctx)
 	if err != nil {
 		return "", err
 	}
+	s.mu.Lock()
 	s.tok = tok
+	s.mu.Unlock()
 	return tok.AccessToken, nil
 }
 

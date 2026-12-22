@@ -90,6 +90,8 @@ type API struct {
 	StreamKeepAlive time.Duration
 	// CatalogueTimeout bounds each tools/list a run's creation makes (D51); default 8 s.
 	CatalogueTimeout time.Duration
+	// CreateBudget bounds the outside calls of one run's creation together (D329, IDP_HOST_CREATE_BUDGET); default DefaultCreateBudget.
+	CreateBudget time.Duration
 	// Surfaces renders a stored surface again for the member who owns it (D313); nil: this host refreshes none. The harness implements it.
 	Surfaces run.SurfaceRefresher
 	// SurfaceRefreshTimeout bounds one refresh as a whole (default 45 s, D317). Only tests set it.
@@ -735,6 +737,10 @@ func (a *API) createRun(r *http.Request, p authorization.Principal, ref, key str
 	if o := doc.Definition.Output; o != nil && isA2A(r.Context()) && o.Delivery == agent.DeliverActivity { // D134
 		return nil, false, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "this agent delivers its answer as an activity, which A2A cannot carry")
 	}
+	// D329: every call to another system from here on shares one budget; the store is read and written under the request's own context
+	r = r.WithContext(a.withCreateBudget(r.Context()))
+	octx, done := outside(r.Context())
+	defer done()
 	var cred *credential.Token
 	// With caller-executed tools the run never reaches the gateway, so it needs no credential.
 	if gw := doc.Effective().Tools.Gateway; opts.ToolExecution == "" && needsGatewayCredential(doc, false) && gw != "" {
@@ -744,7 +750,7 @@ func (a *API) createRun(r *http.Request, p authorization.Principal, ref, key str
 		}
 		if auth.Exchanger != nil {
 			tok, _ := identity.Bearer(r)
-			if cred, err = a.delegate(r.Context(), auth, tok); err != nil {
+			if cred, err = a.delegate(octx, auth, tok); err != nil {
 				a.Log.Warn("token exchange failed", "gateway", gw, "subject", p.Subject, "error", err)
 				return nil, false, transport.Fail(http.StatusForbidden, "DELEGATION_REFUSED", "the authorization server refused to delegate the caller to this host")
 			}
@@ -762,7 +768,7 @@ func (a *API) createRun(r *http.Request, p authorization.Principal, ref, key str
 	// credential, when the release has tools of a gateway the run reaches; a run whose tools the caller executes has none
 	var look Catalogue
 	if opts.ToolExecution == "" {
-		look = a.catalogue(r.Context(), doc.Effective().Tools.Gateway, cred)
+		look = a.catalogue(octx, doc.Effective().Tools.Gateway, cred)
 	}
 	outw := files.outward(r.Context(), p.Tenant, doc, look)
 	opts.RaiseSensitivity(viewLevels) // D202: the level that is screened and stored is the higher of the descriptor's and the ticket's
@@ -822,7 +828,7 @@ func (a *API) createRun(r *http.Request, p authorization.Principal, ref, key str
 	var credErr error
 	if a.CMI != nil && a.CMIAuth.Exchanger != nil && (pol.CMI || keepCred) {
 		tok, _ := identity.Bearer(r)
-		cmiCred, credErr = a.delegate(r.Context(), a.CMIAuth, tok)
+		cmiCred, credErr = a.delegate(octx, a.CMIAuth, tok)
 	}
 	// D32: context from the CMI, resolved for the caller before the run is queued
 	packageID, extra, rewrote, err := a.resolveContext(r, p, doc, in, &input, cmiCred, credErr, keepCred && cmiCred != nil && credErr == nil)
@@ -906,9 +912,14 @@ func (a *API) resolveContext(r *http.Request, p authorization.Principal, doc *ag
 	if !pol.CMI {
 		return "", nil, nil, nil
 	}
+	octx, done := outside(r.Context()) // D329: what is left of the creation's budget, for the calls to other systems
+	defer done()
 	var events []agui.Event // what the stream records of this resolve: the rewrite, then the package (or why there is none)
 	var usage *postgres.RewriteUsage
 	skip := func(reason string, err error) (string, []agui.Event, *postgres.RewriteUsage, error) {
+		if budgetSpent(r.Context(), octx) {
+			reason = budgetReason // whatever step it was that did not come to its end
+		}
 		if pol.OnError == "fail" {
 			return "", nil, nil, transport.Fail(http.StatusBadGateway, "CONTEXT_UNAVAILABLE", "the context infrastructure is unavailable: "+reason)
 		}
@@ -931,7 +942,7 @@ func (a *API) resolveContext(r *http.Request, p authorization.Principal, doc *ag
 	query = cmiclient.CutBytes(query, 4096)
 	bearer := a.CMIKey
 	if a.CMIToken != nil {
-		tok, err := a.CMIToken(r.Context())
+		tok, err := a.CMIToken(octx)
 		if err != nil {
 			return skip("the HOST's own CMI credential could not be obtained", err)
 		}
@@ -942,6 +953,9 @@ func (a *API) resolveContext(r *http.Request, p authorization.Principal, doc *ag
 			return skip("delegation to the CMI refused", credErr)
 		}
 		bearer = cred.AccessToken
+	}
+	if budgetSpent(r.Context(), octx) { // the steps before took it all: neither the model nor the CMI is asked
+		return skip(budgetReason, octx.Err())
 	}
 	// D66: the question of a thread that has earlier turns is rewritten before the first retrieval, when the release lets the
 	// HOST. The managed model call falls back to the original question; the event says what the query was and why. The tenant's
@@ -956,7 +970,7 @@ func (a *API) resolveContext(r *http.Request, p authorization.Principal, doc *ag
 				a.Log.Warn("the tenant's policy could not be read; the question is not rewritten", "error", err)
 			} else {
 				pi.BlockedPatterns = policy.BlockedPatterns // D28
-				out := a.Rewriter.RewriteQuestion(r.Context(), doc.Effective(), pi)
+				out := a.Rewriter.RewriteQuestion(octx, doc.Effective(), pi)
 				if out.Query != query {
 					input.ContextQuery = out.Query // a refresh asks the same question again
 				}
@@ -981,7 +995,7 @@ func (a *API) resolveContext(r *http.Request, p authorization.Principal, doc *ag
 			MaxItems  int `json:"maxItems,omitempty"`
 		}{MaxTokens: pol.MaxTokens, MaxItems: pol.MaxItems}
 	}
-	pkg, err := a.CMI.Resolve(r.Context(), bearer, req)
+	pkg, err := a.CMI.Resolve(octx, bearer, req)
 	if err != nil {
 		return skip("resolve failed", err)
 	}
@@ -1074,11 +1088,16 @@ func withA2A(ctx context.Context) context.Context { return context.WithValue(ctx
 
 func isA2A(ctx context.Context) bool { v, _ := ctx.Value(a2aKey{}).(bool); return v }
 
-// delegate exchanges the caller's token; the HOST's own actor token is cached until it is close to expiry.
+// delegate exchanges the caller's token; the HOST's own actor token is cached until it is close to expiry. The wait for another caller that is getting
+// it ends with ctx.
 func (a *API) delegate(ctx context.Context, auth GatewayAuth, subjectToken string) (*credential.Token, error) {
 	actor := ""
 	if auth.ActorToken {
-		a.actorMu <- struct{}{}
+		select {
+		case a.actorMu <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 		if a.actorToken == nil || time.Until(a.actorToken.ExpiresAt) < 30*time.Second {
 			tok, err := auth.Exchanger.ClientCredentials(ctx)
 			if err != nil {

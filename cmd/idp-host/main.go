@@ -27,6 +27,8 @@
 //	IDP_HOST_MEMBER_ROLES        comma-separated roles of the people who use the HOST as themselves; only they get the knowledge tools (D68);
 //	                             none set: nobody does
 //	IDP_HOST_REWRITE_TIMEOUT     how long the model call that rewrites a follow-up question may take, in all (default 8s, D66);
+//	IDP_HOST_CREATE_BUDGET       how long the outside calls of one run's creation may take together: token exchanges, tool catalogues, the rewrite,
+//	                             the CMI (default 20s, D329); a caller must wait at least 5 s longer than this
 //	IDP_HOST_OWNER_RUN_SHARE     how much of a tenant's concurrent runs one owner may have, in percent (0 to 100; default 0: no limit per owner; D320);
 //	                             it overrides runs.ownerShare of the file; leave it off where one identity stands for many people
 //	IDP_HOST_STOP_GRACE          on SIGTERM, how long runs in progress may finish before they are cut short (default 20s, D47);
@@ -475,9 +477,13 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 	if err != nil {
 		return fmt.Errorf("IDP_HOST_LEASE: %w", err)
 	}
-	rewriteTimeout, err := time.ParseDuration(env("IDP_HOST_REWRITE_TIMEOUT", "8s"))
-	if err != nil || rewriteTimeout <= 0 {
-		return fmt.Errorf("IDP_HOST_REWRITE_TIMEOUT: want a duration such as 8s, got %q", env("IDP_HOST_REWRITE_TIMEOUT", ""))
+	rewriteTimeout, err := positiveDuration("IDP_HOST_REWRITE_TIMEOUT", harness.DefaultRewriteTimeout)
+	if err != nil {
+		return err
+	}
+	createBudget, err := positiveDuration("IDP_HOST_CREATE_BUDGET", api.DefaultCreateBudget)
+	if err != nil {
+		return err
 	}
 	stopGrace, err := time.ParseDuration(env("IDP_HOST_STOP_GRACE", "20s"))
 	if err != nil || stopGrace < 0 {
@@ -526,7 +532,7 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 		wg.Wait()
 		return nil
 	}
-	srvAPI := &api.API{OutputSettings: settings, Files: filePolicy, Store: store, Auth: verifier, Gateways: gatewayAuth, Providers: registry.Names(), Log: log, Metrics: metrics, Version: version, CMI: cmiClient, CMIKey: cmiKey, CMIToken: cmiToken, CMIAuth: cmiAuth}
+	srvAPI := &api.API{OutputSettings: settings, Files: filePolicy, Store: store, Auth: verifier, Gateways: gatewayAuth, Providers: registry.Names(), Log: log, Metrics: metrics, Version: version, CMI: cmiClient, CMIKey: cmiKey, CMIToken: cmiToken, CMIAuth: cmiAuth, CreateBudget: createBudget}
 	srvAPI.Surfaces = &harness.SurfaceRefresher{Gateways: gateways}             // D313: a member's refresh binds with the code and the gateways of the runs
 	for _, role := range strings.Split(env("IDP_HOST_MEMBER_ROLES", ""), ",") { // D68: who may have the knowledge tools; none configured: nobody
 		if role = strings.TrimSpace(role); role != "" {
@@ -632,6 +638,16 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 	err = srv.Shutdown(sctx)
 	wg.Wait()
 	return err
+}
+
+// positiveDuration reads a time limit from the environment: a duration above zero, or def when the variable is not set.
+func positiveDuration(name string, def time.Duration) (time.Duration, error) {
+	v := env(name, def.String())
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("%s: want a duration such as %s, got %q", name, def, v)
+	}
+	return d, nil
 }
 
 // openaiConfig is the adapter's configuration from the provider's entry (D198: the stream limit is the operator's to set).

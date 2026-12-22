@@ -161,6 +161,8 @@ provider 的 `retry` 与 `idleTimeoutSeconds`（ADR D45、D46）都可以不配�
 
 **创建运行的上限与每个成员的份额（ADR D320–D322，契约不变，没有迁移）。** 租户策略 `maxConcurrentRuns`（缺省 10）管整个租户；部署配置 `runs.ownerShare`（环境变量 `IDP_HOST_OWNER_RUN_SHARE` 优先，API 与 worker 都要设）再限制**一个属主**最多占其中百分之几：上限是 `ceil(租户上限 × 份额 / 100)`，至少 1；`0`（缺省）不限，租户上限为 0 时也不限。子运行算在父运行的属主名下；评测运行和它下面的子运行都不算。超过时 429 `QUOTA_EXCEEDED`，"the member's limit of N concurrent runs is reached"；子智能体的委派超过时照旧变成工具错误 "delegation refused"。数和插入是一步（每个租户一把事务级的锁）：并发的创建不会冲破上限；排队超过 5 秒是 503 `UNAVAILABLE`，稍后重试。
 
+**创建运行等多久（ADR D328–D330，契约不变，没有迁移）。** 创建运行的请求里对外的调用——换网关与 CMI 的令牌、读每个网关的工具目录、改写问题、向 CMI 解析——共用一份时间：`IDP_HOST_CREATE_BUDGET`，缺省 `20s`，要大于零，否则启动时拒绝。每一项仍有自己的上限（换令牌 10 秒、目录每个网关 8 秒、改写 `IDP_HOST_REWRITE_TIMEOUT` 8 秒、解析 10 秒），再被剩下的时间截短。用尽时：换网关令牌照旧是 403 `DELEGATION_REFUSED`，读不到的目录照旧算"会把内容送出去"；到了上下文这一步，`onError: skip` 的运行不带上下文照常创建，`idp.host/context.skipped` 的 `reason` 是 `the time the HOST gives the outside calls of a run's creation ran out`，`fail` 的是 502 `CONTEXT_UNAVAILABLE`。入库不算在内，它最多另等 5 秒（租户的创建轮流进行）。**调用方的超时要大于这两者之和**：idp-workspace 等 30 秒（`targets.host.createTimeout`），调大预算时它也要跟着调。调用方断开时创建随之取消，不留下运行；同一个 `Idempotency-Key` 再发一次照常创建。唯一的例外是断开时提交已经发出：运行可能已经建好，用自己给的 `runId` 去 `GET /v1/runs/{id}` 可以知道。`/ag-ui` 的事件流不受这份时间限制。
+
 **什么时候不要打开份额：** 属主是令牌的 `sub`，份额对每个属主都一样，**没有豁免名单**。一个身份代表很多人的地方不要打开：idp-workspace 的 `static` 模式（所有成员共用一个服务令牌）；作为 A2A 的接收方，对端 HOST 用一个配置好的凭据来委派（它的所有成员在这里是同一个属主）。用客户端凭据的服务（如 idp-eer）最多占到份额那么多。令牌交换模式的部署应当打开，例如 60。
 
 **工具调用的编号（ADR D323–D325，契约不变，没有迁移）。** 编号是供应商写的，HOST 原样保留；同一次回答、同一次运行或同一个会话里已经用过的编号，在写下任何东西之前换成 HOST 自己的 `call_<32 位十六进制>`，消息、记录、事件、结果和发回供应商的历史用的都是同一个。不要从工具消息的编号里推出调用编号：两者按 `toolCallId` 配对，工具消息的编号通常是 `tool_<调用编号>`，但不保证。
