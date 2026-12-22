@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -168,6 +169,9 @@ func (x *renv) rows() string {
 
 func (x *renv) asked() string { return fmt.Sprint(x.mcpDeleg.Lists(), len(x.mcpDeleg.Calls())) }
 
+// runEnds is the part of the budget notice that depends on the moment a run was made.
+var runEnds = regexp.MustCompile(`The run ends at [0-9TZ:.+-]+ \([^)]*\)\.`)
+
 // F1
 func TestAfterARefreshTheNextTurnSendsTheModelWhatItWouldHaveSentWithoutIt(t *testing.T) {
 	x := refreshEnv(t)
@@ -191,8 +195,12 @@ func TestAfterARefreshTheNextTurnSendsTheModelWhatItWouldHaveSentWithoutIt(t *te
 	if len(bodies) != 4 {
 		t.Fatalf("%d model requests", len(bodies))
 	}
-	if bodies[2] != bodies[3] {
+	// the budget notice names the run's deadline to the second and the minutes left: two runs made one after the other may fall on either side of a
+	// second, which is the clock's doing and not the refresh's
+	if without, with := runEnds.ReplaceAllString(bodies[2], "The run ends at T."), runEnds.ReplaceAllString(bodies[3], "The run ends at T."); without != with {
 		t.Errorf("the turn after a refresh differs\nwithout %s\nwith    %s", bodies[2], bodies[3])
+	} else if !runEnds.MatchString(bodies[2]) {
+		t.Errorf("the budget notice is not where this test looks for the clock: %s", bodies[2])
 	}
 	if got := valuesIn(bodies[3]); got != nil {
 		t.Errorf("data in the model request: %v", got)
