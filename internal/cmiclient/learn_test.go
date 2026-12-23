@@ -174,3 +174,48 @@ func TestLearnTellsAnAnswerTheLimitCut(t *testing.T) {
 		})
 	}
 }
+
+// D346: what is reported is the model call and nothing around it: not the reading of the known facts, which is the CMI's time, and not an extraction that
+// asked no model.
+func TestLearnReportsTheModelCallAndOnlyIt(t *testing.T) {
+	const whole = `{"facts":[{"key":"city","value":"Chengdu","statement":"The user lives in Chengdu"}]}`
+	learn := func(t *testing.T, ctx context.Context, message string) (calls []memfacts.Call, outs []string, listed, reported time.Time) {
+		f := &fakeFacts{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet { // the known facts take a while
+				time.Sleep(60 * time.Millisecond)
+				listed = time.Now()
+			}
+			f.handler(w, r)
+		}))
+		defer srv.Close()
+		r := newLearner(t, &scripted{answer: whole, stop: model.StopEnd, usage: model.Usage{PromptTokens: 912, CompletionTokens: 125}}, f)
+		r.Client = &Client{Endpoint: srv.URL, HTTP: srv.Client()}
+		x := exchange()
+		x.Message = message
+		x.ModelCall = func(c memfacts.Call) { calls, reported = append(calls, c), time.Now() }
+		outs, _ = r.Learn(ctx, x, nil)
+		return calls, outs, listed, reported
+	}
+	t.Run("the call", func(t *testing.T) {
+		calls, outs, listed, reported := learn(t, context.Background(), "I live in Chengdu")
+		if len(calls) != 1 || calls[0].Err != nil || calls[0].Usage.PromptTokens != 912 || calls[0].Usage.CompletionTokens != 125 || strings.Join(outs, ",") != "fact_created" {
+			t.Fatalf("%+v %v", calls, outs)
+		}
+		if since := reported.Sub(listed); calls[0].Latency > since { // the call began after the CMI had answered
+			t.Errorf("the call took %v, and only %v had passed since the known facts were read", calls[0].Latency, since)
+		}
+	})
+	t.Run("an empty message", func(t *testing.T) {
+		if calls, outs, _, _ := learn(t, context.Background(), "  "); len(calls) != 0 || strings.Join(outs, ",") != "no_facts" {
+			t.Fatalf("%+v %v", calls, outs)
+		}
+	})
+	t.Run("the context is over", func(t *testing.T) { // mode both and a CMI that does not answer: the turn's record has used up the time of both
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if calls, outs, _, _ := learn(t, ctx, "I live in Chengdu"); len(calls) != 0 || strings.Join(outs, ",") != "extract_failed" {
+			t.Fatalf("%+v %v", calls, outs)
+		}
+	})
+}

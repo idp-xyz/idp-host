@@ -18,7 +18,9 @@ import (
 	"idp-host/internal/credential"
 	"idp-host/internal/memfacts"
 	"idp-host/internal/model"
+	"idp-host/internal/observability"
 	"idp-host/internal/run"
+	"idp-host/internal/worker"
 )
 
 type cmiSpy struct {
@@ -45,14 +47,31 @@ func newCMISpy(t *testing.T, status int) (*cmiSpy, *cmiclient.Client) {
 
 // countMetrics is a harness.Metrics that also counts memory writes by outcome.
 type countMetrics struct {
-	mu       sync.Mutex
-	outcomes []string
+	mu          sync.Mutex
+	outcomes    []string
+	extractions []extractionCall
+	steps       []string // provider and outcome of every StepFinished
 }
 
-func (m *countMetrics) StepFinished(string, string, string, time.Duration, model.Usage) {}
-func (m *countMetrics) ToolCall(string, string, time.Duration)                          {}
-func (m *countMetrics) RunFinished(string)                                              {}
-func (m *countMetrics) Guard(string, string)                                            {}
+type extractionCall struct {
+	outcome string
+	latency time.Duration
+	usage   model.Usage
+}
+
+func (m *countMetrics) StepFinished(provider, _, outcome string, _ time.Duration, _ model.Usage) {
+	m.mu.Lock()
+	m.steps = append(m.steps, provider+" "+outcome)
+	m.mu.Unlock()
+}
+func (m *countMetrics) ExtractionCall(outcome string, latency time.Duration, usage model.Usage) {
+	m.mu.Lock()
+	m.extractions = append(m.extractions, extractionCall{outcome, latency, usage})
+	m.mu.Unlock()
+}
+func (m *countMetrics) ToolCall(string, string, time.Duration) {}
+func (m *countMetrics) RunFinished(string)                     {}
+func (m *countMetrics) Guard(string, string)                   {}
 func (m *countMetrics) MemoryWrite(outcome string) {
 	m.mu.Lock()
 	m.outcomes = append(m.outcomes, outcome)
@@ -243,11 +262,16 @@ func TestRememberDelegationWithoutAStoredCredentialWritesNothing(t *testing.T) {
 	}
 }
 
+const factModelTakes = 5 * time.Millisecond
+
+var factModelUses = model.Usage{PromptTokens: 912, CompletionTokens: 125, ReasoningTokens: 7}
+
 type factModel struct{ answer string }
 
 func (factModel) Name() string { return "facts" }
 func (f factModel) Complete(context.Context, model.Request, func(model.Delta)) (*model.Response, error) {
-	r := &model.Response{}
+	time.Sleep(factModelTakes)
+	r := &model.Response{StopReason: model.StopEnd, Usage: factModelUses}
 	r.Message.Content = f.answer
 	return r, nil
 }
@@ -337,5 +361,119 @@ func TestRememberSaysThatTheLimitCutAnExtraction(t *testing.T) {
 	line := logs.String()
 	if !strings.Contains(line, `msg="facts not learned"`) || !strings.Contains(line, "outcomes=[extract_truncated]") || !strings.Contains(line, "598") || !strings.Contains(line, "437") || strings.Contains(line, "PRIVATE-WORDS") {
 		t.Fatalf("%s", line)
+	}
+}
+
+type failingFactModel struct{}
+
+func (failingFactModel) Name() string { return "facts" }
+func (failingFactModel) Complete(context.Context, model.Request, func(model.Delta)) (*model.Response, error) {
+	time.Sleep(factModelTakes)
+	return nil, &model.Error{Code: "transport", Retryable: true}
+}
+
+// D346: an extraction's model call is counted on its own: whether the provider answered, for how long, for how many tokens. What became of the answer is
+// what the memory outcome says, as before; and the call is no step of a run.
+func TestAnExtractionsModelCallIsCounted(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		provider model.Provider
+		outcome  string
+		usage    model.Usage
+		memory   string
+	}{
+		{"facts", factModel{`{"facts":[{"key":"city","value":"Chengdu","statement":"The user lives in Chengdu"}]}`}, "answered", factModelUses, "fact_created"},
+		{"the provider fails", failingFactModel{}, "error", model.Usage{}, "extract_failed"},
+		{"the answer is cut", cutFactModel{}, "answered", model.Usage{CompletionTokens: 598, ReasoningTokens: 437}, "extract_truncated"},
+		{"the answer is not JSON", factModel{"not json"}, "answered", factModelUses, "extract_failed"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := setup(t)
+			_, cmi := newCMISpy(t, 201)
+			mt := &countMetrics{}
+			e.h.Metrics = mt
+			r := factRememberer(cmi, "facts")
+			r.Extractor = &memfacts.Extractor{Provider: c.provider, Model: "m"}
+			e.h.Remember = r
+			if m := runRemembered(t, e, cmiAgent(), user("I live in Chengdu"), nil); m.status != run.StatusCompleted {
+				t.Fatal(m.status)
+			}
+			if len(mt.extractions) != 1 || mt.extractions[0].outcome != c.outcome || mt.extractions[0].usage != c.usage {
+				t.Fatalf("%+v", mt.extractions)
+			}
+			if _, instant := c.provider.(cutFactModel); !instant && mt.extractions[0].latency < factModelTakes {
+				t.Errorf("the call took %v", mt.extractions[0].latency)
+			}
+			if strings.Join(mt.outcomes, ",") != c.memory {
+				t.Errorf("memory outcomes %v, want %s", mt.outcomes, c.memory)
+			}
+			if len(mt.steps) != 1 || strings.HasPrefix(mt.steps[0], "facts ") {
+				t.Errorf("steps %v: the run has one, and the extraction is none", mt.steps)
+			}
+		})
+	}
+}
+
+func TestNoExtractionNoModelCallIsCounted(t *testing.T) {
+	for name, change := range map[string]func(*cmiclient.Remember){
+		"a mode without facts": func(r *cmiclient.Remember) { r.Mode = "turns" },
+		"no extractor":         func(r *cmiclient.Remember) { r.Extractor = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := setup(t)
+			_, c := newCMISpy(t, 201)
+			mt := &countMetrics{}
+			e.h.Metrics = mt
+			r := factRememberer(c, "facts")
+			change(r)
+			e.h.Remember = r
+			if m := runRemembered(t, e, cmiAgent(), user("I live in Chengdu"), nil); m.status != run.StatusCompleted || len(mt.outcomes) != 1 || len(mt.extractions) != 0 {
+				t.Fatalf("%s %v %+v", m.status, mt.outcomes, mt.extractions)
+			}
+		})
+	}
+}
+
+// A Metrics that counts no extractions, and no Metrics at all: the facts are learned as before.
+func TestTheExtractionNeedsNoMetrics(t *testing.T) {
+	for name, metrics := range map[string]Metrics{"without the interface": struct{ Metrics }{&countMetrics{}}, "none": nil} {
+		t.Run(name, func(t *testing.T) {
+			e := setup(t)
+			spy, c := newCMISpy(t, 201)
+			e.h.Metrics = metrics
+			e.h.Remember = factRememberer(c, "facts")
+			m := runRemembered(t, e, cmiAgent(), user("我最喜欢青色"), nil)
+			if m.status != run.StatusCompleted || !strings.Contains(strings.Join(spy.bodies, ""), `"key":"favourite_colour"`) {
+				t.Fatalf("%s %v", m.status, spy.bodies)
+			}
+		})
+	}
+}
+
+// The harness asks its Metrics whether it counts extractions, so a method that is not quite the one asked for is a metric that is silently absent: the real one
+// is run here.
+func TestAnExtractionIsInTheExposition(t *testing.T) {
+	e := setup(t)
+	_, c := newCMISpy(t, 201)
+	reg := observability.NewMetrics()
+	e.h.Metrics = worker.NewMetrics(reg)
+	e.h.Remember = factRememberer(c, "facts")
+	runRemembered(t, e, cmiAgent(), user("我最喜欢青色"), nil)
+	var b strings.Builder
+	reg.Write(&b)
+	out := b.String()
+	for _, want := range []string{
+		`idp_host_extraction_calls_total{outcome="answered"} 1`, `idp_host_extraction_tokens_total{kind="prompt"} 912`, `idp_host_extraction_tokens_total{kind="completion"} 125`,
+		`idp_host_extraction_tokens_total{kind="reasoning"} 7`, "idp_host_extraction_seconds_count 1", `idp_host_memory_writes_total{outcome="fact_created"} 1`,
+	} {
+		if !strings.Contains(out, want+"\n") {
+			t.Errorf("missing %s", want)
+		}
+	}
+	if strings.Contains(out, `provider="facts"`) {
+		t.Error("the extraction is in the series of the runs' model calls")
+	}
+	if t.Failed() {
+		t.Log(out)
 	}
 }

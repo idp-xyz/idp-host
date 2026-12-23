@@ -62,6 +62,8 @@ type Exchange struct {
 	At                              time.Time
 	// Skip, when set, is asked before every attempt: true means the run was erased (H6) and nothing is sent.
 	Skip func(context.Context) bool
+	// ModelCall, when set, is told of the model call that extracts the facts, when one is made (D346).
+	ModelCall func(memfacts.Call)
 }
 
 // Scope, Provenance and Validity are the parts of the CMI MemoryRecord the HOST writes.
@@ -348,7 +350,7 @@ func (r *Remember) Learn(ctx context.Context, x Exchange, subjectToken func(cont
 	if err != nil {
 		return []string{OutcomeAuthFailed}, err
 	}
-	facts, err := r.Extractor.Extract(ctx, Cut(x.Message, r.maxChars()), r.known(ctx, first, x.Subject))
+	facts, err := r.Extractor.Extract(ctx, Cut(x.Message, r.maxChars()), r.known(ctx, first, x.Subject), x.ModelCall)
 	if errors.Is(err, memfacts.ErrTruncated) {
 		return []string{OutcomeExtractTruncated}, err
 	}

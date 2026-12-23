@@ -20,6 +20,9 @@ type Metrics struct {
 	guards      *observability.CounterVec
 	Claims      *observability.CounterVec
 	memory      *observability.CounterVec
+	extractions *observability.CounterVec // D346
+	extractTok  *observability.CounterVec
+	extractSec  *observability.HistogramVec
 	interrupted *observability.CounterVec // D47
 	authNeeded  *observability.CounterVec // D61
 	// the events of file delivery (D268)
@@ -45,6 +48,9 @@ func NewMetrics(m *observability.Metrics) *Metrics {
 		delMismatch: m.Counter("idp_host_delivery_mismatch_total", "Commits whose delivered file is not the stage that was committed (D268): an alarm."),
 		withheld:    m.Counter("idp_host_file_withheld_total", "Files that were not delivered, by reason (D268).", "reason"),
 		memory:      m.Counter("idp_host_memory_writes_total", "Memory written to the CMI after completed runs, by outcome: of a record (written, replayed), of a fact (fact_created, fact_updated, fact_unchanged, fact_stale), of the extraction of facts (no_facts, extract_failed, extract_truncated: the output limit cut the model's answer), of either (rejected, failed, auth_failed, no_credential, refused_erasing, skipped_erased).", "outcome"),
+		extractions: m.Counter("idp_host_extraction_calls_total", "Model calls of the fact extraction, by whether the provider answered (answered: idp_host_memory_writes_total says what became of the answer) or the call failed (error, a timeout included). They are in no idp_host_model_* series and are not charged to the tenant's token budget.", "outcome"),
+		extractTok:  m.Counter("idp_host_extraction_tokens_total", "Tokens of the fact extraction's model calls as the provider reported them, by kind (prompt, completion, reasoning: the part of completion spent thinking). A call that failed or was cut by its deadline reports none.", "kind"),
+		extractSec:  m.Histogram("idp_host_extraction_seconds", "Latency of the fact extraction's model calls, failed ones included.", observability.DurationBuckets),
 	}
 }
 
@@ -79,6 +85,20 @@ func (m *Metrics) ToolInterrupted(resent bool, reason string) {
 
 // MemoryWrite counts one remember attempt by outcome (ADR-0001 D33).
 func (m *Metrics) MemoryWrite(outcome string) { m.memory.Inc(outcome) }
+
+// ExtractionCall implements the harness's extractionMetrics (D346).
+func (m *Metrics) ExtractionCall(outcome string, latency time.Duration, usage model.Usage) {
+	m.extractions.Inc(outcome)
+	m.extractSec.Observe(latency.Seconds())
+	for _, t := range []struct {
+		kind string
+		n    int
+	}{{"prompt", usage.PromptTokens}, {"completion", usage.CompletionTokens}, {"reasoning", usage.ReasoningTokens}} {
+		if t.n > 0 {
+			m.extractTok.Add(float64(t.n), t.kind)
+		}
+	}
+}
 
 // AuthorizationRequired implements the harness's authorizationMetrics (D61).
 func (m *Metrics) AuthorizationRequired() { m.authNeeded.Inc() }

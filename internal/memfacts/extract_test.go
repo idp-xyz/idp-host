@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"idp-host/internal/model"
 )
@@ -109,6 +110,96 @@ func TestOnlyAnAnswerThatTheLimitCutIsTruncated(t *testing.T) {
 			}
 			if c.truncated && (!strings.Contains(err.Error(), "598") || !strings.Contains(err.Error(), "437")) {
 				t.Errorf("the error does not say how many tokens were written and how many of them were thinking: %v", err)
+			}
+		})
+	}
+}
+
+// callProvider is a provider that takes its time, and gives what it is told to: a response, an error, or both.
+type callProvider struct {
+	resp  *model.Response
+	err   error
+	wait  time.Duration
+	asked int
+}
+
+func (p *callProvider) Name() string { return "calls" }
+func (p *callProvider) Complete(ctx context.Context, _ model.Request, _ func(model.Delta)) (*model.Response, error) {
+	p.asked++
+	select {
+	case <-time.After(p.wait):
+		return p.resp, p.err
+	case <-ctx.Done():
+		return nil, &model.Error{Code: "canceled"}
+	}
+}
+
+func answering(text, stop string) *model.Response {
+	r := &model.Response{StopReason: stop, Usage: model.Usage{PromptTokens: 912, CompletionTokens: 125, ReasoningTokens: 7}}
+	r.Message.Content = text
+	return r
+}
+
+// D346: the one model call of an extraction is reported: how long it took, what it used, and whether the provider answered. What the answer was worth is not
+// this report's to say.
+func TestTheModelCallOfAnExtractionIsReported(t *testing.T) {
+	const took = 5 * time.Millisecond
+	used := model.Usage{PromptTokens: 912, CompletionTokens: 125, ReasoningTokens: 7}
+	boom := errors.New("boom")
+	for _, c := range []struct {
+		name     string
+		provider callProvider
+		timeout  time.Duration
+		failed   bool
+		usage    model.Usage
+	}{
+		{"facts", callProvider{resp: answering(`{"facts":[{"key":"city","value":"Chengdu","statement":"s"}]}`, model.StopEnd)}, 0, false, used},
+		{"no facts", callProvider{resp: answering(`{"facts":[]}`, model.StopEnd)}, 0, false, used},
+		{"cut by the limit", callProvider{resp: answering(`{"facts":[{"key":"ci`, model.StopLength)}, 0, false, used},
+		{"not JSON", callProvider{resp: answering("I would rather not", model.StopEnd)}, 0, false, used},
+		{"the provider fails", callProvider{err: boom}, 0, true, model.Usage{}},
+		{"the provider fails and says what it used", callProvider{resp: answering("", model.StopOther), err: boom}, 0, true, used},
+		{"the deadline cuts the call", callProvider{resp: answering(`{"facts":[]}`, model.StopEnd), wait: time.Minute}, 300 * time.Millisecond, true, model.Usage{}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := c.provider
+			if p.wait == 0 {
+				p.wait = took
+			}
+			var calls []Call
+			_, err := (&Extractor{Provider: &p, Model: "m", Timeout: c.timeout}).Extract(context.Background(), "I live in Chengdu", nil, func(call Call) { calls = append(calls, call) })
+			if len(calls) != 1 || p.asked != 1 {
+				t.Fatalf("%d calls reported, %d made (%v)", len(calls), p.asked, err)
+			}
+			if got := calls[0]; (got.Err != nil) != c.failed || got.Usage != c.usage || got.Latency < took {
+				t.Errorf("%+v", got)
+			}
+		})
+	}
+}
+
+// D346: what made no call reports none. A context that is over before the call is not the provider's error, and the provider is not asked.
+func TestAnExtractionWithoutAModelCallReportsNone(t *testing.T) {
+	over, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, c := range []struct {
+		name    string
+		ctx     context.Context
+		message string
+		failed  bool
+	}{
+		{"the context is over", over, "I live in Chengdu", true},
+		{"an empty message", context.Background(), " \n", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := &callProvider{resp: answering(`{"facts":[]}`, model.StopEnd)}
+			var calls []Call
+			facts, err := (&Extractor{Provider: p, Model: "m"}).Extract(c.ctx, c.message, nil, func(call Call) { calls = append(calls, call) })
+			if len(calls) != 0 || p.asked != 0 || len(facts) != 0 || (err != nil) != c.failed {
+				t.Fatalf("%+v reported, %d made, %v %v", calls, p.asked, facts, err)
+			}
+			if c.failed && !errors.Is(err, context.Canceled) {
+				t.Errorf("the error does not say why: %v", err)
 			}
 		})
 	}

@@ -3500,7 +3500,7 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 
 **没有量的：** 关掉思考之后提取出的事实质量，只在一轮对话上看过（8 条对 8 条），没有在记忆的数据集上比较过。600 的上限不随 `maxFacts`（最多 20）变，很多条长事实在关掉思考之后仍可能被截断；现在看得见，没有改上限。
 
-**没有做：** 提取的用量记账（`Usage` 只进截断的那条错误文字，不进运行的账，那是"后台调用的成本算不算运行的"，另议）；给提取配强度的设置（只有两处，都该是 `off`）。仓库里没有规则读 `idp_host_memory_writes_total`，提取一直失败时的迹象是日志的警告与这个指标。
+**没有做：** 提取的用量不计入租户的每日 token 预算（第 34 批起它的调用次数、token 与耗时有自己的指标，为什么不计入、由谁决定见 D346）；给提取配强度的设置（只有两处，都该是 `off`）。仓库里没有规则读 `idp_host_memory_writes_total`，提取一直失败时的迹象是日志的警告与这个指标。
 
 **升级须知：** 没有迁移，退回上一版直接换程序。**提取用的模型如果不收 `none`，升级后每次提取都是 400**（以前什么都不发，是成功的）：`openai-responses` 上给它的 `effort.off` 写一个片段，`{reasoning: {effort: minimal}}` 或 `low`，或者换一个模型；`openai` 种类上，写了 `reasoningEffort: true` 的供应商从此对提取也发 `reasoning_effort: "none"`，它的模型不收的，去掉这个开关、按模型写片段（D142）。看 `idp_host_memory_writes_total{outcome="extract_failed"}` 有没有在升级后涨起来。
 
@@ -3515,3 +3515,30 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 | 先解析（改成到了上限就不解析） | 前三个里完整 JSON 的那几种 |
 | 只有 `length` 才算（改成解不开就算） | TestOnlyAnAnswerThatTheLimitCutIsTruncated、TestLearnTellsAnAnswerTheLimitCut、TestLearnOutcomes |
 | 错误文字里的 token 数；`Learn` 里的映射 | 与第二行相同的四个；TestLearnTellsAnAnswerTheLimitCut、TestRememberSaysThatTheLimitCutAnExtraction |
+
+## 事实提取的模型调用有自己的指标（第 34 批；D346；决策人委托维护方决定；补 D34、D345；设计在平台仓库 `docs/adr/leftovers-2-design.md`，第 7.1、7.2 节优先于第 3 节；契约不变，没有迁移）
+
+| 条目 | 决定 | 来源 |
+| --- | --- | --- |
+| D346 | **事实提取的那次模型调用，次数、token、耗时各有一个自己的指标；现有的指标一个不动。** 提取直接调 `Provider.Complete`，不经过 `StepFinished`，所以以前哪个模型指标里都没有它，看不出它调了多少次、用了多少。`idp_host_extraction_calls_total{outcome}`：`answered` 是供应商答了，答案后来是存成了事实、解不开还是被截断，由 `idp_host_memory_writes_total` 说；`error` 是调用失败，**包括超时**，也包括适配器读不懂的应答。`idp_host_extraction_tokens_total{kind}`：`prompt`、`completion`、`reasoning`（`completion` 里思考的部分），供应商报了大于 0 的才有。`idp_host_extraction_seconds`：只是那一次调用的耗时，不含读已知事实。**为什么不走 `StepFinished`**：`idp_host_model_seconds` 与 `idp_host_model_tokens_total` 没有 `outcome` 标签，提取用的供应商与模型和智能体的一样时（平台自己的配置就是），会并进主步骤的系列，分不出来。**在哪里报**：`Exchange.ModelCall` 是按运行给的函数（像 `Skip`），`harness.remember` 设它，`Learn` 交给 `Extract`，紧贴着 `Provider.Complete` 报；不放在 `Extractor` 上，所有运行共用一个。指标对象用可选的接口（像 `MemoryWrite`）认，没有实现的照常工作。**没有调用就不报**：空消息；以及轮到它时上下文已经结束的——模式 `both` 而 CMI 不通时，写回合与读已知事实能把共用的 30 秒几乎用完，那不是供应商的错。这时也不再去问模型，结果仍是 `extract_failed`，日志写明没有问。 | 设计 §7.1、§7.2 |
+
+**知道的限度：** 失败的调用 token 记 0：每个适配器出错时都不返回应答，被期限切断的调用用掉的 token 没有人报，所以这个指标比供应商的账单少这一部分。上下文还剩一点时间才开始的调用，被 HOST 自己的期限切断，算 `error`，尽管慢的可能是 CMI：和 `idp_host_memory_writes_total` 的 `failed` 一起看。
+
+**没有做，留给负责人决定：提取的 token 计不计入租户的每日预算。** 主步骤与问题改写计入：每次调用在 `run_steps` 有一行，`tokensLastDay` 对过去 24 小时的行求和、与策略的 `tokensPerDay` 比，`runs.tokens_used` 管单次运行的上限。提取在运行终结之后才跑，不写 `run_steps`，两处都不计。补一行做得到，但租户看得见后果：开了事实提取的租户会比现在更早碰到每日上限。先让数字看得见，再定。**也没有做：** 追踪的 span——运行的 `traceparent` 存着，`observability.ContinueTrace` 也在，只是还没有传给这个后台协程；运行的事件里不加提取的用量（运行已经终结，读事件流的人不会再读）。
+
+**升级须知：** 没有迁移，没有配置；多三个指标，原有的面板与告警读到的数不变。
+
+**先跑红的测试：** `memfacts`：TestTheModelCallOfAnExtractionIsReported、TestAnExtractionWithoutAModelCallReportsNone（上下文已经结束的）；`cmiclient`：TestLearnReportsTheModelCallAndOnlyIt（那次调用、上下文已经结束的）；`harness`：TestAnExtractionsModelCallIsCounted、TestAnExtractionIsInTheExposition（用真正的 `worker.Metrics` 跑一遍：可选的接口对不上时指标会悄悄消失）；`worker`：TestExtractionCallsAreCounted。**护栏，改之前就是绿的：** 空消息、模式不含 facts、没有配提取器都不报（TestNoExtractionNoModelCallIsCounted 等）；没有实现接口的、没有指标的照常学到事实（TestTheExtractionNeedsNoMetrics）。
+
+**移除行（跑过：拿掉控制，指定的测试变红，再恢复）：**
+
+| 拿掉 | 变红 |
+| --- | --- |
+| `Extract` 里的上报；`Learn` 里的交接 | TestTheModelCallOfAnExtractionIsReported（只有前者）、TestLearnReportsTheModelCallAndOnlyIt、TestAnExtractionsModelCallIsCounted、TestAnExtractionIsInTheExposition |
+| 应答是 nil 时不取用量 | TestExtractFailuresAreErrorsNotFacts、TestLearnOutcomes（空指针）、TestAnExtractionsModelCallIsCounted（供应商失败） |
+| 出错但带着应答的，用量照报（改成只在成功时取） | TestTheModelCallOfAnExtractionIsReported（the provider fails and says what it used） |
+| 上下文已经结束的不调不报 | TestAnExtractionWithoutAModelCallReportsNone、TestLearnReportsTheModelCallAndOnlyIt |
+| 紧贴着那次调用（改成在 `Learn` 里围着 `Extract`） | TestLearnReportsTheModelCallAndOnlyIt：空消息的、上下文已经结束的，耗时的那条也红（60.9 毫秒，而读完已知事实之后只过了 0.24 毫秒）；TestNoExtractionNoModelCallIsCounted（没有提取器） |
+| 失败记 `error` | TestAnExtractionsModelCallIsCounted（供应商失败） |
+| `worker.Metrics` 的方法与接口一致 | TestAnExtractionIsInTheExposition |
+| 没有报的种类没有系列 | TestExtractionCallsAreCounted |

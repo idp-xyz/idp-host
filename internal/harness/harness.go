@@ -34,6 +34,7 @@ import (
 	"idp-host/internal/ctxwin"
 	"idp-host/internal/guard"
 	"idp-host/internal/mcpclient"
+	"idp-host/internal/memfacts"
 	"idp-host/internal/model"
 	"idp-host/internal/observability"
 	"idp-host/internal/run"
@@ -133,6 +134,12 @@ type interruptionMetrics interface {
 // service" (D61).
 type authorizationMetrics interface {
 	AuthorizationRequired()
+}
+
+// extractionMetrics is implemented by a Metrics that counts the model calls of the fact extraction (D346). They are no step of a run: StepFinished is not
+// told of them, so the series of the runs' own model calls stay what they were.
+type extractionMetrics interface {
+	ExtractionCall(outcome string, latency time.Duration, usage model.Usage) // outcome: answered | error
 }
 
 // Harness runs claims.
@@ -2218,6 +2225,15 @@ func (h *Harness) remember(x cmiclient.Exchange, subject string) {
 			}
 		}
 		if h.Remember.Mode == "facts" || h.Remember.Mode == "both" { // the facts the user stated (D34)
+			if m, ok := h.Metrics.(extractionMetrics); ok {
+				x.ModelCall = func(c memfacts.Call) {
+					outcome := "answered"
+					if c.Err != nil {
+						outcome = "error"
+					}
+					m.ExtractionCall(outcome, c.Latency, c.Usage)
+				}
+			}
 			outcomes, err := h.Remember.Learn(ctx, x, token)
 			for _, o := range outcomes {
 				count(o)
