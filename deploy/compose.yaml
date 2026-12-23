@@ -77,6 +77,9 @@ services:
       IDP_GATEWAY_LISTEN: 0.0.0.0:3320
       IDP_GATEWAY_ALLOWED_HOSTS: mcp-gateway,mcp-gateway:3320   # the HOST calls it by service name
       IDP_RELEASE_CACHE: /var/cache/idp/release.json
+      # the gateway does not start without it (idp-mcp ADR-0001 D46): the OAuth clients it serves; deploy/e2e.sh writes it for the mode
+      IDP_GATEWAY_CLIENTS_FILE: /etc/idp/clients.yaml
+    volumes: ['../.local/gateway-clients.yaml:/etc/idp/clients.yaml:ro']
     depends_on: [registry, minimal, reference]
 
   minimal:

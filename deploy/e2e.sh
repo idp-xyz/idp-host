@@ -128,6 +128,11 @@ GW="$("${CURL[@]}" -H "Authorization: Bearer $ADMIN" -H 'Content-Type: applicati
 GW_ID="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["gateway"]["gatewayId"])' <<<"$GW")"
 GW_TOKEN="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' <<<"$GW")"
 printf 'IDP_GATEWAY_ID=%s\nIDP_GATEWAY_TOKEN=%s\n' "$GW_ID" "$GW_TOKEN" >> "$ENVF"
+# the clients the gateway serves (idp-mcp D46: it does not start without the file). With API keys the ids come from the registry and client
+# authorization is off on purpose; with Keycloak the HOST's delegated tokens carry azp idp-host, the one client that may call host-only tools
+if [[ "$MODE" == oidc ]]; then printf 'clients:\n  idp-host: {kind: platform, host: true}\n' > .local/gateway-clients.yaml
+else printf 'clients:\n  "*": platform\n' > .local/gateway-clients.yaml; fi
+chmod 644 .local/gateway-clients.yaml   # the container's user reads it
 "${C[@]}" up -d mcp-gateway
 for _ in $(seq 1 60); do "${CURL[@]}" -o /dev/null http://127.0.0.1:3320/healthz && break; sleep 0.5; done
 
