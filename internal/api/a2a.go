@@ -46,8 +46,7 @@ func (a *API) a2aRoutes(mux *http.ServeMux) {
 			return
 		}
 		var req a2a.Request
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxBody))
-		if err := dec.Decode(&req); err != nil {
+		if err := readDocument(r, &req); err != nil {
 			rpcError(w, nil, a2a.CodeParse, "parse error: "+err.Error())
 			return
 		}

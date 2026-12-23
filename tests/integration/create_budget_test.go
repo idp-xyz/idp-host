@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -113,7 +114,11 @@ func (b *budgetEnv) slow(step string, d time.Duration) {
 // followUp is a request with an earlier turn, so that its question is rewritten.
 func (b *budgetEnv) followUp() map[string]any {
 	b.n++
-	return map[string]any{"threadId": fmt.Sprintf("bud-%d", b.n), "tools": []any{}, "context": []any{}, "messages": []map[string]any{
+	return b.inThread(fmt.Sprintf("bud-%d", b.n))
+}
+
+func (b *budgetEnv) inThread(thread string) map[string]any {
+	return map[string]any{"threadId": thread, "tools": []any{}, "context": []any{}, "messages": []map[string]any{
 		{"id": "m1", "role": "user", "content": "what are the return rules"}, {"id": "m2", "role": "assistant", "content": "There are two rules."},
 		{"id": "m3", "role": "user", "content": "and the second one?"}}}
 }
@@ -248,17 +253,40 @@ func TestTheOutsideCallsOfACreationShareOneBudget(t *testing.T) {
 	})
 }
 
-// cancelling sends a creation, waits for at, takes the client away and waits for the HOST to be done with the request.
-func (b *budgetEnv) cancelling(body map[string]any, key string, chunked bool, at <-chan struct{}) {
-	b.t.Helper()
-	over := make(chan struct{})
+// leaveTime is how long the HOST may take to be done with a request whose client is gone.
+const leaveTime = 3 * time.Second
+
+// watched is a server of the HOST that says when it is done with a request. unblock lets go whatever holds an outside call of the request: it is called on
+// every way out of the test and before the server is closed, which waits for its handlers, so that a HOST that does not notice fails the test and does not
+// hang it.
+func (b *budgetEnv) watched(t *testing.T, unblock func()) (srv *httptest.Server, over <-chan struct{}) {
+	done := make(chan struct{})
 	var once sync.Once
 	h := b.api.Config.Handler
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer once.Do(func() { close(done) })
 		h.ServeHTTP(w, r)
-		once.Do(func() { close(over) })
 	}))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
+	t.Cleanup(unblock) // (the last registered is the first called)
+	return srv, done
+}
+
+// reached waits for a signal of the test's own and fails when it does not come.
+func reached[T any](t *testing.T, ch <-chan T, limit time.Duration, what string) (v T) {
+	t.Helper()
+	select {
+	case v = <-ch:
+	case <-time.After(limit):
+		t.Fatal(what)
+	}
+	return v
+}
+
+// cancelling sends a creation, waits for at, takes the client away and waits for the HOST to be done with the request.
+func (b *budgetEnv) cancelling(t *testing.T, body map[string]any, key string, chunked bool, at <-chan struct{}, unblock func()) {
+	t.Helper()
+	srv, over := b.watched(t, unblock)
 	raw, _ := json.Marshal(body)
 	var rd io.Reader = bytes.NewReader(raw)
 	if chunked {
@@ -278,20 +306,12 @@ func (b *budgetEnv) cancelling(body map[string]any, key string, chunked bool, at
 		}
 		gone <- err
 	}()
-	select {
-	case <-at:
-	case <-time.After(15 * time.Second):
-		b.t.Fatal("the creation never got there")
-	}
+	reached(t, at, 15*time.Second, "the creation never got there")
 	cancel()
-	if err := <-gone; !strings.Contains(err.Error(), "canceled") {
-		b.t.Fatalf("setup: %v", err)
+	if err := reached(t, gone, 5*time.Second, "the client did not leave"); !strings.Contains(err.Error(), "canceled") {
+		t.Fatalf("setup: %v", err)
 	}
-	select {
-	case <-over:
-	case <-time.After(3 * time.Second):
-		b.t.Fatal("the HOST went on with a request whose client is gone")
-	}
+	reached(t, over, leaveTime, "the HOST went on with a request whose client is gone")
 }
 
 func (b *budgetEnv) runsOf(thread string) (n int) {
@@ -300,6 +320,96 @@ func (b *budgetEnv) runsOf(thread string) (n int) {
 		b.t.Fatal(err)
 	}
 	return n
+}
+
+// holdRewrite makes the model of the question rewrite wait, whatever becomes of the request, until unblock, which may be called more than once; at has a
+// value for each call that waits.
+func (b *budgetEnv) holdRewrite() (at <-chan struct{}, unblock func()) {
+	came, let := make(chan struct{}, 10), make(chan struct{})
+	was := b.model.Rewrite
+	b.model.Rewrite = func(h []fakemodel.Message, q string) fakemodel.Turn { came <- struct{}{}; <-let; return was(h, q) }
+	return came, sync.OnceFunc(func() { close(let); b.model.Rewrite = was })
+}
+
+// holdResolve makes the CMI wait until the request that asks is over, or until unblock.
+func (b *budgetEnv) holdResolve() (at <-chan struct{}, unblock func()) {
+	came, let := make(chan struct{}, 10), make(chan struct{})
+	rt := b.steps["resolve"]
+	was := rt.next
+	rt.next = roundTrip(func(r *http.Request) (*http.Response, error) {
+		came <- struct{}{}
+		select {
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		case <-let:
+			return was.RoundTrip(r)
+		}
+	})
+	return came, sync.OnceFunc(func() { close(let); rt.next = was })
+}
+
+// D337: the client's document is whole and the last chunk of its body is not there yet. net/http looks out for a client that leaves only once the body was
+// read to its end, so a HOST that begins with the document alone never learns of it. The connection is the test's own: what comes when is not left to luck.
+func TestACreationWhoseBodyEndsLateLeavesNothingWhenItsClientLeaves(t *testing.T) {
+	b := newBudgetEnv(t)
+	agui := func(thread string) map[string]any { return b.inThread(thread) }
+	for _, route := range []struct {
+		name, path string
+		body       func(thread string) map[string]any
+		hold       func() (<-chan struct{}, func())
+	}{
+		{"a creation", "/v1/agents/skipping/runs", agui, b.holdRewrite},
+		{"the event stream", "/ag-ui/agents/skipping", agui, b.holdRewrite},
+		{"A2A", "/a2a/agents/skipping", func(thread string) map[string]any {
+			return map[string]any{"jsonrpc": "2.0", "id": 1, "method": "message/send", "params": map[string]any{"message": map[string]any{"kind": "message", "role": "user", "messageId": "m-" + thread,
+				"contextId": thread, "parts": []map[string]any{{"kind": "text", "text": "what are the return rules"}}}}}
+		}, b.holdResolve}, // (one message has no earlier turn, so there is nothing to rewrite)
+	} {
+		for _, ends := range []bool{true, false} { // the last chunk comes late, and then the client leaves; or the client leaves and it never came
+			t.Run(fmt.Sprintf("%s, the last chunk comes: %v", route.name, ends), func(t *testing.T) {
+				b.n++
+				thread := fmt.Sprintf("late-%d", b.n)
+				at, unblock := route.hold()
+				srv, over := b.watched(t, unblock)
+				raw, _ := json.Marshal(route.body(thread))
+				c, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer c.Close()
+				resolved, rewritten := b.steps["resolve"].calls.Load(), b.rewrites()
+				_, _ = fmt.Fprintf(c, "POST %s HTTP/1.1\r\nHost: host\r\nAuthorization: Bearer %s\r\nIdempotency-Key: %s\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n",
+					route.path, b.tokens["carol"], thread, len(raw), raw)
+				early := false
+				select {
+				case <-at:
+					early = true
+				case <-time.After(700 * time.Millisecond):
+				}
+				if early {
+					t.Error("the HOST began with a request whose body had not ended")
+				}
+				if ends {
+					_, _ = fmt.Fprint(c, "0\r\n\r\n")
+					if !early {
+						reached(t, at, 15*time.Second, "the creation never got there")
+					}
+				}
+				resolvedThen, rewrittenThen := b.steps["resolve"].calls.Load(), b.rewrites()
+				if !ends && (resolvedThen != resolved || rewrittenThen != rewritten) {
+					t.Errorf("%d retrievals and %d rewrites before the body ended", resolvedThen-resolved, rewrittenThen-rewritten)
+				}
+				_ = c.Close()
+				reached(t, over, leaveTime, "the HOST went on with a request whose client is gone")
+				if n, m := b.steps["resolve"].calls.Load()-resolvedThen, b.rewrites()-rewrittenThen; n != 0 || m != 0 {
+					t.Errorf("%d retrievals and %d rewrites after the client left", n, m)
+				}
+				if n := b.runsOf(thread); n != 0 {
+					t.Errorf("%d runs of a client that left", n)
+				}
+			})
+		}
+	}
 }
 
 func TestACreationWhoseClientLeavesMakesNoRun(t *testing.T) {
@@ -320,33 +430,24 @@ func TestACreationWhoseClientLeavesMakesNoRun(t *testing.T) {
 	}
 	for _, chunked := range []bool{false, true} {
 		t.Run(fmt.Sprintf("while the question is rewritten, chunked %v", chunked), func(t *testing.T) {
-			at, let := make(chan struct{}, 10), make(chan struct{})
-			was := b.model.Rewrite
-			b.model.Rewrite = func(h []fakemodel.Message, q string) fakemodel.Turn { at <- struct{}{}; <-let; return was(h, q) }
+			at, unblock := b.holdRewrite()
 			asked, rewritten := b.steps["resolve"].calls.Load(), b.rewrites()
 			body := b.followUp()
-			b.cancelling(body, "c-rw", chunked, at)
-			close(let)
+			b.cancelling(t, body, "c-rw", chunked, at, unblock)
+			unblock()
 			if n, m := b.steps["resolve"].calls.Load()-asked, b.rewrites()-rewritten; n != 0 || m != 1 {
 				t.Errorf("after the client left: %d retrievals, %d model calls (want 0, 1)", n, m)
 			}
-			b.model.Rewrite = was
 			again(t, body, "c-rw")
 		})
 	}
 	t.Run("while the context is resolved", func(t *testing.T) {
-		at := make(chan struct{}, 10)
+		at, unblock := b.holdResolve()
 		rt := b.steps["resolve"]
-		was := rt.next
-		rt.next = roundTrip(func(r *http.Request) (*http.Response, error) {
-			at <- struct{}{}
-			<-r.Context().Done()
-			return nil, r.Context().Err()
-		})
 		asked, rewritten := rt.calls.Load(), b.rewrites()
 		body := b.followUp()
-		b.cancelling(body, "c-res", false, at)
-		rt.next = was
+		b.cancelling(t, body, "c-res", false, at, unblock)
+		unblock()
 		if n, m := rt.calls.Load()-asked, b.rewrites()-rewritten; n != 1 || m != 1 {
 			t.Errorf("after the client left: %d retrievals, %d model calls (want 1, 1)", n, m)
 		}
@@ -374,7 +475,7 @@ func TestACreationWhoseClientLeavesMakesNoRun(t *testing.T) {
 			}
 		}()
 		body := b.followUp()
-		b.cancelling(body, "c-lock", false, at)
+		b.cancelling(t, body, "c-lock", false, at, release)
 		release()
 		again(t, body, "c-lock")
 	})

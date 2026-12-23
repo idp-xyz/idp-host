@@ -68,6 +68,7 @@ import (
 	"idp-host/adapters/providers/gemini"
 	"idp-host/adapters/providers/harnessworker"
 	"idp-host/adapters/providers/openai"
+	"idp-host/adapters/providers/openairesponses"
 	"idp-host/adapters/store/postgres"
 	"idp-host/internal/a2a"
 	"idp-host/internal/agent"
@@ -270,8 +271,8 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 	if bad, err := store.ReleasesFailing(ctx, func(d *agent.Document) error { return model.CheckThinking(settings, d) }); err != nil {
 		log.Warn("could not check the current releases against the providers' reasoning settings", "error", err)
 	} else if len(bad) > 0 {
-		// D192: a release compiled when its candidates gave their reasoning back, and one no longer does: its runs have no tools, and each says so
-		log.Warn("current releases whose tools the configuration no longer allows (a candidate thinks and does not give its reasoning back)", "releases", bad)
+		// D192: a release compiled when its candidates could think beside tools, and one no longer can: its runs have no tools, and each says so
+		log.Warn("current releases whose tools the configuration no longer allows (a candidate thinks and cannot in a request that carries tools)", "releases", bad)
 	}
 	for _, p := range cfg.Providers {
 		if p.ReasoningRoundTrip && box == nil {
@@ -287,8 +288,14 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 			return fmt.Errorf("provider %s: insecure is allowed in development mode only", p.Name)
 		}
 		switch p.Kind {
-		case "openai":
+		case model.KindOpenAI:
 			prov, err := openai.New(openaiConfig(p, hc, settings[p.Name]))
+			if err != nil {
+				return err
+			}
+			providers = append(providers, prov)
+		case model.KindOpenAIResponses: // ADR-0001 D331
+			prov, err := openairesponses.New(responsesConfig(p, hc, settings[p.Name]))
 			if err != nil {
 				return err
 			}
@@ -658,4 +665,9 @@ func openaiConfig(p config.Provider, hc *http.Client, settings model.ProviderSet
 	}
 	return openai.Config{Name: p.Name, BaseURL: p.BaseURL, APIKey: p.APIKey, HTTP: hc, UsageInStream: usage, MaxTokensField: p.MaxTokensField, ReasoningEffort: p.ReasoningEffort,
 		Settings: settings, AllowPlainHTTP: p.Insecure, IdleTimeout: p.IdleTimeout(), ReasoningRoundTrip: p.ReasoningRoundTrip, MaxStreamBytes: p.MaxStreamBytes}
+}
+
+// responsesConfig is the adapter's configuration from the entry of a provider of kind openai-responses (D331).
+func responsesConfig(p config.Provider, hc *http.Client, settings model.ProviderSettings) openairesponses.Config {
+	return openairesponses.Config{Name: p.Name, BaseURL: p.BaseURL, APIKey: p.APIKey, HTTP: hc, Settings: settings, AllowPlainHTTP: p.Insecure, IdleTimeout: p.IdleTimeout(), MaxStreamBytes: p.MaxStreamBytes}
 }

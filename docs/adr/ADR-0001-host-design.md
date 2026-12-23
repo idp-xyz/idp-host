@@ -3337,7 +3337,7 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 | D323 | **用过的调用编号换成 HOST 的。** 一步的回答在成员文字检查之前先看编号：同一次回答里、会话的任何调用与结果里、或会话里有编号为 `tool_<它>` 的消息，就换成 `model.NewID("call")`（37 个字符）。没用过的一个字节都不变；空的编号也换。换在任何写入、判断和展示之前，之后各处只有一个编号。HOST 自己造编号的地方（换号、Gemini、补交文件、OpenAI 适配器遇到没有编号的调用）都用它：编号必须唯一，重新认领之后也不能重复，而且只有一种短的格式，在供应商之间传递更省事。（有报告说某些 OpenAI 兼容的端点拒绝超过 40 个字符的编号，设计据此写成 OpenAI 的限制；**没有证实**：2026-12-22 对真实的 gpt-5.5，37、40、41、43 个字符的都收。）补交文件的消息编号也改成随机的：旧的按认领从 1 数起，同一个运行再被认领就重复。 | 设计 §1.2、§5-2、§5-5、§5-6、§6-5 |
 | D324 | **工具消息的编号写之前就选好。** `tool_<调用编号>` 已在会话里时（升级之前存下的调用），结果用 `tool_<随机>`，`toolCallId` 不变，运行继续。事件里带着消息编号，所以不能等冲突之后再换。`repairLastTurn` 用同一个函数。 | 设计 §5-4、§6-2 |
 | D325 | **每次认领都会再撞的错误让运行结束。** 存储层的两处冲突解包到 `run.ErrMessageExists` 与 `run.ErrCallIDRepeated`，本身仍是存储层的错误（API 的 409 不变）。结算时后者以 `INTERNAL` 结束运行；前者不结束：下一次认领重新读会话，会选到没用过的编号。别的存储错误照旧留给下一次认领。 | 设计 §5-3、§5-7、§6-3 |
-| D326 | **不做：让带工具的发布件对 OpenAI 的模型指定思考强度。** 设计要一个按模型的开关（推理留在供应商那边、不用传回，所以可以指定强度），做了，验收时问过真实的接口之后拿掉。2026-12-22，gpt-5.5，`POST /v1/chat/completions`：带函数工具并写明 `reasoning_effort` 为 low 或 medium，答 400（`invalid_request_error`，`param: reasoning_effort`）："On this model, function tools conflict with the requested 'reasoning_effort' in Chat Completions. Omit 'reasoning_effort' to use the current 'medium' default. The default can change. Chat doesn't carry reasoning across tool turns. To disable reasoning in Chat, set 'reasoning_effort' to 'none'. For reasoning across tool turns, check whether /v1/responses supports your model and settings." 带工具而不写强度、带工具写 `none`，都是 200。那个开关只会让运维配出供应商必然拒绝的请求（试用里的发布件第一步就以 `MODEL_ERROR` 结束），没有已知的用处。所以 D137、D174、D178 的规则对 OpenAI 的 Chat Completions 也照旧：带工具的发布件不指定强度，用的是供应商的缺省（现在是 medium，会变），或者写 `off`。要带工具又指定强度，得有 Responses API 的适配器，没有做。 | 设计 §1.3、§5-11、§6-6 不成立；验收时的真实请求 |
+| D326 | **（已被 D331–D333 取代，2026-12-23：Responses 接口的适配器做了，带工具又指定强度走 `openai-responses` 种类；下面关于 Chat Completions 的事实与结论仍然成立，`openai` 种类的规则没有变。）** **不做：让带工具的发布件对 OpenAI 的模型指定思考强度。** 设计要一个按模型的开关（推理留在供应商那边、不用传回，所以可以指定强度），做了，验收时问过真实的接口之后拿掉。2026-12-22，gpt-5.5，`POST /v1/chat/completions`：带函数工具并写明 `reasoning_effort` 为 low 或 medium，答 400（`invalid_request_error`，`param: reasoning_effort`）："On this model, function tools conflict with the requested 'reasoning_effort' in Chat Completions. Omit 'reasoning_effort' to use the current 'medium' default. The default can change. Chat doesn't carry reasoning across tool turns. To disable reasoning in Chat, set 'reasoning_effort' to 'none'. For reasoning across tool turns, check whether /v1/responses supports your model and settings." 带工具而不写强度、带工具写 `none`，都是 200。那个开关只会让运维配出供应商必然拒绝的请求（试用里的发布件第一步就以 `MODEL_ERROR` 结束），没有已知的用处。所以 D137、D174、D178 的规则对 OpenAI 的 Chat Completions 也照旧：带工具的发布件不指定强度，用的是供应商的缺省（现在是 medium，会变），或者写 `off`。要带工具又指定强度，得有 Responses API 的适配器，没有做。 | 设计 §1.3、§5-11、§6-6 不成立；验收时的真实请求 |
 | D327 | **钉住的 CMI 契约 1.9.0。** 副本与平台登记的逐字相同，1.7.0 删除。`Redact` 的应答有了名字，契约测试查它；检查递归进嵌套的对象与列表：HOST 读的每个字段都要在契约里、都要必填，除非列为可选；还查 `Redact` 当作完成的状态正好是契约列出的那些。 | 设计 §1.4、§5-12 |
 
 **升级须知：** 会话里已经存下的编号不会改。退回上一版直接换程序，没有迁移。
@@ -3380,3 +3380,57 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 | 时间用尽之后不再开始改写 | 同上（with a credential of the HOST's own） |
 | 等 actor 令牌随上下文结束 | TestTheWaitForTheActorTokenEndsWithTheContext |
 | `CreateRun` 用请求的上下文 | TestACreationWhoseClientLeavesMakesNoRun |
+
+## OpenAI 的 Responses 接口（第 26 批；D331–D336；设计在平台仓库 `docs/adr/host-openai-responses-design.md` 第二版，以它的第 4 节为准；契约 1.21.0 → 1.22.0 只改描述，没有迁移）
+
+事实 V1 到 V22 是 2026-12-22 与 23 日用真实请求量到的（gpt-5.5，`store: false`），列在设计的第 1、4、5 节，这里只引用编号。V19 到 V22 是适配器写好之后量的，改了三处：空闲超时不再特殊、允许表去掉 `top_p`、状态是 `incomplete` 的项不算完整。
+
+| 条目 | 决定 | 来源 |
+| --- | --- | --- |
+| D331 | **供应商种类 `openai-responses`，适配器 `adapters/providers/openairesponses`，`POST <baseUrl>/responses`。** 请求是完整的一份，不依赖供应商那里的任何东西：指令进 `instructions`；用户、助手、开发者消息进 `input`；工具调用与结果是 `function_call`、`function_call_output`，按我们的 `call_id` 配对，任何项都不带 `id`（V3、V6）；工具是平的，`strict: false`（接口自己的缺省是 true，MCP 服务器的 schema 不是按严格模式写的）；图片是 `input_image` 加 data URL，不写 `detail`；什么也没说的助手消息不发。`json_object` 另加一条开发者消息（V17：接口要求输入里有 JSON 一词，指令里的不算；放在输入的最后，V22）。`max_output_tokens` 至少 16（V8）。**顶层键的集合由黄金测试钉住**：`model`、`input`、`stream`、`store`、`include` 总在，`instructions`、`tools`、`tool_choice`、`reasoning`、`temperature`、`max_output_tokens`、`text`、`service_tier` 按需，没有别的；`previous_response_id`、`conversation`、`background`、`user`、`safety_identifier`、`metadata`、`prompt_cache_key`、`truncation`、`presence_penalty`、`top_p` 从不发。说法要准确：我们发的是 `store: false`，不是"供应商那里什么都不存"。 | 设计 §2.1、§4-7 |
+| D332 | **推理项放在内存里、按认领带，不封存落库。** 适配器把 `response.output_item.done` 里的推理项（只留 `type`、`summary`、`encrypted_content`；`added` 里的密文不完整，不取，V13）交给 harness，当作不透明的字节；harness 按消息编号留着，下一步放回所属消息的文字与调用之前。只给同一个供应商、同一个模型；请求不思考（`off`）时不带；装不进窗口时不带；单条消息 1 MiB、一次认领 4 MiB，超了整条丢弃。**从不写 `Message.State`**：那个字段会存进库。租户的 `reasoningReplay: off` 照样管用，但不记 `reasoning.unavailable`（思考没有关，没有什么可说的）。占窗口的 token 按那一步的思考 token 数估（V16：49 对 51）。带着推理项的请求答 400（或超窗口）时，去掉它们、同一个强度再问一次，记 `idp.host/model.error`，`outcome: retry_reasoning_items_off`；按请求里带没带判断，不读供应商的文字；**这次认领里不再给这个候选带**，否则一个总是拒绝的供应商会让每一步都多问一次。恢复之后、换了 worker、换了候选都没有，请求照样有效（V3）。为什么不用 D174 的机制：它是"要么全有、要么关思考"，任何 400 都关思考，还要把密文当文字扫描和估算；这里缺了就缺着。 | 设计 §4-1；V3、V4、V16 |
+| D333 | **"思考与工具不能同时用"按能力判断，不按种类写死。** `model.ProviderSettings.ThinksFreely`：请求里不管还要什么都可以思考——带函数工具而不传回思考（V1、V3），或要结构化输出（V9）。它由种类决定，没有配置项。放行的地方都经过 `ThinkingBlocksTools` 与 `CheckThinking`：编译、批准、创建运行（前端工具与 `toolExecution: caller`）、启动时的检查、运行时收起工具；D188 的两处（编译的检查、运行时强制关思考）同样放行。混着 `openai` 种类候选的发布件仍然被拒绝，指出的是那个候选。这个种类 `ThinksByDefault` 为真。**四档的缺省条目在配置层生成**（`model.ResponsesSettings`：`off` → `none`，其余照发），运维写的片段逐档盖在上面，没有条目匹配的模型用 `ProviderSettings.Default`；不放在适配器里，因为 harness 按"有没有 `off` 条目"决定失控的重试能不能关思考（D174、D192）。错误文字、契约与 README 改成按能力说。 | 设计 §2.3、§4-4、§4-8 |
+| D334 | **这个种类的设置是允许表。** 原来的保留键表里没有 `store`、`include`、`previous_response_id` 等，`dropParams: [store]` 能通过校验，把数据边界（D44）拆掉。片段只能写 `reasoning.effort`、`text.verbosity`、`service_tier`（按写法逐字比较，别的写法就是别的键），`dropParams` 只能写 `service_tier`，别的启动失败。`top_p` 不在表里：思考开着时接口答 400（V22），配了它的运维会让每个思考的请求都失败，也没有人要它。`store` 与 `include` 还在拼请求的最后一步写入，配置层万一漏了也改不动它。只属于 Chat 的设置（`usageInStream`、`maxTokensField`、`reasoningEffort`、`reasoningRoundTrip`）与在这里没有意义的（`thinksByDefault`、`stateScope`、`effortFallback`、`runawayRetry.presencePenalty`）写了启动失败，不是忽略。 | 设计 §4-2、§4-7；V22 |
+| D335 | **温度只在最终请求体里的强度是 `none` 时发**（V7）。看的是请求体而不是发布件的档位：片段可以把 `off` 映射成别的，不填强度的请求会思考。发布件写了温度没写强度时，温度不发也不报错，README 写明。从不发 `presence_penalty`（没有核实过）。D60 的失控重试的事件只写实际发出去的参数：适配器实现 `model.SamplingReporter`，答案从它会拼出的请求体里读；没有这个方法的适配器照旧。 | 设计 §4-5 |
+| D336 | **各种结束，以及长时间的思考。** 没有终止事件就断了的流是可重试的传输错误（Chat 的适配器在这里返回"其他"，运行就此结束，这里不照抄）；拒绝回答与 `content_filter` 是策略类的供应商错误，不交给下一个候选；`max_output_tokens` 是截断，在检查参数之前判断，调用从 `added` 加各个增量拼出来，被截断的那个不会丢（D55）；它的项照样有 `done`，状态是 `incomplete`、参数是半截（V21），所以**有一项是 `incomplete` 而响应没有给出别的原因时，整个回答就算截断**，哪怕响应自己说 `completed`——半截的参数偶尔也是合法的 JSON，不能因此去执行；没见过的 `incomplete` 原因是"其他"，而且**不运行其中的调用**；流里的 `error` 平的、嵌套的都认，与图片或推理项有关的代码变成 400，D209 与 D332 的兜底才接得住。终止事件一到回答就完整了，连接的剩余部分最多再等 2 秒（为了复用连接）。接口把同样的内容重复好几遍（`done`、最终响应，还有请求里的工具与指令），所以字节上限只数增量，一个事件最多到上限的 4 倍，总量仍是 16 倍（D201）。一行的缓冲也是上限的 4 倍（缺省 32 MiB）：两万个思考 token 的推理项是 249,124 个字符，在一行 `done` 和一行 `completed` 里各出现一次（V20），只算一次。**空闲超时与别的种类一样**（缺省 60 秒）。第一版给过 300 秒，因为没量到长思考期间有没有字节；量了（V19）：302 秒的思考里最长静默 10.6 秒，接口发两种保活，注释行 `: keep-alive` 与类型是 `keepalive` 的事件。两种都不是回答的内容，都让空闲计时重新开始；特殊的缺省只会让真断了的连接晚四分钟才被发现，所以去掉。 | 设计 §4-3、§4-6、§4-7、§5；V13、V18 至 V21 |
+
+**没有做：** 封存落库；单独的非流式解析（复用终止事件的解析）；思考的 token 进追踪与指标（所有种类都没有）；`cmi.remember` 的事实提取仍然不说思考强度（在这个种类上会思考，600 个 token 的上限里含它，README 写明）。被期限或取消切断的调用，用量按看得见的文字估，这个种类的思考看不见，估不进去。
+
+**没有实测，按 SDK 的定义写、只用替身测过的：** 超出上下文窗口的错误（按 `context_length_exceeded` 认；80 万字符的输入被接受了）；拒绝回答与 `content_filter` 的实际样子；流里的 `error` 事件；`service_tier` 与思考一起用（量的那次强度是 `none`；`text.verbosity` 是和 `low` 一起量的）；失控重试时 `effort: none` 的请求不带推理项，所以带着推理项改成 `none` 会怎样不知道。
+
+**升级须知：** 没有迁移，不配这个种类就什么也不变。退回上一版之前先把配置里的 `openai-responses` 条目改掉（上一版不认识这个种类，启动失败）；已经编译的、带工具又指定强度的发布件，在 `openai` 种类上会被收起工具并记 `idp.host/reasoning.tools_withheld`（D192），要改发布件。
+
+**移除行（跑过：拿掉控制，指定的测试变红，再恢复）：**
+
+| 拿掉 | 变红 |
+| --- | --- |
+| `store`、`include` 最后写入 | TestStoreIsFalseWhateverTheSettingsSay |
+| 只在强度是 `none` 时发温度 | TestGoldenATemperatureOnlyWhenTheFinalBodySaysEffortNone、TestGoldenTheTopLevelKeysOfEveryRequest、TestTheRetryOfARunawaySaysOnlyWhatItSends |
+| 16 的下限 | TestGoldenTheOutputLimitIsAtLeastSixteen、TestARoundTripWithTheDouble |
+| `json_object` 的开发者消息 | TestGoldenTheStructuredModes、TestAStructuredRunOnAResponsesProviderKeepsItsEffort |
+| 推理项只取 `done` 里的 | TestAThinkThenACall、TestARunOnAResponsesProviderThinksWithToolsAndGivesItsReasoningBack |
+| 调用从 `added` 开始拼 | TestEveryEnding |
+| 没有推理项的那一次重试 | TestARequestRefusedWithItemsIsMadeOnceMoreWithoutThem |
+| `ThinkingBlocksTools` 里的能力 | TestACandidateThatThinksFreelyMayHaveToolsAndAStructuredAnswer、TestTheToolsOfARunFollowTheCapabilityOfEveryCandidate |
+| D188 编译处的能力；运行处的能力 | TestACandidateThatThinksFreelyMayHaveToolsAndAStructuredAnswer；TestAStructuredRunOnAResponsesProviderKeepsItsEffort |
+| 片段的允许表（换回保留键表）；`dropParams` 的允许表；拒绝 Chat 的设置；`top_p` 不在表里 | TestTheSettingsOfAResponsesProviderAreAnAllowList、TestTheFragmentsOfAResponsesProviderAreAnAllowList |
+| 配置层的缺省强度条目 | TestTheDefaultEffortsOfAResponsesProvider、TestTheRetryOfARunawaySaysOnlyWhatItSends |
+| 没有终止事件就是传输错误 | TestEveryEnding、TestABrokenStreamIsTriedAgainAndARefusalIsNot |
+| 拒绝回答是策略类；不认识的原因不运行调用；图片与推理项的代码变成 400 | TestEveryEnding |
+| 只给同一个供应商与模型；字节上限；租户的开关 | TestAnItemGoesOnlyToTheProviderAndTheModelThatMadeIt；TestAnItemOverACapIsDropped；TestTheReplaySwitchOfTheTenantHoldsForItems |
+| 不写 `Message.State` | TestARunOnAResponsesProviderThinksWithToolsAndGivesItsReasoningBack |
+| 推理项占窗口的估算；装不下时不带；不思考时不带 | TestTheItemsCountInTheWindow |
+| 重试的事件只说发出去的 | TestTheRetryOfARunawaySaysOnlyWhatItSends |
+| 空闲超时与别的种类一样（换回 300 秒）；保活让计时重新开始 | TestTheKeepalivesHoldTheIdleTimeoutOff |
+| 注释行不当数据；不认识的事件不是错误 | TestTheKeepalivesOfAThinkSayNothing |
+| 状态是 `incomplete` 的项不算完整 | TestACallTheLimitCutIsACutCall |
+| 推理项只算一次；一行的缓冲 | TestTheLinesOfALongThinkAreReadAndCountedOnce |
+| 重复的事件不算填充 | TestTheBoundsOfAStream |
+
+## 请求体要读到底（第 26 批；D337；修订 D330；契约不变，没有迁移）
+
+| 条目 | 决定 | 来源 |
+| --- | --- | --- |
+| D337 | **请求体读到底之后才开始做事。** D330 说客户端走了创建就停，有一个漏洞：`decode` 只解到 JSON 文档结束为止，而 Go 的 `net/http` 要等请求体读到 EOF 才开始看着连接。分块发送（`Transfer-Encoding: chunked`）的请求，文档已经完整、最后那个空块晚到一个包时，HOST 已经往下走了，EOF 却没有人读，之后客户端断开就没有人知道：请求的上下文不取消，改写、解析照做，运行照建。机器忙时 `TestACreationWhoseClientLeavesMakesNoRun` 大约六次里碰上一次，还会因为模型替身没人放行而挂到十分钟的总时限。**改法**：解完文档再把请求体读到底（`readDocument`），`decode` 的 15 条路由（含创建运行与 `/ag-ui`）和 A2A 自己的那一处共用。读到底就触发 `net/http` 看着连接，断开随之取消上下文，D330 才成立；最后的块一直不来而客户端走了的，读就出错，什么都还没有开始。文档后面的内容照旧不看（以前就是不看，不是拒绝）。**两处小变化**：4 MiB 的上限现在管整个请求体，文档之后还有超过上限的内容的，以前收，现在 400；一直不结束请求体的客户端，以前立刻得到处理，现在等到它结束，最多等到服务的读超时（30 秒）。**看过的别处**：界面刷新用 `transport.ReadBounded`，本来就读到底；HOST 没有上传的路由。不读请求体的路由（批准、评测、取消等）如果客户端硬要带一个请求体，断开同样看不见；它们不读是因为不需要，没有改。 | 第 26 批验收时撞见；D330 |
+
+**移除行（跑过）：** 拿掉"读到底"→ TestAClientThatLeavesIsNoticedAlthoughTheLastChunkCameLate、TestWhatABodyMayBe、TestACreationWhoseBodyEndsLateLeavesNothingWhenItsClientLeaves（创建、`/ag-ui`、A2A 各两种）每次都红；TestACreationWhoseClientLeavesMakesNoRun 20 次里红 5 次，每次 4 到 6 秒，不再挂住：它等的每一处都有时限，每条出路都先放行再关服务。

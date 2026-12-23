@@ -18,3 +18,18 @@ func TestTheOpenAIAdapterIsConfiguredFromTheProvider(t *testing.T) {
 		t.Errorf("%+v", cfg)
 	}
 }
+
+// D331, D336: the same for kind openai-responses; an idle timeout that is not set stays zero, which is every kind's default.
+func TestTheResponsesAdapterIsConfiguredFromTheProvider(t *testing.T) {
+	p := config.Provider{Name: "gpt", Kind: "openai-responses", BaseURL: "https://api.openai.com/v1", APIKey: "k", MaxStreamBytes: 32 << 20}
+	hc, _ := model.NewHTTPClient(time.Second, "")
+	s := model.ResponsesSettings(model.ProviderSettings{})
+	cfg := responsesConfig(p, hc, s)
+	if cfg.MaxStreamBytes != 32<<20 || cfg.Name != "gpt" || cfg.BaseURL != "https://api.openai.com/v1" || cfg.APIKey != "k" || cfg.IdleTimeout != 0 || cfg.HTTP != hc || !cfg.Settings.ThinksFreely || cfg.AllowPlainHTTP {
+		t.Errorf("%+v", cfg)
+	}
+	p.IdleTimeoutSeconds, p.Insecure = 90, true
+	if cfg := responsesConfig(p, hc, s); cfg.IdleTimeout != 90*time.Second || !cfg.AllowPlainHTTP {
+		t.Errorf("%+v", cfg)
+	}
+}

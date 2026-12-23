@@ -57,8 +57,7 @@ type Request struct {
 	// other adapters leave it out. The host sets it only for the retry of a runaway answer (D60).
 	PresencePenalty *float64
 	// Effort is how hard the model should think (D63-2): "", EffortOff, EffortLow, EffortMedium or EffortHigh. Empty leaves the
-	// provider's own default. An adapter that cannot map it ignores it. Only the OpenAI-compatible adapter maps it so far
-	// (reasoning_effort); the question rewrite of D66 is its only user.
+	// provider's own default. What a level sends is the fragment of the provider's settings (D127).
 	Effort string
 	// Output, when set, asks for the answer as one JSON value of the schema (D128): the adapter constrains the provider as far as its
 	// configuration says, and describes the schema in the prompt where it does not. The HOST validates whatever comes back.
@@ -67,8 +66,12 @@ type Request struct {
 	// endpoint. The adapter of a provider that declared reasoningRoundTrip sends it as reasoning_content, and only when the request carries tools;
 	// every other adapter ignores it. Never shortened, never invented, never an empty string.
 	Reasoning map[string]string
+	// ReasoningItems are opaque items of the provider's own reasoning for earlier assistant messages of Messages, by message id (D332): what the adapter
+	// returned as Response.ReasoningItems for them, earlier in this claim, from this very provider and model. An id without any is legal: they help where
+	// they are and nothing is refused where they are not. The adapter of kind openai-responses sends them before the message; every other one ignores them.
+	ReasoningItems map[string][]json.RawMessage
 	// Images are the images of the run's user message, by the id of that message (D202): the adapter sends them after the message's text, as
-	// image parts, to a provider that can take them. Only a candidate that can see is given any (D203); every adapter but the OpenAI-compatible one
+	// image parts, to a provider that can take them. Only a candidate that can see is given any (D203); every adapter but the two of OpenAI's APIs
 	// ignores them. They are never part of agui.Message: nothing that stores a message can hold their bytes.
 	Images map[string][]Image
 	// Watch, when set, is told by the adapter when the request was sent and when the answer first produced output (D54).
@@ -85,6 +88,30 @@ type Image struct {
 	Base64    string
 	Width     int // of what is sent
 	Height    int
+}
+
+// DataURL is the image as an OpenAI API takes it, and whether it is one the HOST made: a PNG or a JPEG in standard base64. Anything else is not sent.
+func (im Image) DataURL() (string, bool) {
+	if (im.MediaType != "image/png" && im.MediaType != "image/jpeg") || !base64Safe(im.Base64) {
+		return "", false
+	}
+	return "data:" + im.MediaType + ";base64," + im.Base64, true
+}
+
+// base64Safe: what the HOST encodes an image with; a value that is not that is not put in a data URL.
+func base64Safe(s string) bool {
+	if s == "" || len(s)%4 != 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '+', c == '/':
+		case c == '=' && i >= len(s)-2:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // Thinking efforts of Request.Effort.
@@ -157,6 +184,9 @@ type Response struct {
 	StopReason string
 	Usage      Usage
 	Reasoning  string
+	// ReasoningItems is the reasoning of the answer in the provider's own form, opaque, to be given back as Request.ReasoningItems in the same claim (D332).
+	// It is never stored: it is not provider state (agui.Message.State), and is in no event, message or log.
+	ReasoningItems []json.RawMessage
 }
 
 // Provider completes requests. Implementations must be safe for concurrent use.
@@ -165,6 +195,12 @@ type Provider interface {
 	// Complete runs one call. onDelta (may be nil) receives streamed fragments; the returned message
 	// is the whole assistant turn.
 	Complete(ctx context.Context, req Request, onDelta func(Delta)) (*Response, error)
+}
+
+// SamplingReporter is a provider that does not send every sampling parameter it is given: a model that thinks may take no temperature (D335). SendsSampling
+// says which of the request's it would send. A provider without the method sends what it is given.
+type SamplingReporter interface {
+	SendsSampling(req Request) (temperature, presencePenalty bool)
 }
 
 // Registry maps provider names to providers.

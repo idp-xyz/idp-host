@@ -125,31 +125,14 @@ type wireImageURL struct {
 	URL string `json:"url"`
 }
 
-// base64RE: what the HOST encodes an image with; a value that is not that is not put in a data URL.
-var base64Safe = func(s string) bool {
-	if s == "" || len(s)%4 != 0 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		switch c := s[i]; {
-		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '+', c == '/':
-		case c == '=' && i >= len(s)-2:
-		default:
-			return false
-		}
-	}
-	return true
-}
-
 // userContent is the content of a user message: its text, and the images given for it (D202) after the text, as image_url parts with data URLs.
 // An image of any type but png and jpeg, or whose encoding is not base64, is left out.
 func userContent(text string, images []model.Image) any {
 	var parts []wirePart
 	for _, im := range images {
-		if (im.MediaType != "image/png" && im.MediaType != "image/jpeg") || !base64Safe(im.Base64) {
-			continue
+		if url, ok := im.DataURL(); ok {
+			parts = append(parts, wirePart{Type: "image_url", ImageURL: &wireImageURL{URL: url}})
 		}
-		parts = append(parts, wirePart{Type: "image_url", ImageURL: &wireImageURL{URL: "data:" + im.MediaType + ";base64," + im.Base64}})
 	}
 	if len(parts) == 0 {
 		return str(text)

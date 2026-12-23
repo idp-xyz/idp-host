@@ -29,7 +29,7 @@ IDP TELOS 的 Agent Hosting & Coordination：`idp-host` 一个二进制，同时
 | `internal/agent` | AgentRelease：定义、校验、密封与打开 |
 | `internal/run`、`harness`、`worker` | Run 模型；推理循环；认领与心跳 |
 | `internal/agui`、`api` | AG-UI 消息、RunAgentInput 与事件；REST + AG-UI + SSE |
-| `internal/model`、`adapters/providers/{openai,anthropic}` | 模型接口与两个适配器 |
+| `internal/model`、`adapters/providers/{openai,openairesponses,anthropic,gemini,harnessworker}` | 模型接口与各适配器 |
 | `internal/mcpclient` | 对网关的 MCP 2026-07-28 客户端 |
 | `internal/credential`、`adapters/identity`、`internal/authorization` | 令牌交换与加密；JWT/JWKS 与开发令牌；角色 |
 | `adapters/store/postgres`、`migrations/` | 仓库、迁移、RLS、租约与 fencing |
@@ -46,6 +46,7 @@ make test-integration   # Docker 中起临时 PostgreSQL，跑全链路集成测
 bash deploy/e2e.sh      # 构建镜像，起 compose 拓扑（真实 idp-mcp 网关与 MCP SDK 上游、模型替身容器），跑端到端；KEEP=1 保留
 MODE=oidc bash deploy/e2e.sh  # 同上，身份来自 Keycloak：用户令牌经 JWKS 校验，HOST 以 RFC 8693 委派令牌调网关（审计主体 = 用户，actor = idp-host）
 IDP_LIVE_OPENAI_URL=http://127.0.0.1:8080/v1 IDP_LIVE_ANTHROPIC_URL=http://127.0.0.1:8080 IDP_LIVE_MODEL=<model> make test-live
+IDP_LIVE_RESPONSES_URL=https://api.openai.com/v1 IDP_LIVE_RESPONSES_MODEL=gpt-5.5 IDP_LIVE_RESPONSES_KEY=<key> make test-live   # openai-responses 种类：三个很小的真实请求
 go test ./internal/run -run TestContract -update   # 改了 AgentRelease / Run 后重新生成契约示例
 ```
 
@@ -153,7 +154,7 @@ provider 的 `retry` 与 `idleTimeoutSeconds`（ADR D45、D46）都可以不配�
 
 **运行的来源与引用核对（ADR D49，契约 1.11.0）。** 发布件的工具匹配网关的 `externalTools`（D44）时，HOST 读它的结果里的 `structuredContent.citations`（`{n, title, url, fetchedAt?, sha256?}`），把校验过的条目记成本次运行的来源：编号唯一、至多 100 条、只存标题与地址（不存摘录与页面正文）、标题是不可信的文字，只作数据保存和展示，不会进入任何模型请求；本地子 agent 找到的来源也记入父运行。运行完成时，HOST 在最终回答里找 `[n]`（`[1][2]`、`[1, 2]`；Markdown 链接、代码、`[x]`、`[2026]`、`[1-3]` 都不是引用），在来源里的记 `cited: true`，不在的列入 `unverifiedCitations`；只标记，不拦截、不改回答；既没有对外工具也没有来源的运行不检查。运行的表示（`GET /v1/runs/{id}`、线程的运行列表、`subruns`）多出可选的 `sources`（按 `n` 排序）与 `unverifiedCitations`；运行结束时事件流里有一条 `idp.host/run.sources`（完整列表与丢弃、冲突的计数）。没有新的设置；存储在迁移 `0010_run_sources.sql` 的表 `run_sources`（按租户的行级安全）。
 
-**思考强度、结构化输出与活动事件（H1–H3，ADR D127–D135，契约 1.16.0，只增不改，迁移 0019）。** 发布件的 `model.effort`（`off`、`low`、`medium`、`high`，不填是供应商缺省）只由发布件设定，不是 `off` 的档位只给不带工具的发布件，除非每个候选的供应商都声明了 `reasoningRoundTrip`（D174，见下；OpenAI 的 Chat Completions 自己就拒绝带工具又指定强度的请求：不填强度就用供应商的缺省，见 D326；运行时前端工具与 `toolExecution: caller` 同样判断，不满足是 422）；每个模型对应什么请求，是部署配置里 `providers[].models[]` 的请求片段（`match` 用 `path.Match` 模式，`effort.<档位>` 深合并进请求体，`effortFallback` 为 `nearest`（缺省）或 `none`，`dropParams` 是带片段时不发的顶层参数；片段不能设 `model`、`messages`、`tools`、`tool_choice`、`stream`、`response_format` 等）。旧的 `reasoningEffort: true` 等于四档的 `reasoning_effort`（`off` 发 `none`，真正的关；老的推理模型不收它的运维按模型写片段；它给没有自己 `effort` 的模型条目补上，也是没有条目匹配的模型的缺省）；它与某个条目自己的 `effort` 并用启动失败。问题改写（D66）现在要 `off`。usage 事件增 `reasoningTokens`（OpenAI 兼容读 `completion_tokens_details.reasoning_tokens`，Gemini 读 `thoughtsTokenCount`）、`effortRequested`、`effortApplied`。发布件的 `output`（`{format: json, schema, delivery: message|activity, activityType, maxBytes, maxDepth, maxAttempts}`）让答复必须是符合 schema 的一个 JSON 值：schema 是 JSON Schema 2020-12 的可移植封闭子集（契约 `Output` 逐条列出，共用的正反向量在 `internal/structout/testdata/vectors.json`），不读任何 URL；校验由 HOST 自己的受限解释器做，带工作预算（缺省 500 万个工作单位，配置 `structured.validationBudget`；超出是 `stage: budget`），第三方库只留在测试里当对照；只有 OpenAI 兼容适配器按部署配置 `structuredOutput`（`mode: none | json_object | json_schema`，`strict`，`drop`，`inlineRefs`，`limits`）约束供应商，Anthropic、Gemini 与 harness-worker 只在提示词里附 schema 的说明；编译与批准时对每个候选算出供应商视图并按 `limits` 检查。HOST 总是按完整 schema 校验：解析一次，校验与护栏看同一棵树，交付与存储的只是重新编码的字节；不合格时发 `CUSTOM idp.host/output.invalid`（只有阶段与位置），至多再换一个候选，各次用量相加，不通知路由器，最后 `RUN_ERROR` 的 `code` 为 `OUTPUT_INVALID`。结构化的 agent 没有任何工具、不能作为子 agent、不做 D33 记忆；`delivery: activity` 发 `ACTIVITY_SNAPSHOT`（`{type, messageId: "act_<runId>", activityType, content, replace: true}`），线程里存一条 `kind: activity` 的助手消息，经 A2A 调用返回 422。H4 的处理器接口是 `harness.OutputProcessor`：只返回事件，线程里的内容在它运行前就已定下。
+**思考强度、结构化输出与活动事件（H1–H3，ADR D127–D135，契约 1.16.0，只增不改，迁移 0019）。** 发布件的 `model.effort`（`off`、`low`、`medium`、`high`，不填是供应商缺省）只由发布件设定，带工具的发布件要填不是 `off` 的档位，每个候选都得能在带工具的请求里思考：供应商本来就接受两样一起要（`openai-responses` 种类，D333，见下），或者声明了 `reasoningRoundTrip`、由 HOST 把先前的思考传回（D174，见下）；有一个候选两样都不行，编译与批准时是 422，并指出是哪个候选，运行自带的前端工具与 `toolExecution: caller` 同样判断（OpenAI 的 Chat Completions 自己就拒绝带工具又指定强度的请求，见 D326：`openai` 种类的候选不填强度，用供应商的缺省）；每个模型对应什么请求，是部署配置里 `providers[].models[]` 的请求片段（`match` 用 `path.Match` 模式，`effort.<档位>` 深合并进请求体，`effortFallback` 为 `nearest`（缺省）或 `none`，`dropParams` 是带片段时不发的顶层参数；片段不能设 `model`、`messages`、`tools`、`tool_choice`、`stream`、`response_format` 等）。旧的 `reasoningEffort: true` 等于四档的 `reasoning_effort`（`off` 发 `none`，真正的关；老的推理模型不收它的运维按模型写片段；它给没有自己 `effort` 的模型条目补上，也是没有条目匹配的模型的缺省）；它与某个条目自己的 `effort` 并用启动失败。问题改写（D66）现在要 `off`。usage 事件增 `reasoningTokens`（OpenAI 兼容读 `completion_tokens_details.reasoning_tokens`，Gemini 读 `thoughtsTokenCount`）、`effortRequested`、`effortApplied`。发布件的 `output`（`{format: json, schema, delivery: message|activity, activityType, maxBytes, maxDepth, maxAttempts}`）让答复必须是符合 schema 的一个 JSON 值：schema 是 JSON Schema 2020-12 的可移植封闭子集（契约 `Output` 逐条列出，共用的正反向量在 `internal/structout/testdata/vectors.json`），不读任何 URL；校验由 HOST 自己的受限解释器做，带工作预算（缺省 500 万个工作单位，配置 `structured.validationBudget`；超出是 `stage: budget`），第三方库只留在测试里当对照；只有 `openai` 与 `openai-responses` 两个种类的适配器按部署配置 `structuredOutput`（`mode: none | json_object | json_schema`，`strict`，`drop`，`inlineRefs`，`limits`）约束供应商，Anthropic、Gemini 与 harness-worker 只在提示词里附 schema 的说明；编译与批准时对每个候选算出供应商视图并按 `limits` 检查。HOST 总是按完整 schema 校验：解析一次，校验与护栏看同一棵树，交付与存储的只是重新编码的字节；不合格时发 `CUSTOM idp.host/output.invalid`（只有阶段与位置），至多再换一个候选，各次用量相加，不通知路由器，最后 `RUN_ERROR` 的 `code` 为 `OUTPUT_INVALID`。结构化的 agent 没有任何工具、不能作为子 agent、不做 D33 记忆；`delivery: activity` 发 `ACTIVITY_SNAPSHOT`（`{type, messageId: "act_<runId>", activityType, content, replace: true}`），线程里存一条 `kind: activity` 的助手消息，经 A2A 调用返回 422。H4 的处理器接口是 `harness.OutputProcessor`：只返回事件，线程里的内容在它运行前就已定下。
 
 **界面结果处理器（H4，ADR D297–D310，契约 1.19.0，只增不改）。** 发布件的 `output.surface {catalog, spec, currency, sources: {shipment_profit: {tool}}, session}`（此时 `schema`、`activityType` 不写，`delivery: activity`，`tools.gateway` 必写、`tools.allow` 为空）让模型只交组件图；HOST 在模型之外、带成员的委托凭证调数据工具，用 `third_party/idp-eii`（逐字节副本，`bash third_party/update-idp-eii.sh ../idp-eii <提交>` 更新）绑定，发一条 `ACTIVITY_SNAPSHOT`（`activityType: a2ui-surface`，`messageId: eii_<32 位十六进制>`）和 `idp.host/surface.bound`。业务数据只在这条事件里，不进任何模型请求、线程消息或记忆。数据工具要同时满足：运维在 `gateways[].dataTools` 里写了全名；网关列出 `readOnlyHint: true`、显式的 `openWorldHint: false` 和可编译的 `outputSchema`；不是外部工具、交付工具，不要确认，输入里没有文件或成员文字。失败代码 `surface.source_unusable`（运行开始时，不调模型）与 `surface.fetch_failed`；`output.invalid` 新增阶段 `graph`、`bind`。界面答复由 EII 的检查按生成的 schema 校验，不用 HOST 的通用校验器，所以 `structured.validationBudget` 与它无关（HOST 的解析、大小与深度上限、护栏照旧，D311）。评测运行只检查不取数（`idp.host/surface.checked`）。调用方消息 id 不能用 `eii_` 开头。**币种与小数位（契约 1.20.0，D312）：** 快照的 `content` 是 `{a2ui_operations, currency, minorDigits}`，金额是最小单位整数，小数位按 `minorDigits` 移（CNY 2、JPY 0、KWD 3）；两个键都有或都没有（1.20.0 之前保存的事件没有），由 EII 按发布件的 `currency` 写入，HOST 不改事件。支持的币种是 EII 的 `catalog/currencies.json`；表外的币种在编译发布件时拒绝（422）。
 
@@ -201,12 +202,38 @@ providers:
 
 只用 `auto` 与 `none` 的 `tool_choice`（具名与 `required` 在思考模式下按"会被拒"处理）。思考模式下 `temperature`、`presence_penalty` 无效，D60 的失控重试因此改为关思考。流的字节上限按负载（文字、思考、工具调用）计，不按 SSE 行计；安全网：声明了回传的供应商对"思考加工具"的请求返回 400 时，同一候选关掉思考重试一次，记 `idp.host/reasoning.rejected`（只按结构判断，不读错误文字）。模型替身 `tests/fixtures/fakemodel` 的 `DeepSeek` 模式按上述规则严格检查（缺了或改了一个字节就 400），`DeepSeekLenient` 关掉检查；它的请求体日志（`BodyLogEnv`）里有回传的思考内容，验收的泄露扫描要排除它或关掉它。compose 里用环境变量 `FAKEMODEL_DEEPSEEK=1`（与 `FAKEMODEL_DEEPSEEK_LENIENT=1`）开启（D189）。
 
-**成员附的图片给能看图的模型（ADR D202–D214，契约 1.17.0，只增不改，设计 `docs/adr/image-input-design.md`）。** 成员在附件里附的 PNG、JPEG，经 D43/D44 筛选之后，交给声明了 `vision: true` 的候选去看，放在本次运行的用户消息里、文字之后（OpenAI 兼容的 `image_url` 加 data URL）；其他文件仍然不经过模型。字节只在认领期间的内存里：从 Workspace 用附件的查看票据（`viewTicket`）取，经 `internal/imagein` 解码、缩小、重新编码（只剩像素），不进线程、事件、日志、工具调用与运行的 input；后续轮次只读到一行占位。没有能看图的候选就不取；不能看图的候选读到一条说明（"This model cannot see images…"），图里的字当作材料而不是指令。
+**OpenAI 的 Responses 接口：种类 `openai-responses`（ADR D331–D336，契约 1.22.0 只改描述，没有迁移）。** OpenAI 的模型（gpt-5.5）在 Chat Completions 里带函数工具时不接受写明的思考强度，在 `POST /responses` 里接受。要让带工具的智能体在 OpenAI 上按发布件的 `effort` 思考，供应商条目用这个种类：
+
+```yaml
+providers:
+  - name: gpt
+    kind: openai-responses
+    baseUrl: https://api.openai.com/v1          # 请求发到 <baseUrl>/responses；HOST 的客户端不读代理环境变量
+    apiKeyFile: /run/secrets/openai
+    structuredOutput: { mode: json_schema, strict: true }   # 可选：none（缺省）| json_object | json_schema
+    models:
+      - name: gpt-5.5
+        contextWindow: 400000                   # 与别的种类一样，配了才有 D52 的行为；数字按供应商的文档填
+        maxOutputTokens: 32768                  # 这个上限包含思考用掉的 token
+        vision: true
+        effort:                                 # 可选。四档本来就有：off 发 none，low、medium、high 照发；写了的盖在缺省上
+          high: { reasoning: { effort: xhigh }, text: { verbosity: low } }
+```
+
+- **思考强度。** 发布件的 `effort` 照发，带不带工具、要不要结构化输出都一样；不填就什么也不发，用供应商的缺省（gpt-5.5 是 medium，会思考）。同一个发布件里只要还有 `openai` 种类的候选，填 `low` 以上仍然被拒绝：那个候选做不到。
+- **发布件的 `temperature`：思考开着就不发。** 接口对"思考加温度"答 400，所以只有最终请求里的强度是 `none`（发布件写 `effort: off`）时才发；写了温度而没写强度的发布件，温度不起作用，也不报错。`presence_penalty` 从不发；失控的回答重试时（D60）改为关掉思考，`idp.host/model.retry` 只写实际发出去的参数。
+- **请求里有什么、没有什么。** 每个请求都是完整的一份，带 `store: false`（请供应商不要保存这次响应；供应商自己的滥用监测等留存按它的条款，不归这个字段管）和 `include: ["reasoning.encrypted_content"]`；从不发 `previous_response_id`、`conversation`、`background`、`user`、`safety_identifier`、`metadata`、`prompt_cache_key`、`truncation`。`effort` 片段是**允许表**：只能写 `reasoning.effort`、`text.verbosity`、`service_tier`，`dropParams` 只能写 `service_tier`，别的启动失败（`top_p` 也不行：思考开着时接口对它答 400，和温度一样）。`usageInStream`、`maxTokensField`、`reasoningEffort`、`reasoningRoundTrip`、`thinksByDefault`、`stateScope`、`effortFallback`、`runawayRetry.presencePenalty` 是 Chat 的或在这里没有意义，写了启动失败。`max_output_tokens` 小于 16 的抬到 16（接口的下限）。
+- **上一步的思考带到下一步，尽力而为。** 供应商把思考加密后交给 HOST，HOST 在同一次认领的内存里留着，下一步放回它所属的消息之前；只给同一个供应商、同一个模型。不进数据库、事件、日志，没有要擦的东西。换了 worker、换了候选、运行停下来等过成员之后就没有了，模型重新想一遍，请求照样有效。单条消息 1 MiB、一次认领 4 MiB，超了的丢弃。带着它们的请求答 400 时，去掉它们、同一个强度再问一次（`idp.host/model.error`，`outcome: retry_reasoning_items_off`），这次认领里不再给这个候选带。租户策略 `reasoningReplay: off` 对它同样有效。
+- **长时间的思考。** 空闲超时与别的种类一样，缺省 60 秒，不用为思考调大：模型思考时接口每隔几秒发一次保活（注释行 `: keep-alive` 或类型是 `keepalive` 的事件），量到过一次 302 秒、两万多个思考 token 的请求，最长的静默是 10.6 秒；保活不算回答的内容，只让空闲计时重新开始。放在 `baseUrl` 与接口之间的代理要把它们原样、不缓冲地转过来。
+- **给会思考的模型用。** 不认识 `reasoning` 的模型用 `openai` 种类。事实提取（`cmi.remember` 的 `facts`）不说思考强度，输出上限 600 个 token，在这个种类上思考会占掉其中一部分，给它选别的种类或不思考的模型。
+- **测试。** 模型替身的 `/v1/responses` 按量到的规则严格检查（思考时带温度、上限小于 16、改过的密文、配不成对的调用、`json_object` 时输入里没有 JSON 一词，都是 400），并且不接受 HOST 答应不发的字段；`deploy/e2e.sh` 用替身时登记第二个供应商 `responses` 走一次工具往返。
+
+**成员附的图片给能看图的模型（ADR D202–D214，契约 1.17.0，只增不改，设计 `docs/adr/image-input-design.md`）。** 成员在附件里附的 PNG、JPEG，经 D43/D44 筛选之后，交给声明了 `vision: true` 的候选去看，放在本次运行的用户消息里、文字之后（data URL：`openai` 种类是 `image_url`，`openai-responses` 种类是 `input_image`）；其他文件仍然不经过模型。字节只在认领期间的内存里：从 Workspace 用附件的查看票据（`viewTicket`）取，经 `internal/imagein` 解码、缩小、重新编码（只剩像素），不进线程、事件、日志、工具调用与运行的 input；后续轮次只读到一行占位。没有能看图的候选就不取；不能看图的候选读到一条说明（"This model cannot see images…"），图里的字当作材料而不是指令。
 
 ```yaml
 providers:
   - name: local
-    kind: openai                 # vision 只给 kind openai；别的 kind 配 vision: true，启动失败
+    kind: openai                 # vision 只给 kind openai 与 openai-responses；别的 kind 配 vision: true，启动失败
     baseUrl: http://llm:8080/v1
     external: false
     models:

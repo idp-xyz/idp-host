@@ -206,8 +206,8 @@ type Harness struct {
 	// answer (D60), by "provider/model". A model without an entry gets the defaults.
 	ModelOutput  map[string]model.OutputPolicy
 	NewMessageID func() string
-	// ProviderSettings is what the configuration says about each provider's models (D127, D174): the effort fragments, whether the provider gives
-	// its reasoning back (reasoningRoundTrip), whether it thinks by default, and the identity of its endpoint. A provider without an entry
+	// ProviderSettings is what the configuration says about each provider's models (D127, D174, D333): the effort fragments, whether the provider gives
+	// its reasoning back (reasoningRoundTrip), whether it thinks by default, whether it may think whatever else is asked, and the identity of its endpoint. A provider without an entry
 	// keeps no reasoning, sends none, and does not think by default.
 	ProviderSettings map[string]model.ProviderSettings
 	// ModelImages says which models can see images and what an image costs them (D203, D205), by "provider/model". A model that is not in it
@@ -222,8 +222,8 @@ var (
 	reasoningThreadCap  = 4 << 20
 )
 
-// noTools reports whether the run offers no tool by any path: a structured answer (D132), or a thinking effort that a candidate cannot give back
-// the reasoning of (D137, D174).
+// noTools reports whether the run offers no tool by any path: a structured answer (D132), or a candidate that thinks and cannot in a request that carries
+// tools (D137, D174, D333).
 func (t *turn) noTools() bool {
 	return t.def.NoTools() || model.ThinkingBlocksTools(t.h.ProviderSettings, t.def.Model) != ""
 }
@@ -331,7 +331,10 @@ type turn struct {
 	gapNoted       bool                                 // idp.host/reasoning.unavailable was written in this run
 	learnedThinks  map[string]bool                      // candidates that refused a request as one that thinks (D198)
 	endText        string                               // the words a dead-ended run ends with, said in an earlier message (D174)
-	extraRaw       float64                              // the raw estimate of the reasoning the request in flight carries (D174)
+	extraRaw       float64                              // the raw estimate of the reasoning the request in flight carries (D174, D332)
+	items          map[string]heldItems                 // assistant message id -> the provider's reasoning items for it, of this claim (D332)
+	itemBytes      int                                  // the bytes of them, for the claim's cap
+	itemsOff       map[string]bool                      // the candidates that refused a request with items: they are sent no more of them
 	mtRefused      map[string]refusal                   // the calls of a step that were refused before they were written (D237): by id, and why
 	mtRedacted     map[string]int                       // the calls whose text the release's redactions changed: by id, how many things (D241)
 	img            *imageRun                            // the images of this claim (D202)
@@ -418,7 +421,7 @@ func (h *Harness) Run(ctx context.Context, c *run.Claim) (err error) {
 	t.resumed = rc.Run.StepCount > 0
 	if t.noTools() {
 		if t.def.Output == nil && (len(t.def.Tools.Allow) > 0 || len(t.def.Context.Tools) > 0 || len(rc.Release.Subagents) > 0 || len(rc.Run.Input.Tools) > 0 || len(t.resources) > 0) {
-			// D192: the release was compiled when its candidates gave their reasoning back, and one no longer does: its tools are withheld, and the run says so
+			// D192: the release was compiled when its candidates could think beside tools, and one no longer can: its tools are withheld, and the run says so
 			cand := model.ThinkingBlocksTools(h.ProviderSettings, t.def.Model)
 			if err := h.Store.AppendEvents(ctx, c, []agui.Event{agui.Custom(agui.CustomReasoningToolsWithheld, map[string]any{"candidate": cand, "effort": t.def.Model.Effort})}); err != nil {
 				return err
@@ -2321,8 +2324,9 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 			// D174: the reasoning the provider gave for the earlier assistant messages goes back to the endpoint it came from, or thinking goes off
 			plan := t.planReplay(ref, tools)
 			effort, sentReasoning := t.def.Model.Effort, plan.reasoning
-			if plan.off || forceOff || (t.def.Output != nil && ps.ThinksByDefault) {
-				// (D188: a structured answer is never asked of a provider that thinks by default with thinking on: json_object with thinking is not confirmed)
+			if plan.off || forceOff || (t.def.Output != nil && ps.ThinksByDefault && !ps.ThinksFreely) {
+				// (D188: a structured answer is never asked of a provider that thinks by default with thinking on: json_object with thinking is not confirmed;
+				// where it is, the kind says so, D333)
 				effort, sentReasoning = model.EffortOff, nil
 			}
 			if _, hasOff := ps.OffFragment(ref.Model); plan.unusable || (effort == model.EffortOff && (ps.RoundTrip || ps.ThinksByDefault) && !hasOff) {
@@ -2333,9 +2337,10 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 				st.ErrorCode = "no_thinking_off"
 				break
 			}
-			t.extraRaw = 0
+			items, itemTokens := t.itemsFor(ref, effort) // D332: what this very candidate reasoned earlier in the claim
+			t.extraRaw = itemTokens
 			if len(sentReasoning) > 0 {
-				t.extraRaw = plan.tokens
+				t.extraRaw += plan.tokens
 			}
 			if plan.off {
 				if nerr := t.noteGap(step, ref, plan.reason); nerr != nil {
@@ -2358,7 +2363,7 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 			start := h.Now()
 			watch := model.NewStopwatch(h.Now) // D54: the adapter says when the request was sent and when the first output came
 			resp, err := p.Complete(mctx, model.Request{Model: ref.Model, Instructions: t.def.Instructions, Messages: ci.msgs, Images: ci.images, Tools: tools, ToolChoiceNone: t.forbidAll() || t.surface != nil,
-				Temperature: temperature, PresencePenalty: presence, MaxOutputTokens: lim.tokens, Effort: effort, Reasoning: sentReasoning, Output: t.structuredRequest(), Watch: watch}, s.delta)
+				Temperature: temperature, PresencePenalty: presence, MaxOutputTokens: lim.tokens, Effort: effort, Reasoning: sentReasoning, ReasoningItems: items, Output: t.structuredRequest(), Watch: watch}, s.delta)
 			cancel()
 			h.hook("model-call")
 			st.Latency = h.Now().Sub(start)
@@ -2486,6 +2491,7 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 				if kerr := t.keepReasoning(ref, resp); kerr != nil { // D174: what the provider reasoned stays with the message it answered
 					return nil, st, kerr
 				}
+				t.keepItems(ref, resp)
 				if o := t.def.Output; o != nil && o.Delivery == agent.DeliverActivity {
 					resp.Message.ID, resp.Message.Kind, resp.Message.ActivityType = ActivityMessageID(t.claim.RunID), agui.KindActivity, o.Activity() // D133: the HOST's id, the release's type (a2ui-surface for a surface)
 				}
@@ -2546,6 +2552,18 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 				t.imgs().probeItems[k] = ci.sent // (said refused once the retry shows that they were, D223)
 				evs := []agui.Event{agui.Custom(agui.CustomModelError, map[string]any{"step": step, "provider": ref.Provider, "model": ref.Model, "attempt": attempt, "code": st.ErrorCode, "outcome": "retry_images_off"})}
 				if aerr := h.Store.AppendEvents(t.ctx, t.claim, evs); aerr != nil {
+					return nil, st, aerr
+				}
+				continue
+			}
+			if refusedItems(items, me) && !s.streamed() {
+				// D332: the items are a help, never a condition: a request that had some and was answered 400 is made once more without them, at the same
+				// effort. That it had them decides; the provider's words are not read.
+				t.dropItems(ref)
+				if me.Detail != "" {
+					h.Log.Warn("model call failed", "run", t.claim.RunID, "step", step, "attempt", attempt, "provider", ref.Provider, "model", ref.Model, "code", st.ErrorCode, "detail_bytes", len(me.Detail))
+				}
+				if aerr := h.Store.AppendEvents(t.ctx, t.claim, []agui.Event{agui.Custom(agui.CustomModelError, map[string]any{"step": step, "provider": ref.Provider, "model": ref.Model, "attempt": attempt, "code": st.ErrorCode, "outcome": "retry_reasoning_items_off"})}); aerr != nil {
 					return nil, st, aerr
 				}
 				continue
@@ -2632,15 +2650,24 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 			if me.Code == model.CodeOutputRunaway {
 				retryEvent["of"] = min(policy.Attempts, model.MaxRunawayAttempts)
 				// D60: the same request would give the same loop from a server that decodes greedily
-				if temp, pres, ok := h.ModelOutput[ref.Provider+"/"+ref.Model].Sampling(t.def.Model.Temperature); ok {
-					temperature, presence = &temp, &pres
-					retryEvent["temperature"], retryEvent["presencePenalty"] = temp, pres
-				}
 				if _, hasOff := ps.OffFragment(ref.Model); ps.Thinks(effort) && hasOff {
 					// D174: temperature and the penalty do nothing in thinking mode; the retry thinks less instead. The event says what the retry is made
 					// with: off only where the model has an off entry to send (D192)
-					forceOff = true
+					forceOff, effort = true, model.EffortOff
 					retryEvent["effort"] = model.EffortOff
+				}
+				if temp, pres, ok := h.ModelOutput[ref.Provider+"/"+ref.Model].Sampling(t.def.Model.Temperature); ok {
+					temperature, presence = &temp, &pres
+					saysTemperature, saysPresence := true, true
+					if r, ok := p.(model.SamplingReporter); ok { // D335: what is said of the retry is what its request will have
+						saysTemperature, saysPresence = r.SendsSampling(model.Request{Model: ref.Model, Effort: effort, Temperature: temperature, PresencePenalty: presence})
+					}
+					if saysTemperature {
+						retryEvent["temperature"] = temp
+					}
+					if saysPresence {
+						retryEvent["presencePenalty"] = pres
+					}
 				}
 			}
 			if err := h.Store.AppendEvents(t.ctx, t.claim, []agui.Event{agui.Custom(agui.CustomModelRetry, retryEvent)}); err != nil {

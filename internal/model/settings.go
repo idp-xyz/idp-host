@@ -65,16 +65,21 @@ type ProviderSettings struct {
 	RoundTrip       bool
 	ThinksByDefault bool
 	Endpoint        string
+	// ThinksFreely is a capability of the provider's kind (D333): a request may think whatever else it asks for, function tools (although no reasoning is
+	// given back) and a structured answer included. No setting of the operator's says it.
+	ThinksFreely bool
+	// Default is the entry of the models no entry of Models matches; nil: they have none.
+	Default *ModelSettings
 }
 
-// For is the settings of a model, nil when no entry matches.
+// For is the settings of a model: the first entry that matches it, else Default, which may be nil.
 func (p ProviderSettings) For(name string) *ModelSettings {
 	for i := range p.Models {
 		if ok, _ := path.Match(p.Models[i].Match, name); ok {
 			return &p.Models[i]
 		}
 	}
-	return nil
+	return p.Default
 }
 
 // StructuredFor is how the model is asked for a structured answer.

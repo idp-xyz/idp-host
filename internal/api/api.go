@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -191,12 +192,26 @@ func (a *API) writeError(w http.ResponseWriter, r *http.Request, err error) {
 }
 
 func decode(r *http.Request, v any) error {
-	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, MaxBody))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(v); err != nil {
+	if err := readDocument(r, v, (*json.Decoder).DisallowUnknownFields); err != nil {
 		return transport.Fail(http.StatusBadRequest, "BAD_REQUEST", "invalid JSON body: "+err.Error())
 	}
 	return nil
+}
+
+// readDocument decodes the JSON document of a request's body and reads the body to its end (D337). A decoder stops where the document does; net/http looks out
+// for a client that leaves only once a body was read to its end, so the context of a request that went on from the document alone, the last chunk of its body
+// on its way, would outlive its client. What follows the document is passed over, and MaxBody is the bound of the whole body.
+func readDocument(r *http.Request, v any, options ...func(*json.Decoder)) error {
+	body := http.MaxBytesReader(nil, r.Body, MaxBody)
+	dec := json.NewDecoder(body)
+	for _, o := range options {
+		o(dec)
+	}
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	_, err := io.Copy(io.Discard, body)
+	return err
 }
 
 // Handler builds the router.
@@ -726,12 +741,14 @@ func (a *API) createRun(r *http.Request, p authorization.Principal, ref, key str
 		return nil, false, transport.Fail(http.StatusGone, "GONE", "release is corrupt")
 	}
 	if doc.Definition.NoTools() || model.ThinkingBlocksTools(a.OutputSettings, doc.Definition.Model) != "" {
-		// D132, D137, D174: an agent whose answer is structured output, or that thinks where the reasoning is not given back, gets no tool by any path
+		// D132, D137, D174, D333: an agent whose answer is structured output, or that has a candidate that thinks and cannot in a request that carries
+		// tools, gets no tool by any path
+		const why = "(its answer is structured output, or a model of it thinks and cannot in a request that carries tools)"
 		switch {
 		case len(in.Tools) > 0:
-			return nil, false, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "this agent takes no frontend tools (its answer is structured output, or it has a thinking effort)")
+			return nil, false, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "this agent takes no frontend tools "+why)
 		case opts.ToolExecution == run.ToolExecutionCaller:
-			return nil, false, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "this agent has no tools for "+run.OptToolExecution+" caller to execute (its answer is structured output, or it has a thinking effort)")
+			return nil, false, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "this agent has no tools for "+run.OptToolExecution+" caller to execute "+why)
 		}
 	}
 	if o := doc.Definition.Output; o != nil && isA2A(r.Context()) && o.Delivery == agent.DeliverActivity { // D134

@@ -250,7 +250,7 @@ type Classifier struct {
 // Provider is one model endpoint.
 type Provider struct {
 	Name           string `yaml:"name"`
-	Kind           string `yaml:"kind"` // openai | anthropic | gemini | harness-worker (ADR-0001 D31)
+	Kind           string `yaml:"kind"` // openai | openai-responses (D331) | anthropic | gemini | harness-worker (ADR-0001 D31)
 	BaseURL        string `yaml:"baseUrl"`
 	APIKey         string `yaml:"apiKey"`     // development only
 	APIKeyFile     string `yaml:"apiKeyFile"` // production
@@ -280,7 +280,7 @@ type Provider struct {
 	// the provider must have an explicit effort off entry, and its low, medium and high entries must say thinking enabled: the HOST turns thinking off
 	// for a request that cannot give the reasoning back, and nothing else does.
 	ReasoningRoundTrip bool `yaml:"reasoningRoundTrip"`
-	// MaxStreamBytes bounds the bytes of one streamed answer read from this provider (kind openai); 0 is the default of 8 MiB (D198). A long think at the
+	// MaxStreamBytes bounds the bytes of one streamed answer read from this provider (kinds openai and openai-responses); 0 is the default of 8 MiB (D198). A long think at the
 	// output limit of 65 536 tokens is some 20 MB of lines at 300 bytes a token, so a provider that thinks at length needs it raised.
 	MaxStreamBytes int `yaml:"maxStreamBytes"`
 	// ThinksByDefault says that a request without an effort makes the provider's models think (DeepSeek): an effort left empty then means on (D174).
@@ -294,7 +294,7 @@ type Provider struct {
 	// defaults derived from it do not suit, the thresholds. A model not listed keeps the behaviour of D40.
 	Models []Model `yaml:"models"`
 	// StructuredOutput says how this provider is asked for an answer that must be a JSON value of a schema (D129). Absent: it is not
-	// constrained, the schema is described in the prompt and the HOST validates. Only kind openai has the constrained modes so far.
+	// constrained, the schema is described in the prompt and the HOST validates. Only kinds openai and openai-responses have the constrained modes so far.
 	StructuredOutput StructuredOutput `yaml:"structuredOutput"`
 }
 
@@ -322,8 +322,8 @@ func (o StructuredOutput) validate(kind string) error {
 	switch o.Mode {
 	case "", model.StructuredNone:
 	case model.StructuredJSONObject, model.StructuredJSONSchema:
-		if kind != "openai" {
-			return errors.New("structuredOutput.mode json_object and json_schema are for kind openai only: the other kinds are asked in the prompt")
+		if !model.SpeaksOpenAI(kind) {
+			return errors.New("structuredOutput.mode json_object and json_schema are for kind openai and kind openai-responses only: the other kinds are asked in the prompt")
 		}
 	default:
 		return errors.New("structuredOutput.mode must be none, json_object or json_schema")
@@ -358,6 +358,9 @@ func (f *File) ProviderSettings() map[string]model.ProviderSettings {
 			}
 			ps.Models = append(ps.Models, ms)
 		}
+		if p.Kind == model.KindOpenAIResponses {
+			ps = model.ResponsesSettings(ps) // D333: the capability of the kind, and an entry for each effort
+		}
 		out[p.Name] = ps
 	}
 	return out
@@ -378,7 +381,7 @@ type Model struct {
 	EffortFallback   string                    `yaml:"effortFallback"`
 	DropParams       []string                  `yaml:"dropParams"`
 	StructuredOutput *StructuredOutput         `yaml:"structuredOutput"` // overrides the provider's
-	// Vision says the model can see images (D203): the HOST gives it the member's images, in the user message of the run. Kind openai only. The
+	// Vision says the model can see images (D203): the HOST gives it the member's images, in the user message of the run. Kinds openai and openai-responses only. The
 	// numbers that follow say what an image costs it (D205): ImagePixelsPerToken (default 784), ImageMaxTokens (16,384), ImageMinTokens (256), and
 	// ImageMaxPixels the most pixels of an image sent to it (2,000,000). They are valid with vision: true only.
 	Vision              bool `yaml:"vision"`
@@ -396,7 +399,7 @@ type Model struct {
 	RunawayRetry struct {
 		KeepSampling    bool    `yaml:"keepSampling"`    // true: the retry repeats the request unchanged
 		Temperature     float64 `yaml:"temperature"`     // (0, 2]; default 0.7, used when the release sets none; the release's own is kept when above 0
-		PresencePenalty float64 `yaml:"presencePenalty"` // [0, 2]; default 0.5; sent to OpenAI-compatible providers only
+		PresencePenalty float64 `yaml:"presencePenalty"` // [0, 2]; default 0.5; sent by kind openai only
 	} `yaml:"runawayRetry"`
 	Context struct {
 		WaterMarkShare  float64 `yaml:"waterMarkShare"`  // (0.2, 0.9]; default 0.6: a batch of shortening is called when the estimate passes it (D58), older content is cut and, if that is not enough, cut further
@@ -436,8 +439,17 @@ func (m Model) validate(kind string) error {
 		if level != model.EffortOff && level != model.EffortLow && level != model.EffortMedium && level != model.EffortHigh {
 			return fmt.Errorf("effort level %q must be off, low, medium or high", level)
 		}
-		if err := model.CheckFragment(frag); err != nil {
+		check := model.CheckFragment
+		if kind == model.KindOpenAIResponses {
+			check = model.CheckResponsesFragment // D334: a list of what is allowed, not of what is reserved
+		}
+		if err := check(frag); err != nil {
 			return fmt.Errorf("effort.%s: %w", level, err)
+		}
+	}
+	if kind == model.KindOpenAIResponses {
+		if err := m.validateResponses(); err != nil {
+			return err
 		}
 	}
 	if m.EffortFallback != "" && m.EffortFallback != "nearest" && m.EffortFallback != "none" {
@@ -497,6 +509,22 @@ func (m Model) validate(kind string) error {
 	return nil
 }
 
+// validateResponses is what a model of kind openai-responses may not say (D333, D334): what the adapter would not do is refused, not passed over.
+func (m Model) validateResponses() error {
+	for _, k := range m.DropParams {
+		if err := model.CheckResponsesDropParam(k); err != nil {
+			return err
+		}
+	}
+	switch {
+	case m.EffortFallback != "":
+		return errors.New("effortFallback is not for kind openai-responses: each of the four efforts has an entry, and what the configuration says goes over it")
+	case m.RunawayRetry.PresencePenalty != 0:
+		return errors.New("runawayRetry.presencePenalty is not for kind openai-responses: it is never sent")
+	}
+	return nil
+}
+
 func (m Model) validateImages(kind string) error {
 	set := m.ImagePixelsPerToken != 0 || m.ImageMaxTokens != 0 || m.ImageMinTokens != 0 || m.ImageMaxPixels != 0
 	if !m.Vision {
@@ -505,8 +533,8 @@ func (m Model) validateImages(kind string) error {
 		}
 		return nil
 	}
-	if kind != "openai" {
-		return errors.New("vision: true is for kind openai only: no other adapter sends images (the model would be asked without them)")
+	if !model.SpeaksOpenAI(kind) {
+		return errors.New("vision: true is for kind openai and kind openai-responses only: no other adapter sends images (the model would be asked without them)")
 	}
 	if m.Name == "" || m.Match != "" {
 		return errors.New("vision: true belongs to a model that is named (name), not to a match pattern")
@@ -603,6 +631,9 @@ func (p Provider) validate() error {
 		return errors.New("retry.maxBackoffSeconds must not be below retry.backoffSeconds")
 	case p.IdleTimeoutSeconds < 0 || p.IdleTimeoutSeconds > 3600:
 		return errors.New("idleTimeoutSeconds must be within (0, 3600] (0 = default 60)")
+	}
+	if p.Kind == model.KindOpenAIResponses && (p.UsageInStream != nil || p.MaxTokensField != "" || p.ReasoningEffort) {
+		return errors.New("usageInStream, maxTokensField and reasoningEffort are settings of Chat Completions (kind openai): kind openai-responses always gets the usage, sends max_output_tokens, and has an entry for each effort")
 	}
 	names := map[string]bool{}
 	if err := p.StructuredOutput.validate(p.Kind); err != nil {
@@ -752,8 +783,8 @@ func Load(path string) (*File, error) {
 			return nil, fmt.Errorf("providers[%d]: name %q invalid or duplicated", i, p.Name)
 		}
 		seen["p:"+p.Name] = true
-		if p.Kind != "openai" && p.Kind != "anthropic" && p.Kind != "gemini" && p.Kind != "harness-worker" {
-			return nil, fmt.Errorf("provider %s: kind must be openai, anthropic, gemini or harness-worker", p.Name)
+		if !model.SpeaksOpenAI(p.Kind) && p.Kind != "anthropic" && p.Kind != "gemini" && p.Kind != "harness-worker" {
+			return nil, fmt.Errorf("provider %s: kind must be openai, openai-responses, anthropic, gemini or harness-worker", p.Name)
 		}
 		if p.BaseURL == "" {
 			return nil, fmt.Errorf("provider %s: baseUrl is required", p.Name)
@@ -1088,7 +1119,7 @@ func (p Provider) validateReasoning() error {
 		return nil
 	}
 	if p.Kind != "openai" {
-		return errors.New("reasoningRoundTrip, thinksByDefault and stateScope are for kind openai")
+		return errors.New("reasoningRoundTrip, thinksByDefault and stateScope are for kind openai (Chat Completions); kind openai-responses says for itself how its models think")
 	}
 	if p.StateScope != "" && !p.ReasoningRoundTrip {
 		return errors.New("stateScope is for a provider with reasoningRoundTrip")

@@ -1,6 +1,7 @@
 // Package fakemodel is a deterministic model server for tests: it speaks the OpenAI Chat
-// Completions wire format (streaming and non-streaming, /v1/chat/completions) and the Anthropic
-// Messages wire format (streaming, /v1/messages). What it answers is decided by a Script over the
+// Completions wire format (streaming and non-streaming, /v1/chat/completions), the OpenAI Responses
+// wire format (/v1/responses, see responses.go) and the Anthropic Messages wire format (streaming,
+// /v1/messages). What it answers is decided by a Script over the
 // normalized conversation, so adapter tests, harness tests and the end-to-end suite share one
 // upstream. It is a test double, never a product component.
 package fakemodel
@@ -35,6 +36,12 @@ type Turn struct {
 	// Completion is the completion_tokens the server says it generated; zero is the double's usual 7. A runaway answer (D60)
 	// says as many as the output limit it was given.
 	Completion int
+	// The endings of the Responses wire: Refusal is the model's refusal in place of a text, Incomplete the reason of an answer that is not whole (CutOff is
+	// the reason max_output_tokens), Failed the code of a response.failed, Broken a stream that ends without saying that the answer has.
+	Refusal    string
+	Incomplete string
+	Failed     string
+	Broken     bool
 }
 
 // Call is a requested tool call.
@@ -516,6 +523,10 @@ type Server struct {
 	owner      map[string][]string // marker -> the messages it was emitted for: its tool calls or its text, and for a cut answer both (the HOST drops the calls of a cut, D55)
 	rsnSeq     int
 	strict400s int
+	// RefuseItems makes /v1/responses refuse every reasoning item that comes back, as the real API refuses one it cannot decrypt (V4 of the design).
+	RefuseItems bool
+	itemsBack   []int    // see ItemsBack
+	encrypted   []string // see EncryptedItems
 }
 
 // CallIDPrefix is what the ids of the tool calls start with (default "call"): two doubles that answer one thread must not mint the same id, which the thread's
@@ -608,7 +619,7 @@ func (r *oaiRequest) thinking() bool {
 	return r.ReasoningEffort != "none"
 }
 
-// Bodies returns the raw JSON body of every OpenAI-wire request, in order: what a structured answer or a thinking effort made the HOST send.
+// Bodies returns the raw JSON body of every OpenAI-wire request (Chat Completions and Responses), in order: what a structured answer or a thinking effort made the HOST send.
 func (s *Server) Bodies() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -812,6 +823,7 @@ func (s *Server) routes() *http.ServeMux {
 		}
 		writeJSON(w, 200, map[string]any{"object": "list", "data": data})
 	}) // DeepSeek's base URL has no /v1
+	mux.HandleFunc("POST /v1/responses", s.responses)
 	mux.HandleFunc("POST /v1/messages", s.anthropic)
 	mux.HandleFunc("POST /v1beta/models/{model}", s.gemini) // {model} is "<id>:streamGenerateContent"
 	return mux

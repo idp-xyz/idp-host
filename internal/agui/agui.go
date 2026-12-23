@@ -444,7 +444,9 @@ const (
 	// it (D45): {step, provider, model, attempt, of, code, waitMs, retryAfterMs}. attempt is the request that failed.
 	CustomModelRetry = "idp.host/model.retry"
 	// CustomModelError: a request to a model failed with an error the provider reported or a chunk the host could not
-	// decode (D50): {step, provider, model, attempt, code}. It carries no text of the provider's: that is in the host log.
+	// decode (D50): {step, provider, model, attempt, code, outcome}. It carries no text of the provider's. outcome is what the host did: retry,
+	// next_candidate, stop, or one more request without what may have been refused: retry_images_off (D209), retry_thinking_off (D174),
+	// retry_reasoning_items_off (D332).
 	CustomModelError = "idp.host/model.error"
 	// CustomModelCutOff: the model's answer was stopped by the output limit or the context window and carried tool calls;
 	// none of them was run and none is stored (D55): {step, finishReason, toolCalls, tools}.
@@ -503,8 +505,8 @@ const (
 	// CustomReasoningRejected: a provider that gives its reasoning back answered a thinking request that carried tools with a 400; the same candidate
 	// was asked once more with thinking off (D174): {step, provider, model}.
 	CustomReasoningRejected = "idp.host/reasoning.rejected"
-	// CustomReasoningToolsWithheld: the run's tools were taken away because a candidate of the release thinks and does not give its reasoning back
-	// (the configuration changed after the release was compiled, D192): {candidate, effort}.
+	// CustomReasoningToolsWithheld: the run's tools were taken away because a candidate of the release thinks and cannot in a request that carries tools
+	// (the configuration changed after the release was compiled, D192, D333): {candidate, effort}.
 	CustomReasoningToolsWithheld = "idp.host/reasoning.tools_withheld"
 )
 

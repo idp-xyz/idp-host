@@ -155,7 +155,7 @@ func (d *Definition) noTools() string {
 }
 
 // NoTools reports whether the definition must offer no tool by any path whatever the providers are: a structured answer (D132). A thinking effort
-// keeps tools away only from a candidate that does not give its reasoning back (D137, D174), which the providers' settings decide: see
+// keeps tools away only where a candidate cannot think in a request that carries tools (D137, D174, D333), which the providers' settings decide: see
 // model.ThinkingBlocksTools.
 func (d *Definition) NoTools() bool {
 	return d.Output != nil

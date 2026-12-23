@@ -36,8 +36,9 @@ pg-up:
 pg-down:
 	@docker rm -f $(PG_NAME) >/dev/null 2>&1 || true
 
-# Live model gate: the real endpoints of the operator (see tests/live). Example:
+# Live model gate: the real endpoints of the operator (see tests/live). Examples:
 #   IDP_LIVE_OPENAI_URL=http://127.0.0.1:8080/v1 IDP_LIVE_ANTHROPIC_URL=http://127.0.0.1:8080 IDP_LIVE_MODEL=qwen3.8-flash-next-iq3_xxs make test-live
+#   IDP_LIVE_RESPONSES_URL=https://api.openai.com/v1 IDP_LIVE_RESPONSES_MODEL=gpt-5.5 IDP_LIVE_RESPONSES_KEY=... make test-live     (kind openai-responses; three small requests)
 .PHONY: test-live
 test-live:
 	go test -count=1 -v -timeout 10m ./tests/live/

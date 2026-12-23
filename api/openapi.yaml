@@ -150,7 +150,7 @@ paths:
       summary: 'Subject erasure (H6, D104; role host-eraser): idempotent per (tenant, subject) and Idempotency-Key; 201 new (awaiting_approval) or 200 the existing one; 409 for self-erasure'
       parameters: [{name: Idempotency-Key, in: header, required: true, schema: {type: string}}]
       requestBody: {required: true, content: {application/json: {schema: {type: object, required: [subject, reason], properties: {subject: {type: string}, reason: {type: string}}}}}}
-      responses: {'201': {description: erasure, content: {application/json: {schema: {type: object, description: 'urn:idp:telos:host:1.21.0#/$defs/Erasure'}}}}, '200': {description: the existing erasure}, '409': {$ref: '#/components/responses/Problem'}}
+      responses: {'201': {description: erasure, content: {application/json: {schema: {type: object, description: 'urn:idp:telos:host:1.22.0#/$defs/Erasure'}}}}, '200': {description: the existing erasure}, '409': {$ref: '#/components/responses/Problem'}}
   /api/v1/erasures/{id}:
     parameters: [{$ref: '#/components/parameters/id'}]
     get: {summary: 'An erasure and its domains (host-eraser; another tenant 404)', responses: {'200': {description: erasure}, '404': {$ref: '#/components/responses/Problem'}}}
@@ -219,9 +219,9 @@ paths:
     parameters: [{$ref: '#/components/parameters/id'}]
     post:
       summary: Fetch the data of a finished surface again for the run's owner, with the values the member set (ADR-0001 D313); synchronous, at most 45 seconds; no run and no model call
-      requestBody: {required: true, content: {application/json: {schema: {type: object, description: 'urn:idp:telos:host:1.21.0#/$defs/SurfaceRefreshRequest', additionalProperties: false, properties: {set: {type: object, description: 'data-model path to an integer, boolean or string, or null to take it back; {} keeps what was set before'}}}}}}
+      requestBody: {required: true, content: {application/json: {schema: {type: object, description: 'urn:idp:telos:host:1.22.0#/$defs/SurfaceRefreshRequest', additionalProperties: false, properties: {set: {type: object, description: 'data-model path to an integer, boolean or string, or null to take it back; {} keeps what was set before'}}}}}}
       responses:
-        '200': {description: the refreshed surface, content: {application/json: {schema: {type: object, description: 'urn:idp:telos:host:1.21.0#/$defs/SurfaceView', required: [snapshot, bound, asOf], properties: {snapshot: {type: object}, bound: {type: object}, asOf: {type: string, format: date-time}}}}}}
+        '200': {description: the refreshed surface, content: {application/json: {schema: {type: object, description: 'urn:idp:telos:host:1.22.0#/$defs/SurfaceView', required: [snapshot, bound, asOf], properties: {snapshot: {type: object}, bound: {type: object}, asOf: {type: string, format: date-time}}}}}}
         '403': {description: DELEGATION_REFUSED, content: {application/json: {schema: {type: object}}}}
         '404': {$ref: '#/components/responses/Problem'}
         '409': {description: 'surface.refresh_unavailable, surface.source_unusable or superseded', content: {application/json: {schema: {type: object}}}}
@@ -233,7 +233,7 @@ paths:
     parameters: [{$ref: '#/components/parameters/id'}]
     get:
       summary: The last refresh of the run's surface, for the run's owner; 404 when it was never refreshed (read the run's events then)
-      responses: {'200': {description: the refreshed surface, content: {application/json: {schema: {type: object, description: 'urn:idp:telos:host:1.21.0#/$defs/SurfaceView'}}}}, '404': {$ref: '#/components/responses/Problem'}}
+      responses: {'200': {description: the refreshed surface, content: {application/json: {schema: {type: object, description: 'urn:idp:telos:host:1.22.0#/$defs/SurfaceView'}}}}, '404': {$ref: '#/components/responses/Problem'}}
   /a2a/agents/{ref}/.well-known/agent-card.json:
     parameters: [{$ref: '#/components/parameters/ref'}]
     get:
@@ -268,7 +268,7 @@ components:
       required: [instructions, model, tools, confirmation, limits]
       properties:
         instructions: {type: string}
-        model: {type: object, required: [provider, model], properties: {provider: {type: string}, model: {type: string}, temperature: {type: number}, maxOutputTokens: {type: integer}, effort: {type: string, enum: [off, low, medium, high], description: 'thinking effort (ADR-0001 D127, contract 1.16.0): the release alone sets it; an effort other than off only on a release without tools (a run of it takes no frontend tools and no toolExecution caller: 422); usage events say effortRequested and effortApplied'}, fallbacks: {type: array, items: {type: object, properties: {provider: {type: string}, model: {type: string}}}}}}
+        model: {type: object, required: [provider, model], properties: {provider: {type: string}, model: {type: string}, temperature: {type: number}, maxOutputTokens: {type: integer}, effort: {type: string, enum: [off, low, medium, high], description: 'thinking effort (ADR-0001 D127, contract 1.16.0): the release alone sets it; beside tools an effort other than off needs every candidate to be able to think in a request that carries tools, which the settings of its provider decide (ADR-0001 D174, D333; otherwise 422 at the compile and the approval, and for a run with frontend tools or toolExecution caller); usage events say effortRequested and effortApplied'}, fallbacks: {type: array, items: {type: object, properties: {provider: {type: string}, model: {type: string}}}}}}
         tools: {type: object, required: [allow], properties: {gateway: {type: string}, allow: {type: array, items: {type: string}}}}
         confirmation: {type: object, required: [default], properties: {default: {type: string, enum: [auto, confirm]}, tools: {type: object, additionalProperties: {type: string, enum: [auto, confirm]}}}}
         limits: {type: object, properties: {maxSteps: {type: integer}, maxToolCallsPerStep: {type: integer}, runTimeoutSeconds: {type: integer}, confirmationTimeoutSeconds: {type: integer}, maxTokensPerRun: {type: integer, description: 0 = the tenant policy's default}, maxSubagentDepth: {type: integer, description: 'how deep delegation may nest below a run of this release (default 1, at most 5; ADR-0001 D22)'}}}
@@ -329,7 +329,7 @@ components:
     ForwardedProps:
       description: >-
         Caller options (ADR-0001 D19). The idp.host/ keys are the published contract object
-        urn:idp:telos:host:1.21.0#/$defs/RunOptions; keys outside the idp.host/ namespace are kept with
+        urn:idp:telos:host:1.22.0#/$defs/RunOptions; keys outside the idp.host/ namespace are kept with
         the run and ignored; an unknown idp.host/ key is rejected (422).
       type: object
       properties:

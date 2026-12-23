@@ -58,6 +58,11 @@ if [[ "$MODEL" == fake ]]; then
   bash deploy/fixtures/build-fakemodel.sh idp-host-fakemodel:dev
   SERVICES+=(fakemodel)
   MODEL_URL=http://fakemodel:18080/v1; MODEL_NAME=fake-1
+  # the second provider (ADR-0001 D331): the double speaks OpenAI's Responses API at the same address; a local model server may not, so not with MODEL=live
+  RESPONSES_PROVIDER="  - name: responses
+    kind: openai-responses
+    baseUrl: $MODEL_URL
+    insecure: true"
 else
   MODEL_URL="${IDP_E2E_MODEL_URL:?set IDP_E2E_MODEL_URL for MODEL=live}"; MODEL_NAME="${IDP_E2E_MODEL_NAME:?set IDP_E2E_MODEL_NAME}"
 fi
@@ -81,6 +86,7 @@ providers:
     kind: openai
     baseUrl: $MODEL_URL
     insecure: true
+${RESPONSES_PROVIDER:-}
 gateways:
   - name: edge
     endpoint: $RESOURCE

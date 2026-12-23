@@ -285,7 +285,11 @@ func TestComposeHost(t *testing.T) {
 	st, _, _ = e.do(e.host, "", "GET", "/v1/sessions", nil)
 	st2, _, _ = e.do(e.host, "nope", "GET", "/v1/sessions", nil)
 	check("unauthenticated-denied", st == 401 && st2 == 401, st, st2)
-	check("providers-listed", fmt.Sprint(e.api(adm, "GET", "/api/v1/providers", nil, 200)["providers"]) == "[local]")
+	providers := "[local responses]"
+	if e.live {
+		providers = "[local]"
+	}
+	check("providers-listed", fmt.Sprint(e.api(adm, "GET", "/api/v1/providers", nil, 200)["providers"]) == providers)
 
 	def := agent.Definition{Instructions: "You are the IDP e2e agent. Use tools when asked.", Model: agent.ModelProfile{Provider: "local", Model: e.modelName, MaxOutputTokens: 400},
 		Tools:        agent.ToolPolicy{Gateway: "edge", Allow: []string{"minimal__sum", "minimal__echo"}},
@@ -339,6 +343,34 @@ func TestComposeHost(t *testing.T) {
 		msgs = e.api(usr, "GET", "/v1/threads/e2e-2/messages", nil, 200)["messages"].([]any)
 		tool := msgs[2].(map[string]any)
 		check("confirmed-call-executed", dec["state"] == run.CallConfirmed && done["status"] == run.StatusCompleted && tool["role"] == "tool" && strings.Contains(fmt.Sprint(tool["content"]), "hi"), dec, done, tool)
+	}
+
+	// D331 to D333: the second provider, of kind openai-responses: a release with tools and an effort is accepted, its run goes through a tool round trip
+	// while it thinks, and the second step gives back what the first one reasoned
+	if !e.live {
+		thinker := def
+		thinker.Model = agent.ModelProfile{Provider: "responses", Model: e.modelName, Effort: "low", MaxOutputTokens: 400}
+		e.api(adm, "POST", "/api/v1/agents", map[string]any{"name": "thinker", "displayName": "E2E thinker", "definition": thinker}, 201)
+		trel := e.api(adm, "POST", "/api/v1/agents/thinker/releases", nil, 201)
+		e.api(apr, "POST", "/api/v1/releases/"+trel["releaseId"].(string)+"/approve", nil, 200)
+		types, events, _ := e.sse(usr, "/ag-ui/agents/thinker", map[string]any{"threadId": "e2e-r1", "runId": "e2e-run-r1",
+			"messages": []map[string]any{{"id": "m1", "role": "user", "content": "please sum"}}, "tools": []any{}, "context": []any{}})
+		var called, result, usage []string
+		for _, ev := range events {
+			switch ev["type"] {
+			case agui.EventToolCallStart:
+				called = append(called, fmt.Sprint(ev["toolCallName"]))
+			case agui.EventToolCallResult:
+				result = append(result, fmt.Sprint(ev["content"]))
+			case agui.EventCustom:
+				if v, _ := ev["value"].(map[string]any); ev["name"] == agui.CustomUsage {
+					prompt, _ := v["promptTokens"].(float64)
+					usage = append(usage, fmt.Sprintf("%v/%v/items %d", v["provider"], v["effortApplied"], int(prompt)%10)) // the double's count of the input ends in the number of items it was given back
+				}
+			}
+		}
+		check("responses-tool-round-trip", len(called) == 1 && called[0] == "minimal__sum" && len(result) == 1 && strings.Contains(result[0], "3") && types[len(types)-1] == agui.EventRunFinished, types, called, result)
+		check("responses-reasoning-given-back", strings.Join(usage, ", ") == "responses/low/items 0, responses/low/items 1", usage)
 	}
 
 	// MODE=oidc: the EER worker's workload identity (client credentials, no user) is a host-user of the

@@ -203,7 +203,8 @@ type ModelProfile struct {
 	Fallbacks       []ModelRef `json:"fallbacks,omitempty"`
 	Routing         *Routing   `json:"routing,omitempty"`
 	// Effort is how hard the model thinks (D63-2, D127): off, low, medium or high; absent leaves the provider's own default. It is the
-	// release's alone, and only a release without tools may set it.
+	// release's alone. A release with tools may set one other than off when every candidate can think in a request that carries tools: its
+	// provider takes the two together, or is given its reasoning back (D174, D333; model.CheckThinking).
 	Effort string `json:"effort,omitempty"`
 }
 

@@ -6,6 +6,8 @@
 //	IDP_LIVE_ANTHROPIC_URL   Anthropic-style base URL (without /v1)
 //	IDP_LIVE_MODEL           model id for both
 //	IDP_LIVE_API_KEY         optional
+//
+// Kind openai-responses has an entry of its own, with variables of its own: responses_test.go.
 package live
 
 import (
