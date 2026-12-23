@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"idp-host/internal/agent"
+	"idp-host/internal/agui"
 	"idp-host/internal/run"
 )
 
@@ -146,5 +147,81 @@ func TestImagesAreRescreenedUnderTheCurrentConfig(t *testing.T) {
 	withSub := FilePolicy{Local: map[string]bool{"onprem": true}, Release: tree{"d-ask": node("cloud", "", nil, 0)}.release}
 	if got := withSub.ScreenImages(context.Background(), "t1", node("onprem", "", nil, 0, "ask"), created); got["b"] {
 		t.Fatalf("%v", got)
+	}
+}
+
+// D339, A7: the images of earlier runs that a new one may show again are judged like its own: the level is the higher of what their run recorded and
+// what the new ticket claims; above the ceiling the ticket is not even sealed, and the worker's screening says no as well.
+func TestEarlierImagesAreScreenedLikeNewOnes(t *testing.T) {
+	p := FilePolicy{Local: map[string]bool{"onprem": true}}
+	cloud, local := docWith(agent.ModelProfile{Provider: "cloud"}), docWith(agent.ModelProfile{Provider: "onprem"})
+	opts := func(claimed ...string) (run.Options, []string) {
+		var o run.Options
+		for i, level := range claimed { // the caller's order is not the conversation's
+			ref := "file-" + string(rune('a'+i))
+			o.EarlierImages = append(o.EarlierImages, run.EarlierImage{Ref: ref, ViewTicket: viewOf(ref, "run_2", level)})
+		}
+		levels, err := o.PeekEarlierImages("t1", "run_2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return o, levels
+	}
+	images := func() []run.PastImage {
+		return []run.PastImage{{Attachment: run.Attachment{Ref: "file-c", Sensitivity: "internal"}}, {Attachment: run.Attachment{Ref: "file-b", Sensitivity: "confidential"}}, {Attachment: run.Attachment{Ref: "file-a"}},
+			{Attachment: run.Attachment{Ref: "file-d"}, Refused: true}}
+	}
+	o, levels := opts("", "", "restricted", "") // a: nothing said; b: recorded confidential; c: raised since to restricted; d: a provider refused it before
+	im := images()
+	tk := p.sealEarlier("t1", p.outward(context.Background(), "t1", cloud, nil), o, levels, im, nil)
+	if tk == nil || len(tk.Earlier) != 4 || tk.Earlier[0] != "" || tk.Earlier[1] != "" || tk.Earlier[2] != o.EarlierImages[0].ViewTicket || tk.Earlier[3] != "" || len(tk.Read)+len(tk.View) != 0 {
+		t.Fatalf("%+v", tk)
+	}
+	if im[0].Sensitivity != "restricted" || im[1].Sensitivity != "confidential" || im[2].Sensitivity != "" {
+		t.Fatalf("the levels that are stored: %+v", im)
+	}
+	if got := p.ScreenImages(context.Background(), "t1", cloud, run.Input{EarlierImages: im}); got["file-c"] || got["file-b"] || !got["file-a"] {
+		t.Fatalf("the worker's screening: %v", got)
+	}
+	// the control: a run that sends nothing outside gets every ticket, but not the one of an image that will not be sent again
+	im = images()
+	tk = p.sealEarlier("t1", p.outward(context.Background(), "t1", local, nil), o, levels, im, &run.FileTickets{Read: []string{"r"}})
+	if tk.Earlier[0] != o.EarlierImages[2].ViewTicket || tk.Earlier[1] != o.EarlierImages[1].ViewTicket || tk.Earlier[2] != o.EarlierImages[0].ViewTicket || tk.Earlier[3] != "" || tk.Read[0] != "r" {
+		t.Fatalf("%+v", tk)
+	}
+	if got := p.ScreenImages(context.Background(), "t1", local, run.Input{EarlierImages: im}); !got["file-c"] || !got["file-b"] || !got["file-a"] {
+		t.Fatalf("%v", got)
+	}
+	// none found: the tickets are what they were, and a run without any keeps none
+	if got := p.sealEarlier("t1", Outward{}, o, levels, nil, nil); got != nil {
+		t.Fatalf("%+v", got)
+	}
+}
+
+// A3: the digest of a request knows the earlier images by reference, whatever their tickets; and one without any has the digest it always had.
+func TestTheDigestKnowsEarlierImagesByReferenceOnly(t *testing.T) {
+	in := agui.RunAgentInput{Messages: []agui.Message{{ID: "u1", Role: agui.RoleUser, Content: "and now?"}}}
+	digest := func(items ...run.EarlierImage) string {
+		o := run.Options{EarlierImages: items}
+		if len(items) > 0 {
+			in.ForwardedProps, _ = json.Marshal(map[string]any{run.OptEarlierImages: items})
+		} else {
+			in.ForwardedProps = json.RawMessage(`{}`)
+		}
+		d, err := rawRequestHash("agent", "release", in, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	a1, a2, b := run.EarlierImage{Ref: "a", ViewTicket: "x.y.1"}, run.EarlierImage{Ref: "a", ViewTicket: "x.y.2"}, run.EarlierImage{Ref: "b", ViewTicket: "x.y.1"}
+	if digest(a1) != digest(a2) {
+		t.Error("a ticket signed afresh makes it another request")
+	}
+	if digest(a1) == digest(b) || digest(a1) == digest() || digest(a1, b) == digest(a1) {
+		t.Error("another image is the same request")
+	}
+	if got, want := digest(), "sha256:53925db447711c84a0eec7711fb84136a16e3a2545072cc8a897b1db24037bc2"; got != want {
+		t.Errorf("the digest of a request without earlier images changed: %s", got)
 	}
 }

@@ -620,6 +620,9 @@ func (s *screenDouble) ScreenImages(_ context.Context, _ string, _ *agent.Docume
 	for _, a := range in.Attachments {
 		out[a.Ref] = s.allow[a.Ref]
 	}
+	for _, e := range in.EarlierImages {
+		out[e.Ref] = s.allow[e.Ref]
+	}
 	return out
 }
 
@@ -716,6 +719,7 @@ func TestAViewTicketNeverReachesAToolArgument(t *testing.T) {
 	sandboxTools(fx)
 	d := filesDef()
 	d.Model = agent.ModelProfile{Provider: "rec", Model: "m-vision"}
+	d.Normalize() // (without the limits' defaults no call is made at all)
 	r.m.rc.Release.Definition = d
 	r.m.rc.Run.Input.Delivery = true
 	r.m.fileTickets.Write = writeTicket
@@ -739,7 +743,11 @@ func TestAViewTicketNeverReachesAToolArgument(t *testing.T) {
 		return answer("done"), nil
 	}
 	r.run()
+	imported := 0
 	for _, c := range fx.Calls() {
+		if c.Name == "sandbox_import_file" {
+			imported++
+		}
 		if b, _ := json.Marshal(c.Args); strings.Contains(string(b), "view.ticket") {
 			t.Fatalf("a view ticket went to the gateway: %s", b)
 		}
@@ -749,6 +757,9 @@ func TestAViewTicketNeverReachesAToolArgument(t *testing.T) {
 		if c.Name == "sandbox_import_file" && c.Args["path"] == "b.png" {
 			t.Fatalf("a call with a ticket for its source was made: %v", c.Args)
 		}
+	}
+	if imported != 1 {
+		t.Fatalf("%d imports reached the gateway, want the one of attachment:1", imported)
 	}
 	// and the HOST's own redaction knows it
 	tt := &turn{tickets: &run.FileTickets{Read: []string{"r.t.1"}, View: []string{"v.t.1"}}}
@@ -924,7 +935,8 @@ func TestA400ForAnImageRequestIsRetriedOnceWithoutImages(t *testing.T) {
 	for name, c := range map[string]struct {
 		status int
 		code   string
-	}{"400": {400, "status"}, "413": {413, "status"}, "context_length": {400, model.CodeContextLength}, "501 after the retries": {501, "status"}} {
+		said   string // what the event says of the refusal (D340): a later run goes by it
+	}{"400": {400, "status", "status_400"}, "413": {413, "status", "status_413"}, "context_length": {400, model.CodeContextLength, "context_length"}, "501 after the retries": {501, "status", "status_501"}} {
 		r := newRig(t, twoPics()...)
 		r.e.h.Retry = map[string]model.RetryPolicy{"rec": {Attempts: 2, Backoff: time.Millisecond, MaxBackoff: time.Millisecond}}
 		r.rec.reply = visionStatus(c.status, c.code)
@@ -952,7 +964,7 @@ func TestA400ForAnImageRequestIsRetriedOnceWithoutImages(t *testing.T) {
 			t.Errorf("%s: %v", name, ref)
 		}
 		for _, v := range r.customs(agui.CustomImageRefused) {
-			if v["provider"] != "rec" || v["model"] != "m-vision" {
+			if v["provider"] != "rec" || v["model"] != "m-vision" || v["code"] != c.said {
 				t.Errorf("%s: %v", name, v)
 			}
 		}
@@ -1383,11 +1395,14 @@ func TestNothingIsLearnedFromARefusalThatIsNotAboutImages(t *testing.T) {
 		"a 501 on everything":                      {everything(501, "status")},
 	} {
 		r := newRig(t, twoPics()...)
-		r.e.h.Retry = map[string]model.RetryPolicy{"rec": {Attempts: 2, Backoff: time.Millisecond, MaxBackoff: time.Millisecond}}
-		r.rec.reply = c.reply
-		r.run()
-		if r.m.status != run.StatusFailed {
-			t.Fatalf("%s: %s", name, r.m.status)
+		for _, id := range []string{"run_1", "run_2"} { // one run alone never teaches the process (D219)
+			r = newRigKeepingLearned(t, r, twoPics()...).as("t", id)
+			r.e.h.Retry = map[string]model.RetryPolicy{"rec": {Attempts: 2, Backoff: time.Millisecond, MaxBackoff: time.Millisecond}}
+			r.rec.reply = c.reply
+			r.run()
+			if r.m.status != run.StatusFailed {
+				t.Fatalf("%s: %s", name, r.m.status)
+			}
 		}
 		if learnedNoVision("t", visionRef) {
 			t.Errorf("%s: the process learned that the model cannot see", name)
@@ -1403,11 +1418,14 @@ func TestNothingIsLearnedFromARefusalThatIsNotAboutImages(t *testing.T) {
 	for name, c := range map[string]struct {
 		status int
 		code   string
-	}{"context_length": {400, model.CodeContextLength}, "a 501": {501, "status"}} {
+	}{"context_length": {400, model.CodeContextLength}, "a 500": {500, "status"}, "a 501": {501, "status"}} {
 		r := newRig(t, twoPics()...)
-		r.e.h.Retry = map[string]model.RetryPolicy{"rec": {Attempts: 2, Backoff: time.Millisecond, MaxBackoff: time.Millisecond}}
-		r.rec.reply = visionStatus(c.status, c.code)
-		r.run()
+		for _, id := range []string{"run_1", "run_2"} {
+			r = newRigKeepingLearned(t, r, twoPics()...).as("t", id)
+			r.e.h.Retry = map[string]model.RetryPolicy{"rec": {Attempts: 2, Backoff: time.Millisecond, MaxBackoff: time.Millisecond}}
+			r.rec.reply = visionStatus(c.status, c.code)
+			r.run()
+		}
 		if r.m.status != run.StatusCompleted || learnedNoVision("t", visionRef) {
 			t.Errorf("%s: %s, learned %v", name, r.m.status, learnedNoVision("t", visionRef))
 		}

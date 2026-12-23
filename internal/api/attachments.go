@@ -228,13 +228,50 @@ func withheldNote(withheld []run.Attachment, ceiling string) string {
 	return strings.TrimSpace(b.String())
 }
 
-// ScreenImages says which of a run's attachments (by ref) may be shown to a model now (D202, design 15.7). A worker that fetches the images
+// sealEarlier puts the view tickets of the earlier images (D339) with the run's other tickets, in the order of the images: Earlier[i] is that of
+// earlier:i+1. The level of each is the higher of the one its own run recorded and the one its new ticket claims, and it is judged like that of a new
+// attachment (D43, D44): the ticket of an image above the ceiling is dropped here, so that the run cannot fetch it whatever is decided later. The
+// worker says it is withheld when it screens the images (ScreenImages). images is changed: the levels.
+func (p FilePolicy) sealEarlier(tenant string, o Outward, opts run.Options, claimed []string, images []run.PastImage, tickets *run.FileTickets) *run.FileTickets {
+	if len(images) == 0 {
+		return tickets
+	}
+	if tickets == nil {
+		tickets = &run.FileTickets{}
+	}
+	atts := make([]run.Attachment, len(images))
+	view := map[string]string{}
+	for i, e := range opts.EarlierImages {
+		view[e.Ref] = e.ViewTicket
+		for j := range images {
+			if images[j].Ref == e.Ref && i < len(claimed) {
+				images[j].Sensitivity = run.HigherSensitivity(images[j].Sensitivity, claimed[i])
+			}
+		}
+	}
+	for i, im := range images {
+		atts[i] = im.Attachment
+	}
+	_, withheld, _ := p.screen(tenant, o, atts)
+	for _, w := range withheld {
+		delete(view, w.Ref)
+	}
+	tickets.Earlier = make([]string, len(images))
+	for i, im := range images {
+		if !im.Refused {
+			tickets.Earlier[i] = view[im.Ref]
+		}
+	}
+	return tickets
+}
+
+// ScreenImages says which of a run's attachments and earlier images (by ref) may be shown to a model now (D202, design 15.7). A worker that fetches the images
 // screens them again, because the configuration may have changed since the run was created: the model side (which providers are the
 // enterprise's own, the ceiling, the sub-agents) is judged as of now, and the stricter of that and what the run was created under holds. The tool
 // side is what the run recorded when it was created (Input.ExternalTools): the gateway's catalogue cannot be read again without the caller's
 // credential. The sensitivity compared is the one stored with the attachment, the higher of the descriptor's and the view ticket's claim.
 func (p FilePolicy) ScreenImages(ctx context.Context, tenant string, doc *agent.Document, in run.Input) map[string]bool {
-	out := make(map[string]bool, len(in.Attachments))
+	out := make(map[string]bool, len(in.Attachments)+len(in.EarlierImages))
 	now := p.outward(ctx, tenant, doc, nil)
 	screened := now.Trigger != "" || in.ExternalTools || in.ContextTrigger != ""
 	ceiling := "internal"
@@ -247,9 +284,15 @@ func (p FilePolicy) ScreenImages(ctx context.Context, tenant string, doc *agent.
 			limit = recorded
 		}
 	}
-	for _, a := range in.Attachments {
+	judge := func(a run.Attachment) {
 		rank, ok := run.SensitivityRank(a.Sensitivity)
 		out[a.Ref] = !screened || (ok && rank <= limit)
+	}
+	for _, a := range in.Attachments {
+		judge(a)
+	}
+	for _, e := range in.EarlierImages { // D339: the images of earlier runs that this one may show again, by the same rule
+		judge(e.Attachment)
 	}
 	return out
 }

@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -339,6 +340,7 @@ type turn struct {
 	mtRedacted     map[string]int                       // the calls whose text the release's redactions changed: by id, how many things (D241)
 	img            *imageRun                            // the images of this claim (D202)
 	resumed        bool                                 // the run had taken steps before this claim: image.shown says so
+	imageHints     []imageHint                          // where this step's messages have the lines that stand for the images of earlier messages (D342)
 	lastImages     *imageUsage                          // what the request that was answered carried of images, for the usage event
 }
 
@@ -1028,10 +1030,10 @@ func (t *turn) fileArguments(tc run.ToolCall) (json.RawMessage, bool, string, er
 	return out, delivers, "", err
 }
 
-// loadTickets loads the run's file tickets once, when the run has files to attach or deliver.
+// loadTickets loads the run's file tickets once, when the run has files to attach or deliver, or earlier images to show.
 func (t *turn) loadTickets() error {
 	in := t.rc.Run.Input
-	if t.tickets == nil && (len(in.Attachments) > 0 || in.Delivery) {
+	if t.tickets == nil && (len(in.Attachments) > 0 || len(in.EarlierImages) > 0 || in.Delivery) {
 		tk, err := t.h.Store.FileTickets(t.ctx, t.claim)
 		if err != nil {
 			return err
@@ -1222,7 +1224,7 @@ func (t *turn) redactTickets(s string) string {
 	if t.tickets == nil {
 		return s
 	}
-	for _, tk := range append(append(append([]string(nil), t.tickets.Read...), t.tickets.View...), t.tickets.Write) {
+	for _, tk := range slices.Concat(t.tickets.Read, t.tickets.View, t.tickets.Earlier, []string{t.tickets.Write}) {
 		if tk != "" {
 			s = strings.ReplaceAll(s, tk, "[file ticket]")
 		}
@@ -2441,16 +2443,15 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 				return nil, st, &guardBlock{rule: s.blocked, detail: "the output matched a blocked pattern while streaming"}
 			}
 			if err == nil {
-				if learn, probing := t.imgs().probe[candKey(ref)]; probing && len(ci.sent) == 0 {
+				if probe, probing := t.imgs().probe[candKey(ref)]; probing && len(ci.sent) == 0 {
 					delete(t.imgs().probe, candKey(ref))
-					if learn { // D215, D219: the same request without the images was answered: it was them (it counts for the process once two runs of the tenant say so)
+					if probe.learn { // D215, D219: the same request without the images was answered: it was them (it counts for the process once two runs of the tenant say so)
 						learnImageRefusal(t.claim.TenantID, candKey(ref), t.claim.RunID)
 					}
 					var evs []agui.Event
-					for _, it := range t.imgs().probeItems[candKey(ref)] {
-						evs = append(evs, agui.Custom(agui.CustomImageRefused, map[string]any{"ref": it.img.Ref, "reason": "provider", "provider": ref.Provider, "model": ref.Model}))
+					for _, it := range probe.items {
+						evs = append(evs, agui.Custom(agui.CustomImageRefused, map[string]any{"ref": it.img.Ref, "reason": agui.ImageRefusedByProvider, "provider": ref.Provider, "model": ref.Model, "code": probe.code}))
 					}
-					delete(t.imgs().probeItems, candKey(ref))
 					if len(evs) > 0 {
 						if aerr := h.Store.AppendEvents(t.ctx, t.claim, evs); aerr != nil {
 							return nil, st, aerr
@@ -2533,7 +2534,6 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 				// D215: the image-free retry failed as well: the images were not what was refused. They go back to being sent in this claim, and the
 				// error is the D56/D183 machinery's, as before
 				delete(t.imgs().probe, candKey(ref))
-				delete(t.imgs().probeItems, candKey(ref))
 				t.imgs().off[candKey(ref)] = false
 			}
 			if len(ci.sent) > 0 && !cut && !s.streamed() && !t.imgs().answered[candKey(ref)] && (imageFault(me) || (me.Code == "status" && (me.Status == 500 || me.Status == 501) && (!me.Retryable || attempt >= policy.Attempts))) {
@@ -2545,11 +2545,12 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 				// the size of the text (context length) or about an outage (5xx).
 				k := candKey(ref)
 				t.imgs().off[k] = true
-				t.imgs().probe[k] = me.Code == "status" && (me.Status == http.StatusBadRequest || me.Status == http.StatusRequestEntityTooLarge)
+				// ... nor from a request that shows an image of an earlier run again (D340): the same bad picture would come back in the next run, and one
+				// member's conversation would turn vision off for the whole tenant.
+				t.imgs().probe[k] = imageProbe{items: ci.sent, code: st.ErrorCode, learn: slices.Contains(agui.ImageRefusalCodes, st.ErrorCode) && !carriesEarlier(ci.sent)} // (said refused once the retry shows that they were, D223)
 				if me.Detail != "" {
 					h.Log.Warn("model call failed", "run", t.claim.RunID, "step", step, "attempt", attempt, "provider", ref.Provider, "model", ref.Model, "code", st.ErrorCode, "detail_bytes", len(me.Detail))
 				}
-				t.imgs().probeItems[k] = ci.sent // (said refused once the retry shows that they were, D223)
 				evs := []agui.Event{agui.Custom(agui.CustomModelError, map[string]any{"step": step, "provider": ref.Provider, "model": ref.Model, "attempt": attempt, "code": st.ErrorCode, "outcome": "retry_images_off"})}
 				if aerr := h.Store.AppendEvents(t.ctx, t.claim, evs); aerr != nil {
 					return nil, st, aerr
@@ -3098,6 +3099,7 @@ func (t *turn) guardedMessages() ([]agui.Message, error) {
 	in := t.def.Guards.Input
 	var msgs []agui.Message
 	var events []agui.Event
+	t.imageHints = nil
 	// D44: tool results of a run that may call a tool sending content outside the enterprise are always wrapped as
 	// untrusted. A release is immutable while the HOST's configuration is not, so the release's "off" is overridden here
 	// and not refused when the release is published.
@@ -3218,7 +3220,8 @@ func (t *turn) guardedMessages() ([]agui.Message, error) {
 			m.Content += "\n\n" + m.Host.Advice
 		}
 		msgs = append(msgs, m)
-		if ph, ok := imagePlaceholder(m); ok && m.Host.Run != t.rc.Run.ID { // D202: an earlier run's images are a few words in place of the pictures
+		if ph, ok := imagePlaceholder(m, nil); ok && m.Host.Run != t.rc.Run.ID { // D202: an earlier run's images are a few words in place of the pictures (D342: for a candidate that is shown one again, not of that one)
+			t.imageHints = append(t.imageHints, imageHint{at: len(msgs), message: m})
 			msgs = append(msgs, ph)
 		}
 	}

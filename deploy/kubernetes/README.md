@@ -21,5 +21,6 @@ mid-run loses its lease after `IDP_HOST_LEASE` and another one continues the run
 
 The Deployment here runs API and workers together (`serve`). To scale them separately, add a second
 Deployment with `command: ["/usr/local/bin/idp-host", "worker"]` (no Service, no API port, same
-Secrets and ConfigMaps) and set `IDP_HOST_WORKERS: "0"` on the API Deployment - the compose topology
+Secrets and ConfigMaps, and `GOMEMLIMIT` below its memory limit as here: with images on, the HOST refuses to start when
+its workers do not fit half of it, ADR-0001 D344) and set `IDP_HOST_WORKERS: "0"` on the API Deployment - the compose topology
 in `deploy/compose.yaml` runs exactly that split.

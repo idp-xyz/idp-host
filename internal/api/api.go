@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -717,6 +718,10 @@ func (a *API) createRun(r *http.Request, p authorization.Principal, ref, key str
 	if err != nil {
 		return nil, false, transport.Fail(http.StatusUnprocessableEntity, "INVALID", err.Error())
 	}
+	earlierLevels, err := opts.PeekEarlierImages(p.Tenant, in.RunID) // D339: the same for the images of earlier runs
+	if err != nil {
+		return nil, false, transport.Fail(http.StatusUnprocessableEntity, "INVALID", err.Error())
+	}
 	// An idempotent replay is answered, and a request the thread would refuse is refused, before anything is exchanged, listed,
 	// rewritten or retrieved (D69): the digest is of the request as the caller sent it, which the gateway's catalogue and the CMI do not
 	// change.
@@ -794,10 +799,10 @@ func (a *API) createRun(r *http.Request, p authorization.Principal, ref, key str
 	// entries; the ceiling is recorded in the run's input so that a refresh applies the rule the run was created under.
 	trigger := outw.Trigger
 	tickets := opts.Tickets()
-	if tickets != nil {
+	if tickets != nil || len(opts.EarlierImages) > 0 {
 		// D37: a member's files go to the sandbox through tool calls the HOST executes, with tickets it keeps sealed
 		if opts.ToolExecution != "" {
-			return nil, false, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "file attachments and delivery need tools executed by the HOST (toolExecution server)")
+			return nil, false, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "file attachments, earlier images and delivery need tools executed by the HOST (toolExecution server)")
 		}
 		if a.Store.Box == nil {
 			return nil, false, transport.Fail(http.StatusConflict, "CONFLICT", "this host keeps no file tickets (IDP_HOST_CREDENTIAL_KEY is not set)")
@@ -834,10 +839,24 @@ func (a *API) createRun(r *http.Request, p authorization.Principal, ref, key str
 	}
 	// an idempotent replay returns the stored run before anything is paid for: no rewrite, no retrieval, no exchange (D66)
 	if replay, err := a.Store.FindReplay(r.Context(), p.Tenant, postgres.CreateRunInput{ThreadID: in.ThreadID, AgentRef: ag.ID, Owner: p.Subject, IdempotencyKey: key, Messages: in.Messages,
-		Input: input, ReleaseID: releaseID, ExecutionRef: opts.ExecutionRef}); err != nil {
+		Input: input, ReleaseID: releaseID, ExecutionRef: opts.ExecutionRef, EarlierRefs: opts.EarlierRefs()}); err != nil {
 		return nil, false, err
 	} else if replay != nil {
 		return replay, true, nil
+	}
+	// D339: which of the earlier images the conversation really had, read here and not in the creation's transaction, which holds the tenant's turn
+	var past run.Past
+	if len(opts.EarlierImages) > 0 {
+		history, err := a.Store.ThreadImages(r.Context(), p.Tenant, p.Subject, in.ThreadID, opts.EarlierRefs())
+		if err != nil {
+			return nil, false, err
+		}
+		var attached []string // a file attached to this run is this run's, the withheld ones too: what was decided of it stands
+		for _, at := range slices.Concat(input.Attachments, withheld) {
+			attached = append(attached, at.Ref)
+		}
+		past = run.ResolvePast(history, opts.EarlierRefs(), attached)
+		tickets = files.sealEarlier(p.Tenant, outw, opts, earlierLevels, past.Images, tickets)
 	}
 	// the member's CMI credential: one exchange serves the first retrieval and, kept, the tools (D68); a failed exchange is the
 	// retrieval's reason to skip, and the run then has no credential
@@ -859,9 +878,14 @@ func (a *API) createRun(r *http.Request, p authorization.Principal, ref, key str
 		a.Log.Info("attachments withheld from a run that may send content outside the enterprise", "tenant", p.Tenant, "agent", ag.ID, "files", len(withheld), "ceiling", ceiling, "external", outw.Models, "trigger", trigger, "via", outw.Via)
 		extra = append(extra, withheldEvents(withheld, ceiling, outw)...)
 	}
+	if n := len(past.Ignored); n > 0 {
+		a.Log.Warn("earlier images offered that the conversation never had", "tenant", p.Tenant, "agent", ag.ID, "count", n)
+		extra = append(extra, agui.Custom(agui.CustomImageEarlierIgnored, map[string]any{"refs": past.Ignored, "count": n}))
+	}
 	out, replayed, err := a.Store.CreateRun(r.Context(), p.Tenant, postgres.CreateRunInput{ThreadID: in.ThreadID, RunID: in.RunID, AgentRef: ag.ID, Owner: p.Subject,
 		IdempotencyKey: key, Messages: in.Messages, Input: input, Credential: cred, FileTickets: tickets, TraceID: observability.TraceID(r.Context()), Traceparent: observability.Traceparent(r.Context()),
-		ReleaseID: releaseID, ExecutionRef: opts.ExecutionRef, ContextPackageID: packageID, Extra: extra, CMICredential: cmiCred, RewriteUsage: rewrote, RawHash: rawHash, CitationNext: input.CitationNext, CitationFirst: input.CitationFirst, Sources: input.CitedSources})
+		ReleaseID: releaseID, ExecutionRef: opts.ExecutionRef, ContextPackageID: packageID, Extra: extra, CMICredential: cmiCred, RewriteUsage: rewrote, RawHash: rawHash, CitationNext: input.CitationNext, CitationFirst: input.CitationFirst, Sources: input.CitedSources,
+		EarlierRefs: opts.EarlierRefs(), Past: past})
 	return out, replayed, err
 }
 
@@ -1196,9 +1220,13 @@ func newUUID() string { return postgres.NewUUID() }
 // catalogue and the CMI is not in it.
 func rawRequestHash(agentID, releaseID string, in agui.RunAgentInput, opts run.Options) (string, error) {
 	atts := opts.StoredAttachments() // without either ticket: they are signed afresh for each request (D37, D202)
-	return canonical.Digest(map[string]any{"agent": agentID, "release": releaseID, "messages": in.Messages, "tools": in.Tools, "context": in.Context,
+	src := map[string]any{"agent": agentID, "release": releaseID, "messages": in.Messages, "tools": in.Tools, "context": in.Context,
 		"props": run.WithoutFileOptions(in.ForwardedProps), "attachments": atts, "delivery": opts.Delivery != nil, "toolExecution": opts.ToolExecution,
-		"maxOutputTokens": opts.MaxOutputTokens, "executionRef": opts.ExecutionRef})
+		"maxOutputTokens": opts.MaxOutputTokens, "executionRef": opts.ExecutionRef}
+	if refs := opts.EarlierRefs(); len(refs) > 0 { // D339: the references only, and only when there are some: the digests of the requests without them are what they were
+		src["earlierImages"] = refs
+	}
+	return canonical.Digest(src)
 }
 
 // routePattern is the route template of a request for logs (H6: the raw path carries run and thread ids); a request no route matched has none.

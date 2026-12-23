@@ -22,6 +22,8 @@
 //	IDP_HOST_LISTEN              default 127.0.0.1:8450
 //	IDP_HOST_CONFIG              providers and gateways file (YAML; see internal/config)
 //	IDP_HOST_WORKERS             worker goroutines (default 2; 0 = API only)
+//	GOMEMLIMIT                   the Go runtime's memory limit, below the container's (768MiB of 1Gi in deploy/kubernetes). Where a model can see and images
+//	                             are fetched, the HOST refuses to start when what its workers may hold of images does not fit half of it (D344)
 //	IDP_HOST_INSTANCE            this replica's id (default: hostname); it names the worker's leases
 //	IDP_HOST_LEASE               claim lease (default 30s)
 //	IDP_HOST_MEMBER_ROLES        comma-separated roles of the people who use the HOST as themselves; only they get the knowledge tools (D68);
@@ -57,6 +59,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -513,6 +516,9 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 		}
 	}
 	filePolicy := api.FilePolicy{Local: localProviders, Ceiling: cfg.Files.Ceiling, ExternalTools: externalTools, Release: store.GetReleaseByDigest}
+	if err := checkImageMemory(cfg, workers, debug.SetMemoryLimit(-1)); err != nil { // D344 (a negative limit only asks what it is: GOMEMLIMIT)
+		return err
+	}
 	hostname, _ := os.Hostname()
 	var wg sync.WaitGroup
 	wctx, cancelWorkers := context.WithCancel(ctx)

@@ -20,10 +20,15 @@ const (
 	OptMaxOutputTokens = "idp.host/maxOutputTokens"
 	OptAttachments     = "idp.host/attachments"
 	OptDelivery        = "idp.host/delivery"
+	OptEarlierImages   = "idp.host/earlierImages"
 )
 
 // MaxAttachments bounds the files one run may be given.
 const MaxAttachments = 10
+
+// MaxEarlierImages bounds the images of earlier runs a caller may offer (contract 1.23.0, D339). The HOST shows fewer (harness.maxEarlierShown): the
+// others stand in for the ones it cannot show.
+const MaxEarlierImages = 4
 
 // Attachment is a member's file the caller hands to a run (platform ADR-0002 F2, F3; D37): what the model is told about
 // it, and the read ticket the HOST puts in place of attachment:N in a file-taking tool's arguments. The ticket is sealed
@@ -75,6 +80,15 @@ type Options struct {
 	MaxOutputTokens int          `json:"idp.host/maxOutputTokens,omitempty"` // caps the release's model output limit
 	Attachments     []Attachment `json:"idp.host/attachments,omitempty"`     // the member's files for this run (D37)
 	Delivery        *Delivery    `json:"idp.host/delivery,omitempty"`        // the run may deliver files to its owner (D37)
+	// EarlierImages are images of earlier runs of the conversation that this run may be shown again (contract 1.23.0, D339)
+	EarlierImages []EarlierImage `json:"idp.host/earlierImages,omitempty"`
+}
+
+// EarlierImage is an image of an earlier run of the conversation as the caller names it: the reference it had there, and a view ticket signed for
+// this run. What the file was (its name, its type, its digest, its level) the HOST takes from the run that had it, never from the caller (D339).
+type EarlierImage struct {
+	Ref        string `json:"ref"`
+	ViewTicket string `json:"viewTicket"`
 }
 
 var (
@@ -180,6 +194,20 @@ func ParseOptions(raw json.RawMessage) (Options, error) {
 				return o, fmt.Errorf("%s must be {ticket} with a signed ticket", key)
 			}
 			o.Delivery = &d
+		case OptEarlierImages:
+			var list []json.RawMessage
+			if err := json.Unmarshal(value, &list); err != nil || len(list) == 0 || len(list) > MaxEarlierImages {
+				return o, fmt.Errorf("%s must be an array of 1-%d images", key, MaxEarlierImages)
+			}
+			seen := map[string]bool{}
+			for i, item := range list {
+				var e EarlierImage
+				if err := strict(item, &e); err != nil || !fileRef.MatchString(e.Ref) || !validTicket(e.ViewTicket) || seen[e.Ref] {
+					return o, fmt.Errorf("%s[%d] must be {ref, viewTicket} with a distinct ref and a signed ticket", key, i)
+				}
+				seen[e.Ref] = true
+				o.EarlierImages = append(o.EarlierImages, e)
+			}
 		default:
 			return o, fmt.Errorf("unknown option %s", key)
 		}
@@ -194,13 +222,16 @@ func WithoutFileOptions(raw json.RawMessage) json.RawMessage {
 	if json.Unmarshal(raw, &props) != nil {
 		return raw
 	}
-	if _, a := props[OptAttachments]; !a {
-		if _, d := props[OptDelivery]; !d {
-			return raw
+	found := false
+	for _, key := range []string{OptAttachments, OptDelivery, OptEarlierImages} {
+		if _, ok := props[key]; ok {
+			found = true
+			delete(props, key)
 		}
 	}
-	delete(props, OptAttachments)
-	delete(props, OptDelivery)
+	if !found {
+		return raw
+	}
 	out, _ := json.Marshal(props)
 	return out
 }
@@ -212,6 +243,17 @@ type FileTickets struct {
 	// View[i] is the view ticket of attachment:i+1 ("" when it has none); absent when no attachment has one (D202). Only the HOST itself reads
 	// it, to fetch an image: it is never put in a tool's arguments (fileArguments substitutes Read only).
 	View []string `json:"view,omitempty"`
+	// Earlier[i] is the view ticket of earlier:i+1, an image of an earlier run of the conversation ("" when it is not to be fetched); absent when the
+	// run has none (D339). Like View it is only for the HOST's own fetch.
+	Earlier []string `json:"earlier,omitempty"`
+}
+
+// EarlierTicket returns the view ticket of earlier:n (1-based), "" when there is none.
+func (t *FileTickets) EarlierTicket(n int) string {
+	if t == nil || n < 1 || n > len(t.Earlier) {
+		return ""
+	}
+	return t.Earlier[n-1]
 }
 
 // ViewTicket returns the view ticket of attachment:n (1-based), "" when there is none.
@@ -264,62 +306,97 @@ type ViewClaims struct {
 	Sensitivity string `json:"sensitivity"`
 }
 
-// errViewTicket is every refusal of a view ticket: it names the attachment and never echoes the ticket.
-func errViewTicket(i int, why string) error {
-	return fmt.Errorf("%s[%d].viewTicket %s", OptAttachments, i, why)
+// peekView checks one view ticket without verifying it (D202): kind view, the caller's tenant, this run, this very file, and a sensitivity that is a
+// level or absent. It returns the sensitivity the ticket claims, or why it is refused; neither ever contains the ticket.
+func peekView(ticket, ref, tenant, runID string) (level, why string) {
+	parts := strings.Split(ticket, ".")
+	if len(parts) != 3 || len(ticket) > 8192 {
+		return "", "is not a ticket"
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", "is not a ticket"
+	}
+	var c ViewClaims
+	if json.Unmarshal(raw, &c) != nil {
+		return "", "is not a ticket"
+	}
+	switch {
+	case c.Kind != "view":
+		return "", "is not a view ticket"
+	case tenant == "" || c.Tenant != tenant:
+		return "", "is not for this tenant"
+	case runID == "" || c.Run != runID:
+		return "", "is not for this run (the request needs the runId the ticket was signed for)"
+	case c.File == "" || c.File != ref:
+		return "", "is not for this file"
+	}
+	if c.Sensitivity != "" {
+		if _, ok := sensitivityRank[c.Sensitivity]; !ok {
+			return "", "claims a sensitivity that is not a level"
+		}
+	}
+	return c.Sensitivity, ""
 }
 
-// PeekViewTickets checks the view tickets of the options without verifying them (D202): kind view, the caller's tenant, this run, this very
-// file, and a sensitivity that is a level or absent. It returns the sensitivity each ticket claims ("" for an attachment without a view
-// ticket, or a ticket that claims none). The error never contains the ticket.
+// PeekViewTickets checks the view tickets of the options without verifying them (D202). It returns the sensitivity each ticket claims ("" for an
+// attachment without a view ticket, or a ticket that claims none). The error names the attachment and never contains the ticket.
 func (o Options) PeekViewTickets(tenant, runID string) ([]string, error) {
 	claimed := make([]string, len(o.Attachments))
 	for i, a := range o.Attachments {
 		if a.ViewTicket == "" {
 			continue
 		}
-		parts := strings.Split(a.ViewTicket, ".")
-		if len(parts) != 3 || len(a.ViewTicket) > 8192 {
-			return nil, errViewTicket(i, "is not a ticket")
+		level, why := peekView(a.ViewTicket, a.Ref, tenant, runID)
+		if why != "" {
+			return nil, fmt.Errorf("%s[%d].viewTicket %s", OptAttachments, i, why)
 		}
-		raw, err := base64.RawURLEncoding.DecodeString(parts[1])
-		if err != nil {
-			return nil, errViewTicket(i, "is not a ticket")
-		}
-		var c ViewClaims
-		if json.Unmarshal(raw, &c) != nil {
-			return nil, errViewTicket(i, "is not a ticket")
-		}
-		switch {
-		case c.Kind != "view":
-			return nil, errViewTicket(i, "is not a view ticket")
-		case tenant == "" || c.Tenant != tenant:
-			return nil, errViewTicket(i, "is not for this tenant")
-		case runID == "" || c.Run != runID:
-			return nil, errViewTicket(i, "is not for this run (the request needs the runId the ticket was signed for)")
-		case c.File == "" || c.File != a.Ref:
-			return nil, errViewTicket(i, "is not for this file")
-		}
-		if c.Sensitivity != "" {
-			if _, ok := sensitivityRank[c.Sensitivity]; !ok {
-				return nil, errViewTicket(i, "claims a sensitivity that is not a level")
-			}
-		}
-		claimed[i] = c.Sensitivity
+		claimed[i] = level
 	}
 	return claimed, nil
+}
+
+// PeekEarlierImages does the same for the tickets of the earlier images (D339).
+func (o Options) PeekEarlierImages(tenant, runID string) ([]string, error) {
+	claimed := make([]string, len(o.EarlierImages))
+	for i, e := range o.EarlierImages {
+		level, why := peekView(e.ViewTicket, e.Ref, tenant, runID)
+		if why != "" {
+			return nil, fmt.Errorf("%s[%d].viewTicket %s", OptEarlierImages, i, why)
+		}
+		claimed[i] = level
+	}
+	return claimed, nil
+}
+
+// EarlierRefs are the references of the earlier images as the caller sent them: what of them is in the request's digest (their tickets are signed
+// afresh for each request).
+func (o Options) EarlierRefs() []string {
+	var out []string
+	for _, e := range o.EarlierImages {
+		out = append(out, e.Ref)
+	}
+	return out
 }
 
 // RaiseSensitivity sets each attachment's sensitivity to the higher of its description's and the level its view ticket claims (D202): that is
 // the level that is screened and stored. A claim that is not higher changes nothing.
 func (o *Options) RaiseSensitivity(claimed []string) {
 	for i := range o.Attachments {
-		if i >= len(claimed) || claimed[i] == "" {
-			continue
-		}
-		have, _ := SensitivityRank(o.Attachments[i].Sensitivity)
-		if want, _ := SensitivityRank(claimed[i]); want > have {
-			o.Attachments[i].Sensitivity = claimed[i]
+		if i < len(claimed) {
+			o.Attachments[i].Sensitivity = HigherSensitivity(o.Attachments[i].Sensitivity, claimed[i])
 		}
 	}
+}
+
+// HigherSensitivity is level, or claimed where that is a higher one (an absent level is internal, and an absent claim says nothing).
+func HigherSensitivity(level, claimed string) string {
+	if claimed == "" {
+		return level
+	}
+	have, _ := SensitivityRank(level)
+	if want, _ := SensitivityRank(claimed); want > have {
+		return claimed
+	}
+	return level
 }

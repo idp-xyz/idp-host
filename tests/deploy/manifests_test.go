@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -266,5 +267,57 @@ func TestServicesAndPoliciesMatchWorkloads(t *testing.T) {
 		if !covered {
 			t.Errorf("%s has no NetworkPolicy", name(d))
 		}
+	}
+}
+
+// D344: the Go runtime's memory limit is written down, below the pod's limit with room for what the runtime does not count, and the workers of the
+// manifest fit it with the default image limits (cmd/idp-host checkImageMemory refuses to start otherwise). Every Deployment that runs the HOST has it.
+func TestTheGoRuntimeIsHeldBelowThePodsMemory(t *testing.T) {
+	m := loadAll(t)
+	bytes := func(s string) int64 {
+		for suffix, unit := range map[string]int64{"MiB": 1 << 20, "Mi": 1 << 20, "GiB": 1 << 30, "Gi": 1 << 30} {
+			if n, ok := strings.CutSuffix(s, suffix); ok {
+				if v, err := strconv.ParseInt(n, 10, 64); err == nil {
+					return v * unit
+				}
+			}
+		}
+		t.Fatalf("not a size this test reads: %q", s)
+		return 0
+	}
+	found := 0
+	for _, d := range m.byKind["Deployment"] {
+		for _, c := range list(podSpec(d), "containers") {
+			if str(c, "image") != "idp-host" {
+				continue
+			}
+			found++
+			gomem, workers := "", ""
+			for _, e := range list(c, "env") {
+				if str(e, "name") == "GOMEMLIMIT" {
+					gomem = str(e, "value")
+				}
+			}
+			for _, ef := range list(c, "envFrom") {
+				if v := str(m.configMaps[str(ef, "configMapRef", "name")], "data", "IDP_HOST_WORKERS"); v != "" {
+					workers = v
+				}
+			}
+			if gomem == "" {
+				t.Errorf("%s has no GOMEMLIMIT", name(d))
+				continue
+			}
+			limit, pod := bytes(gomem), bytes(str(c, "resources", "limits", "memory"))
+			if pod-limit < 256<<20 {
+				t.Errorf("%s: GOMEMLIMIT %s leaves less than 256 MiB of the pod's %s", name(d), gomem, str(c, "resources", "limits", "memory"))
+			}
+			n, err := strconv.ParseInt(workers, 10, 64)
+			if err != nil || n*39<<20+192<<20 > limit/2 {
+				t.Errorf("%s: the images of %s workers do not fit half of %s: it would not start with images on", name(d), workers, gomem)
+			}
+		}
+	}
+	if found == 0 {
+		t.Fatal("no Deployment of idp-host")
 	}
 }

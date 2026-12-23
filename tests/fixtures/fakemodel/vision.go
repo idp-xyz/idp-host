@@ -3,7 +3,8 @@ package fakemodel
 // The double's vision mode (idp-host D202, design 8.2 as amended by 14.5 and 15.10). The model named VisionModel can see; any other model that
 // is sent image parts answers 400 image_input_not_supported, as an API that takes text only does. A request with image parts is held to the
 // rules of what the HOST promises to send, and a request that breaks one answers 400 vision_assert:<rule> and counts in Strict400s (a path
-// requires it to be 0). The images are really decoded, so what the HOST made is what a model server's decoder would be given.
+// requires it to be 0). The images are really decoded, so what the HOST made is what a model server's decoder would be given. An image of an earlier
+// message is taken only when the HOST's note declares it as earlier:N, two at most (D339, D341); it is judged like the others and told apart in the reply.
 
 import (
 	"bytes"
@@ -69,7 +70,10 @@ func textOfParts(content json.RawMessage) string {
 }
 
 var dataURLRE = regexp.MustCompile(`data:(image/[A-Za-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)`)
-var noteNameRE = regexp.MustCompile(`(?m)^attachment:(\d+) "((?:[^"\\]|\\.)*)"`)
+var noteNameRE = regexp.MustCompile(`(?m)^(attachment|earlier):(\d+) "((?:[^"\\]|\\.)*)"`)
+
+// visionMaxEarlier is how many images of earlier messages a request may show again (idp-host D341).
+const visionMaxEarlier = 2
 
 func sha12(b []byte) string {
 	h := sha256.Sum256(b)
@@ -94,20 +98,41 @@ var imageSeq atomic.Int64
 // vision judges the images of a request. It returns the reply the double gives when the request is one with images that held, or the status and
 // body of the refusal.
 func (s *Server) vision(req *oaiRequest) (reply string, status int, body any) {
-	type imageAt struct{ msg, part int }
-	var found []imageAt
-	lastUser := -1
+	perMessage := map[int]int{} // message -> how many image parts it has
+	found, lastUser := 0, -1
 	for i, m := range req.Messages {
 		if m.Role == "user" {
 			lastUser = i
 		}
-		for j, p := range partsOf(m.Content) {
+		for _, p := range partsOf(m.Content) {
 			if p.Type == "image_url" {
-				found = append(found, imageAt{i, j})
+				perMessage[i]++
+				found++
 			}
 		}
 	}
-	if len(found) == 0 {
+	// the names the HOST's note gave the images, to know which fixture one is, and the images of earlier messages it says are shown again
+	names, earlier := map[int]string{}, []string{}
+	for _, m := range req.Messages {
+		if m.Role == "developer" || m.Role == "system" {
+			var c string
+			if json.Unmarshal(m.Content, &c) == nil {
+				for _, n := range noteNameRE.FindAllStringSubmatch(c, -1) {
+					idx, _ := strconv.Atoi(n[2])
+					var name string
+					if json.Unmarshal([]byte(`"`+n[3]+`"`), &name) != nil {
+						continue
+					}
+					if n[1] == "earlier" {
+						earlier = append(earlier, name)
+					} else {
+						names[idx] = name
+					}
+				}
+			}
+		}
+	}
+	if found == 0 && (len(earlier) == 0 || req.Model != VisionModel) {
 		return "", 0, nil
 	}
 	if req.Model != VisionModel {
@@ -120,65 +145,42 @@ func (s *Server) vision(req *oaiRequest) (reply string, status int, body any) {
 		fmt.Fprintf(LogOut, "strict-400 vision_assert:%s\n", rule)
 		return "", 400, map[string]any{"error": map[string]any{"message": "vision_assert:" + rule, "type": "invalid_request_error", "code": "vision_assert:" + rule}}
 	}
-	// the names the HOST's note gave the images, to know which fixture one is
-	names := map[int]string{}
-	for _, m := range req.Messages {
-		if m.Role == "developer" || m.Role == "system" {
-			var c string
-			if json.Unmarshal(m.Content, &c) == nil {
-				for _, n := range noteNameRE.FindAllStringSubmatch(c, -1) {
-					idx, _ := strconv.Atoi(n[1])
-					var name string
-					if json.Unmarshal([]byte(`"`+n[2]+`"`), &name) == nil {
-						names[idx] = name
-					}
-				}
-			}
-		}
-	}
-	// placement: only in the last user message, after its text
-	for _, at := range found {
-		if at.msg != lastUser {
+	// placement: in the last user message, and in the earlier ones only what the note declares as earlier:N; always after the text of the message
+	older := found - perMessage[lastUser]
+	for i := range perMessage {
+		if req.Messages[i].Role != "user" {
 			return fail("parts-placement")
 		}
-	}
-	seenText := false
-	for _, p := range partsOf(req.Messages[lastUser].Content) {
-		switch p.Type {
-		case "text":
-			if p.Text != "" {
-				seenText = true
-			}
-		case "image_url":
-			// an image part comes after the text part, when there is a text part at all
+		seenText, after := false, false
+		for _, p := range partsOf(req.Messages[i].Content) {
+			seenText = seenText || p.Type == "text" && p.Text != ""
 		}
-	}
-	if seenText {
-		after := false
-		for _, p := range partsOf(req.Messages[lastUser].Content) {
-			if p.Type == "text" && after {
+		for _, p := range partsOf(req.Messages[i].Content) {
+			if seenText && p.Type == "text" && after {
 				return fail("parts-placement") // text after an image
 			}
-			if p.Type == "image_url" {
-				after = true
-			}
+			after = after || p.Type == "image_url"
 		}
 	}
-	var seen []string
-	n := 0
-	for _, p := range partsOf(req.Messages[lastUser].Content) {
-		if p.Type != "image_url" || p.ImageURL == nil {
-			continue
+	switch {
+	case older > len(earlier) || older > visionMaxEarlier:
+		return fail("parts-placement")
+	case older < len(earlier):
+		return fail("earlier-missing") // the model was told of an image it was not given
+	}
+	// judge looks at one image as a model server's decoder would, and says what it is, or the rule it breaks
+	judge := func(p wirePart) (desc string, img image.Image, rule string) {
+		if p.ImageURL == nil {
+			return "", nil, "data-url"
 		}
-		n++
 		m := dataURLRE.FindStringSubmatch(p.ImageURL.URL)
 		if m == nil || m[0] != p.ImageURL.URL {
-			return fail("data-url")
+			return "", nil, "data-url"
 		}
 		mt := m[1]
 		data, err := base64.StdEncoding.DecodeString(m[2])
 		if err != nil || (mt != "image/png" && mt != "image/jpeg") {
-			return fail("data-url")
+			return "", nil, "data-url"
 		}
 		if dir := os.Getenv(ImageDirEnv); dir != "" {
 			_ = os.WriteFile(filepath.Join(dir, fmt.Sprintf("%04d-%s", imageSeq.Add(1), sha12(data))), data, 0o644)
@@ -186,27 +188,58 @@ func (s *Server) vision(req *oaiRequest) (reply string, status int, body any) {
 		isPNG := bytes.HasPrefix(data, []byte("\x89PNG\r\n\x1a\n"))
 		isJPEG := bytes.HasPrefix(data, []byte{0xff, 0xd8, 0xff})
 		if (mt == "image/png") != isPNG || (mt == "image/jpeg") != isJPEG {
-			return fail("magic")
+			return "", nil, "magic"
 		}
 		img, format, derr := image.Decode(bytes.NewReader(data))
 		if derr != nil || (format == "png") != isPNG {
-			return fail("decode")
+			return "", nil, "decode"
 		}
 		if isPNG {
-			if rule := checkPNG(data); rule != "" {
-				return fail(rule)
-			}
-		} else if rule := checkJPEG(data); rule != "" {
-			return fail(rule)
+			rule = checkPNG(data)
+		} else {
+			rule = checkJPEG(data)
 		}
 		b := img.Bounds()
-		if b.Dx()*b.Dy() > visionMaxPixels || len(data) > visionMaxBytes || b.Dx() == 0 || b.Dy() == 0 {
-			return fail("size")
+		if rule == "" && (b.Dx()*b.Dy() > visionMaxPixels || len(data) > visionMaxBytes || b.Dx() == 0 || b.Dy() == 0) {
+			rule = "size"
 		}
-		if strings.Contains(strings.ToLower(names[n]), "blocks") && !blocksOK(img) {
-			return fail("pattern")
+		return fmt.Sprintf("%s %dx%d sha256:%s meta:none", mt, b.Dx(), b.Dy(), sha12(data)), img, rule
+	}
+	named := func(name string) bool { return strings.Contains(strings.ToLower(name), "blocks") }
+	var seen, again []string
+	patterns := 0 // of the earlier images, which are the pattern: the note lists them newest first, the messages are oldest first, so they are counted
+	for i, m := range req.Messages {
+		if perMessage[i] == 0 {
+			continue
 		}
-		seen = append(seen, fmt.Sprintf("%s %dx%d sha256:%s meta:none", mt, b.Dx(), b.Dy(), sha12(data)))
+		for _, p := range partsOf(m.Content) {
+			if p.Type != "image_url" {
+				continue
+			}
+			desc, img, rule := judge(p)
+			if rule != "" {
+				return fail(rule)
+			}
+			if i != lastUser {
+				again = append(again, desc)
+				if blocksOK(img) {
+					patterns++
+				}
+				continue
+			}
+			seen = append(seen, desc)
+			if named(names[len(seen)]) && !blocksOK(img) {
+				return fail("pattern")
+			}
+		}
+	}
+	for _, name := range earlier {
+		if named(name) {
+			patterns--
+		}
+	}
+	if patterns < 0 {
+		return fail("pattern")
 	}
 	// a user message that asks for a flow ("edit ...", "call: ...") gets the scripted flow, the images having been judged all the same, so that a run
 	// with images can go on to use tools
@@ -219,7 +252,14 @@ func (s *Server) vision(req *oaiRequest) (reply string, status int, body any) {
 			return "", 0, nil
 		}
 	}
-	return fmt.Sprintf("seen %d: %s", len(seen), strings.Join(seen, "; ")), 0, nil
+	reply = fmt.Sprintf("seen %d", len(seen))
+	if len(seen) > 0 {
+		reply += ": " + strings.Join(seen, "; ")
+	}
+	if len(again) > 0 {
+		reply += fmt.Sprintf("; earlier %d: %s", len(again), strings.Join(again, "; "))
+	}
+	return reply, 0, nil
 }
 
 // checkPNG: 8-bit RGB without alpha or a palette, the chunks IHDR, IDAT and IEND only, nothing after IEND, every pixel opaque.

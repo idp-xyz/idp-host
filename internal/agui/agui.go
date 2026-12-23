@@ -103,6 +103,16 @@ func WithoutHost(msgs []Message) []Message {
 	return out
 }
 
+// ImageRefusedByProvider is the reason of an image.refused that says a model's server did not take a request with the image, and answered the same one
+// without it.
+const ImageRefusedByProvider = "provider"
+
+// ImageRefusalCodes are the codes of such a refusal that are about the images (D340): a 400 and a 413 (an adapter gives a refusal of an image that comes
+// inside the stream as a 400). A later run of the conversation reads them, and an image refused like that is not sent again. Any other code, a server
+// that was down (500, 501) or a request too long for the context, says nothing of the picture; nor does an event without a code, which was written when
+// a refusal counted for its own run only.
+var ImageRefusalCodes = []string{"status_400", "status_413"}
+
 // KindActivity is the Kind of the thread message of an activity.
 const KindActivity = "activity"
 
@@ -462,11 +472,14 @@ const (
 	// what may reach an external model and the release may use one (D43).
 	CustomAttachmentWithheld = "idp.host/attachment.withheld"
 	// CustomImageShown: an image was given to a model that can see it (D202): {ref, mediaType, origWidth, origHeight, width, height, bytes, removed[], resumed}.
-	// CustomImageRefused: an image was not shown: {ref, reason[, provider, model]}. CustomImageUnsupported: a candidate that cannot see was asked
-	// while the run has images: {step, provider, model, images}. None of them carries any content of an image.
-	CustomImageShown       = "idp.host/image.shown"
-	CustomImageRefused     = "idp.host/image.refused"
-	CustomImageUnsupported = "idp.host/image.unsupported"
+	// CustomImageRefused: an image was not shown: {ref, reason[, provider, model, code]}; code is how the provider refused (ImageRefusalCodes). CustomImageUnsupported: a candidate that cannot see was asked
+	// while the run has images: {step, provider, model, images}. None of them carries any content of an image. ref is attachment:N, or earlier:N for
+	// an image of an earlier run of the conversation that is shown again (D339). CustomImageEarlierIgnored: images the caller offered as earlier ones
+	// that no earlier run of the conversation had: {refs, count}, the references as the caller sent them.
+	CustomImageShown          = "idp.host/image.shown"
+	CustomImageRefused        = "idp.host/image.refused"
+	CustomImageUnsupported    = "idp.host/image.unsupported"
+	CustomImageEarlierIgnored = "idp.host/image.earlier_ignored"
 	// CustomAttachmentsUnopenable: at least one attachment has no tool that can open it and is not shown to the primary model as an image (D226):
 	// {refs: [attachment:N, ...], count}. Once per run. It carries no name and no content.
 	CustomAttachmentsUnopenable = "idp.host/attachments.unopenable"

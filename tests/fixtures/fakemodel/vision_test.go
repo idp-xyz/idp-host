@@ -323,3 +323,71 @@ func TestTheFlowsLookPastTheHostsTrailingNotes(t *testing.T) {
 		t.Fatalf("%d %s", resp.StatusCode, out)
 	}
 }
+
+// The images of earlier messages (idp-host D339): only those the HOST's note declares as earlier:N, at most two, each after the text of the user's
+// message it came with; every image is judged, and what was seen of them is said apart.
+func TestTheDoubleTakesAnEarlierImageOnlyWhenTheNoteDeclaresIt(t *testing.T) {
+	good, other := pngOf(t, blocks(16, 16, nil)), pngOf(t, blocks(32, 16, nil))
+	old := func(parts ...part) map[string]any { return vuser(append([]part{text("a")}, parts...)...) }
+	said := map[string]any{"role": "assistant", "content": "ok"}
+	declares := func(names ...string) map[string]any {
+		var b strings.Builder
+		b.WriteString("These images came with earlier messages of this conversation.\n")
+		for i, n := range names {
+			b.WriteString("earlier:" + itoa(i+1) + ` "` + n + `" (image/png, original 16x16, sent 16x16)` + "\n")
+		}
+		return map[string]any{"role": "system", "content": b.String()}
+	}
+	one, two := img(dataURL("image/png", good)), img(dataURL("image/png", other))
+	wrong := img(dataURL("image/png", pngOf(t, blocks(16, 16, func(m *image.RGBA) { m.Pix = bytes.Repeat([]byte{128, 128, 128, 255}, 256) }))))
+	for name, c := range map[string]struct {
+		rule string
+		msgs []map[string]any
+	}{
+		"one declared":                         {"", []map[string]any{old(one), said, vuser(text("b")), declares("a.png")}},
+		"two declared, in two messages":        {"", []map[string]any{old(one), said, old(two), said, vuser(text("b")), declares("b.png", "a.png")}},
+		"two declared, in one message":         {"", []map[string]any{old(one, two), said, vuser(text("b")), declares("a.png", "b.png")}},
+		"an earlier one beside a new one":      {"", []map[string]any{old(one), said, vuser(text("b"), two), note("n.png"), declares("a.png")}},
+		"not declared":                         {"parts-placement", []map[string]any{old(one), said, vuser(text("b")), note("a.png")}},
+		"one more than declared":               {"parts-placement", []map[string]any{old(one, two), said, vuser(text("b")), declares("a.png")}},
+		"three declared":                       {"parts-placement", []map[string]any{old(one, two, one), said, vuser(text("b")), declares("a.png", "b.png", "c.png")}},
+		"declared and not there":               {"earlier-missing", []map[string]any{old(one), said, vuser(text("b")), declares("a.png", "b.png")}},
+		"declared and none there at all":       {"earlier-missing", []map[string]any{old(), said, vuser(text("b")), declares("a.png")}},
+		"before the text of its message":       {"parts-placement", []map[string]any{vuser(one, text("a")), said, vuser(text("b")), declares("a.png")}},
+		"in an assistant's message":            {"parts-placement", []map[string]any{old(), {"role": "assistant", "content": []part{text("x"), one}}, vuser(text("b")), declares("a.png")}},
+		"with metadata":                        {"metadata", []map[string]any{old(img(dataURL("image/png", pngChunk(t, good, "tEXt", []byte("Author\x00me"))))), said, vuser(text("b")), declares("a.png")}},
+		"blocks as they should be":             {"", []map[string]any{old(one), said, vuser(text("b")), declares("blocks.png")}},
+		"blocks that are not":                  {"pattern", []map[string]any{old(wrong), said, vuser(text("b")), declares("blocks.png")}},
+		"declared by the member, not the HOST": {"parts-placement", []map[string]any{old(one), said, vuser(text("earlier:1 \"a.png\""))}},
+	} {
+		s := New()
+		code, body := vpost(t, s, "vision-double", c.msgs...)
+		if c.rule == "" && (code != 200 || s.Strict400s() != 0) || c.rule != "" && (code != 400 || !strings.Contains(body, "vision_assert:"+c.rule) || s.Strict400s() != 1) {
+			t.Errorf("%s: %d %s (want %q)", name, code, body, c.rule)
+		}
+	}
+	reply := func(msgs ...map[string]any) string {
+		_, body := vpost(t, New(), "vision-double", msgs...)
+		var r struct {
+			Choices []struct {
+				Message struct{ Content string } `json:"message"`
+			} `json:"choices"`
+		}
+		_ = json.Unmarshal([]byte(body), &r)
+		if len(r.Choices) != 1 {
+			return body
+		}
+		return r.Choices[0].Message.Content
+	}
+	if got, want := reply(old(one), said, vuser(text("b")), declares("a.png")), "seen 0; earlier 1: image/png 16x16 sha256:"+sha12(good)+" meta:none"; got != want {
+		t.Errorf("%q\nwant %q", got, want)
+	}
+	if got, want := reply(old(one), said, vuser(text("b"), two), note("n.png"), declares("a.png")), "seen 1: image/png 32x16 sha256:"+sha12(other)+" meta:none; earlier 1: image/png 16x16 sha256:"+sha12(good)+" meta:none"; got != want {
+		t.Errorf("%q\nwant %q", got, want)
+	}
+	// a request without images whose only mention is the line about an image that is not shown is no business of these rules
+	placeholder := map[string]any{"role": "system", "content": "[The user attached the image \"a.png\" (image/png) to the message above. It was shown to the model only in an earlier run; you cannot see it now.]"}
+	if code, body := vpost(t, New(), "vision-double", old(), placeholder, said, vuser(text("b"))); code != 200 || strings.Contains(body, "seen") {
+		t.Errorf("%d %s", code, body)
+	}
+}

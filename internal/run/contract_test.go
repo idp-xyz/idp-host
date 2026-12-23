@@ -35,7 +35,7 @@ var update = flag.Bool("update", false, "regenerate api/contracts/examples.json 
 
 const (
 	contractDir = "../../api/contracts"
-	contractID  = "urn:idp:telos:host:1.22.0"
+	contractID  = "urn:idp:telos:host:1.23.0"
 )
 
 type noLoader struct{}
@@ -222,6 +222,9 @@ func exampleOptions(digest string) []run.Options {
 		// 1.17.0: an image with the view ticket the HOST uses to show it to a model that can see (D202)
 		{Attachments: []run.Attachment{{Ref: "e17b3c58-2a40-4d9f-b6c1-7a05d8f2c394", Name: "现场照片.png", MediaType: "image/png", Size: 214011, SHA256: strings.Repeat("5e", 32),
 			Ticket: exampleTicket, ViewTicket: exampleTicket}}},
+		// 1.23.0: a follow-up without a file of its own; two images of earlier runs may be shown to the model again (D339)
+		{Delivery: &run.Delivery{Ticket: exampleTicket}, EarlierImages: []run.EarlierImage{{Ref: "e17b3c58-2a40-4d9f-b6c1-7a05d8f2c394", ViewTicket: exampleTicket},
+			{Ref: "5c0f7a91-6b3d-4e28-8f14-d92b06ce7a55", ViewTicket: exampleTicket}}},
 	}
 }
 
@@ -321,7 +324,7 @@ func buildExamples(t *testing.T) []byte {
 	add("StagedDelivery", run.StagedDelivery{Size: 48213, Verdict: "active_content", Detail: "docx.field.DDEAUTO", Name: "季度报告.docx", SHA256: strings.Repeat("3b", 32), MediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"})
 	add("StagedDelivery", run.StagedDelivery{Stage: strings.Repeat("e5", 16), Size: 48213, Verdict: "unreadable", Detail: "zip.overlap", Name: "report.docx", SHA256: strings.Repeat("7a", 32), MediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"})
 	b, err := json.MarshalIndent(examplesFile{
-		Description: "idp.telos.host 1.22.0 的示例：每一个都是 idp-host 实际产出或原样接受的文档（AgentRelease 经 agent.Seal 密封，AgentRun 是 API 返回的运行记录，RunOptions 经 run.ParseOptions 解析后原样往返）。",
+		Description: "idp.telos.host 1.23.0 的示例：每一个都是 idp-host 实际产出或原样接受的文档（AgentRelease 经 agent.Seal 密封，AgentRun 是 API 返回的运行记录，RunOptions 经 run.ParseOptions 解析后原样往返）。",
 		GeneratedBy: "go test ./internal/run -run TestContract -update",
 		Examples:    out,
 	}, "", "  ")
@@ -437,7 +440,7 @@ func TestContractFieldsMatchGo(t *testing.T) {
 		"RunOptions": run.Options{}, "SubagentRef": agent.SubagentRef{}, "EmbeddedSubagent": agent.EmbeddedSubagent{}, "SkillMerge": agent.SkillMerge{}, "Resource": agent.Resource{},
 		"Guards": agent.Guards{}, "InputGuard": agent.InputGuard{}, "OutputGuard": agent.OutputGuard{}, "Evaluation": agent.Evaluation{}, "EvalCase": agent.EvalCase{}, "Expectation": agent.Expectation{},
 		"Routing": agent.Routing{}, "Output": agent.Output{}, "Candidate": agent.Candidate{}, "A2ARef": agent.A2ARef{}, "ContextPolicy": agent.ContextPolicy{},
-		"FileAttachment": run.Attachment{}, "FileDelivery": run.Delivery{}, "RunSource": run.WebSource{}, "KnowledgeSource": run.KnowledgeSource{}, "SourceLocator": run.Locator{}, "Erasure": postgres.Erasure{}, "ErasureDomain": postgres.Domain{}, "StagedDelivery": run.StagedDelivery{},
+		"FileAttachment": run.Attachment{}, "FileDelivery": run.Delivery{}, "EarlierImage": run.EarlierImage{}, "RunSource": run.WebSource{}, "KnowledgeSource": run.KnowledgeSource{}, "SourceLocator": run.Locator{}, "Erasure": postgres.Erasure{}, "ErasureDomain": postgres.Domain{}, "StagedDelivery": run.StagedDelivery{},
 		"Surface": agent.Surface{}, "SurfaceSource": agent.SurfaceSource{},
 		"SurfaceBound": run.SurfaceBound{}, "SurfaceBoundSource": run.SurfaceBoundSource{}, "SurfaceInput": run.SurfaceInput{}, "SurfaceRefreshRequest": run.SurfaceRefreshRequest{}, "SurfaceView": run.SurfaceView{}}
 	for def, zero := range closed {

@@ -30,6 +30,8 @@ type CreateRunInput struct {
 	Input          run.Input
 	Credential     *credential.Token // delegated gateway token, sealed before storage
 	FileTickets    *run.FileTickets  // the member's file tickets (D37), sealed before storage
+	EarlierRefs    []string          // the earlier images the caller offered, by reference (D339): part of the request, so of its digest
+	Past           run.Past          // what the conversation's runs say of them: stored with the run, never part of the request's digest
 	RawHash        string            // digest of the request as sent (see FindReplayRaw); stored for the early replay check
 	RewriteUsage   *RewriteUsage     // the model call that rewrote the question (D66), counted as the run's step 0
 	CMICredential  *credential.Token // the member's CMI credential for the knowledge tools (D68), sealed before storage
@@ -332,6 +334,7 @@ func (s *Store) CreateRun(ctx context.Context, tenant string, in CreateRunInput)
 			}
 			input := in.Input // (a copy: the idempotency hash above was taken of the request without the image message)
 			_, fresh = attachImages(runID, &input, fresh)
+			input.EarlierImages, input.EarlierPlaces = in.Past.Images, in.Past.Places
 			inputRaw, _ := json.Marshal(input)
 			dbNow, err := s.clock(ctx, tx) // D267: the deadline is the database's clock plus the limit: it is what the sweeper judges by
 			if err != nil {

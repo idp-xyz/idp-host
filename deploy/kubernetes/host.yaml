@@ -125,6 +125,11 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            # memory (ADR-0001 D344): the pod is 1Gi and the Go runtime is held to 768MiB, so that it collects before the kernel kills the pod; the 256MiB
+            # between them are what the runtime does not count. With images on, the HOST refuses to start when what its workers may hold of them (39 MiB
+            # each by default, and 192 MiB for the one decode at a time) is more than half of this: raise both limits together with IDP_HOST_WORKERS
+            - name: GOMEMLIMIT
+              value: "768MiB"
           volumeMounts:
             - name: config
               mountPath: /etc/idp/config

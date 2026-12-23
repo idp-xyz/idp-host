@@ -2738,10 +2738,10 @@ Workspace 的文档页要打开被引用的位置，得把它与 idp-cmi 的 out
 - **C 解码器的剩余风险。** 模型服务器（llama.cpp 的 mtmd，多半是 stb_image）的解码器只会收到 Go 编码器产出的标准 baseline JPEG 或 8 位 RGB PNG，攻击面缩到最小，但它仍然是用 C 写的；它所在的机器是共享的。
 - **注入的剩余风险。** 图里的字是内容，输入护栏扫不了图；真正的控制仍是 D44 的 `confirmTools`，说明把图写成材料，图不进 system。
 - **PNG 的 `eXIf` 方向不读**（JPEG 的 EXIF 方向读，只读 IFD0 的 0x0112，至多 64 项，不跟 IFD 链，解析失败当没有）。
-- **追问的轮次看不到图**，只读占位。以后的做法：Workspace 在后续运行里为线程里已有的图重新签发查看票据，HOST 仍然不存图。本批不做。
+- **追问的轮次看不到图**，只读占位。以后的做法：Workspace 在后续运行里为线程里已有的图重新签发查看票据，HOST 仍然不存图。~~本批不做。~~ **已做（2026-12-23，第 27 批，D339–D342，契约 1.23.0）**，做法就是这样；D208 的占位从此按候选、按每张图决定要不要说。
 - **不续签票据。** 看图的票据过期、次数用完、运行已被 Workspace 结束、Workspace 连不上，这张图是 `unavailable`，模型读到"续跑后无法再显示，之前看过的话就按你当时说的"。RUNBOOK 要写：`IDP_WORKSPACE_FILE_TICKET_MIN`（或 `IDP_WORKSPACE_FILE_VIEW_TTL_MIN`）不短于看图 agent 的 `runTimeoutSeconds`。
 - **imagein 的已知缺口：** 25 MP 的 16 位 PNG 与约 12 MP 以上的渐进式 4:4:4 JPEG 在缺省的 192 MiB 下被拒（`memory`）；一次扫描只受 `MaxBytes` 的界。
-- 每个 worker 的图片字节上限不做（并发调高时再加，超出的以 `busy` 不显示）；WebP 与工具结果里的图（截图、图表）留到下一步。
+- 每个 worker 的图片字节上限不做（并发调高时再加，超出的以 `busy` 不显示；**2026-12-23：不做预算，换成 D343 的释放与 D344 的启动检查**）；WebP 与工具结果里的图（截图、图表）留到下一步。
 - 没有在运行里的真实模型上量过 `imagePixelsPerToken`、没加载 mmproj 时服务器的实际返回；契约 1.17.0 在 idp-contracts 里的副本、`deploy/compose`、PATH V1 与 RUNBOOK 不在本批的 idp-host 部分里。
 
 **部署顺序。** 先 HOST（契约 1.17.0），再在 Workspace 打开 `IDP_WORKSPACE_FILE_VIEW=on`；回滚 HOST 之前先关掉开关（只认 1.16.0 的 HOST 对未知字段 `viewTicket` 是 422）。
@@ -3434,3 +3434,50 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 | D337 | **请求体读到底之后才开始做事。** D330 说客户端走了创建就停，有一个漏洞：`decode` 只解到 JSON 文档结束为止，而 Go 的 `net/http` 要等请求体读到 EOF 才开始看着连接。分块发送（`Transfer-Encoding: chunked`）的请求，文档已经完整、最后那个空块晚到一个包时，HOST 已经往下走了，EOF 却没有人读，之后客户端断开就没有人知道：请求的上下文不取消，改写、解析照做，运行照建。机器忙时 `TestACreationWhoseClientLeavesMakesNoRun` 大约六次里碰上一次，还会因为模型替身没人放行而挂到十分钟的总时限。**改法**：解完文档再把请求体读到底（`readDocument`），`decode` 的 15 条路由（含创建运行与 `/ag-ui`）和 A2A 自己的那一处共用。读到底就触发 `net/http` 看着连接，断开随之取消上下文，D330 才成立；最后的块一直不来而客户端走了的，读就出错，什么都还没有开始。文档后面的内容照旧不看（以前就是不看，不是拒绝）。**两处小变化**：4 MiB 的上限现在管整个请求体，文档之后还有超过上限的内容的，以前收，现在 400；一直不结束请求体的客户端，以前立刻得到处理，现在等到它结束，最多等到服务的读超时（30 秒）。**看过的别处**：界面刷新用 `transport.ReadBounded`，本来就读到底；HOST 没有上传的路由。不读请求体的路由（批准、评测、取消等）如果客户端硬要带一个请求体，断开同样看不见；它们不读是因为不需要，没有改。 | 第 26 批验收时撞见；D330 |
 
 **移除行（跑过）：** 拿掉"读到底"→ TestAClientThatLeavesIsNoticedAlthoughTheLastChunkCameLate、TestWhatABodyMayBe、TestACreationWhoseBodyEndsLateLeavesNothingWhenItsClientLeaves（创建、`/ag-ui`、A2A 各两种）每次都红；TestACreationWhoseClientLeavesMakesNoRun 20 次里红 5 次，每次 4 到 6 秒，不再挂住：它等的每一处都有时限，每条出路都先放行再关服务。
+
+## 看图的后续（第 27 批；D338–D344；设计在平台仓库 `docs/adr/vision-followups-design.md` 第三版，第 7 节优先于第 2 节；契约 1.22.0 → 1.23.0 只增不改，没有迁移）
+
+| 条目 | 决定 | 来源 |
+| --- | --- | --- |
+| D338 | **量图片真实 token 数的入口**：`tests/live` 的 `TestLiveImageTokens`，有自己的开关 `IDP_LIVE_IMAGE_KIND`（`openai` 或 `openai-responses`），不设就跳过，CI 不跑；现有 live 测试的 `IDP_LIVE_MODEL` 可能是个看不了图的模型。六个尺寸（256、512、768、1024、1400 的方图，600×2400 的长图）都先过 `imagein.Prepare`，所以量的就是运行会发的；同一个请求带图、不带图各一次，按供应商报的 prompt token 之差，与 D205 的估计并排打印，再给出能让公式对上的 `imagePixelsPerToken`。256 的那一行落在估计的最小值上，标明，不给换算。算术用假的供应商测，一直跑。 | 设计 §1 |
+| D339 | **后续轮次再给模型看以前的图：`idp.host/earlierImages`。** 每项只有引用和一张为**这一次**运行新签的查看票据，至多 4 项。那张图是什么（名称、类型、大小、SHA-256、敏感级别）只取自当时那次运行的 `runs.input`，请求里多写一个字段就是 422。`Store.ThreadImages` 在"查重放"与"创建运行"之间做一次**只读**的查询（不进创建的事务：那里拿着整个租户的锁，D321）：这个会话、这个属主、输入里有图的运行，从新到旧；子运行与评测运行各有自己的会话，被擦除的运行没有输入，自然都不在里面。`run.ResolvePast` 决定取哪些：最新的运行在前，一次运行之内按附件的顺序；同一个文件给过几次的，算最新那条有消息可挂的；这次又附上的（被扣下的也算）归这次，不算以前的；会话里没有给过的忽略，记 `idp.host/image.earlier_ignored {refs, count}`，请求不失败。结果放在请求的输入之外传给 `CreateRun`，存进入库的那份拷贝（`Input.EarlierImages`，`earlier:N` 是第 N 个；`Input.EarlierPlaces` 是"以前哪条消息的第几张图是哪个文件"），不进重放的摘要；摘要里只在非空时加调用方给的引用，所以老的摘要不变。**票据**与 D202 的一样：只 Peek（kind、租户、这次运行、这个文件），封存在 `FileTickets.Earlier`，从 `forwardedProps` 剥掉，日志与给模型的错误里打码，运行结束就清。敏感级别取当时记录的与新票据声明的较高者，创建时在上限之上的连票据都不封存，取图之前 `ScreenImages` 再按现在的配置判一次（它现在认识以前的引用）。取来的字节要与当时的 SHA-256 一致。`earlier:N` 不是文件引用：文件工具的参数照旧只认 `attachment:N`。需要 `toolExecution: server`（422）与凭据密钥（409）。 | 设计 §2、§7-1、§7-3 |
+| D340 | **一张坏图不能关掉整个租户的看图。** D219 的规则是同一租户两个不同的运行带图被拒、去掉图后成功，就把这个候选当作看不了图 10 分钟；旧图每一轮都重发，第二次会自己发生。两道防线：(1) 带着以前的图的请求被拒，照旧去掉图再问一次、照旧记 `image.refused {provider}`，但**不参与学习**；(2) 被提供方**因为图本身**拒绝过的图**不再发送**：带图的请求答 400 或 413（流里报的图片错误由适配器变成 400），而同一步去掉图的那一次成功了。事件 `image.refused`（原因 `provider`）从此带 `code`（`status_400`、`status_413`、`status_500`、`status_501`、`context_length`，与 `model.error` 的写法相同），`ThreadImages` 从最早给过这张图的那次运行起，只读 `code` 在 `agui.ImageRefusalCodes`（前两个）里的，按那次运行的输入把 `attachment:N` 或 `earlier:N` 对回文件。**别的不算**：500、501（D209 的安全网也会去掉图再问一次，也写这个事件，但那是服务出了毛病）、`context_length`（带上图太长不等于图坏，放不放得下由每次运行的窗口规则决定）；503、429、超时、取消根本不进安全网，本来就不写事件。**没有 `code` 的旧事件不算**：写它们的时候，一次拒绝只管那一次运行。与"学习"用的是同一张表：D215 起 5xx 与 `context_length` 就不教进程，代码一直是对的，但它的测试自 D219 要求两次运行以后就空了（只跑了一次），现在跑两次。不需要新的列：事件只有擦除会删。这样的图在后面的运行里记 `image.refused {refused_before}`，不取、不发、不封存票据。**知道并接受的**：一个被拒的请求里所有的图都会被标上，无辜的那张也不再重发；去掉图重试也失败的，什么都没记，下一次还会带图去试。HOST 认不出措辞的超长拒绝是一个普通的 400，会被当成图的问题（D40 的老限制）。成员把那张图再附一次就又会发送。 | 设计 §2-4、§7-4 |
+| D341 | **以前的图排在这次新附的后面，自己的上限是 2 张**（每一步都要带着它们，每张约两千个 token），总数仍不超过 `images.maxPerRun`。**准备好了才算一张**：被扣下的、被拒过的、取不到的、内容变了的让给下一张；用不着的不取，也不提。窗口放不下时从末尾丢（D206），所以先丢以前的。每张挂回**它原来的那条用户消息**：挪到最新的消息会让每一轮的前缀都变，提供方的提示缓存就全部失效；给模型的字节与第一次的相同。有图可看时，非 `ordered` 的路由把能看图的候选排在前面，与新附的图一样。每次认领取一次，所以追问的第一步会多一次取图与解码的时间。 | 设计 §2-4、§7-5 |
+| D342 | **占位按候选、按每张图、按文件决定。** `guardedMessages` 照旧给以前的每张图写一行"you cannot see it now"，并记下写在第几条（不按消息 id 认：调用方的消息可以叫任何 id）；每次尝试把**这个候选这一步看得到的文件**从那些行里去掉，用 `EarlierPlaces` 对上是哪个文件，所以给过两次的文件只在一处显示，两处都不说看不到；对不上的照旧说。以前的图**不进**"看不了图"、"没能接收"、"没能显示"这三段说明，只有显示的在"给你看了"里另起一段（每行 `earlier:N "名称"`），没有话要说就没有那条说明；只有以前的图时也不记 `image.unsupported`。看不了图的模型因此每一轮读到的还是原来的那一行，不会每一轮都道歉。占位的文字由"只在那次运行里显示过"改成"只在以前的运行里显示过"（现在可能不止一次）。说明的 token 减去去掉的行，才是这次尝试的估算。 | 设计 §7-2 |
+| D343 | **图准备好之后只留要发送的那份文字。** 取来的原始字节本来就只活到准备完成；白白留着整个认领期间的，是重新编码后的字节（事件里只用到它的长度）。现在放掉，只记长度；一张图在内存里就是它的 base64。顺手补上：`shape`（形状太极端）的拒绝在给模型的说明里没有理由，现在有。 | 设计 §3 |
+| D344 | **启动时检查图片的内存；清单里写 `GOMEMLIMIT`。** 一次运行至多占：准备中的一张（取来的 `maxBytes` 加编码后的 `maxOutputBytes`），加上三份要发送的 base64（认领期间留着的、data URL 里的、请求体里的）；全进程同一时刻只解码一张（`maxDecodeBytes`）。`worker 数 × 每次运行 + 解码` 超过 `GOMEMLIMIT` 的一半就拒绝启动，信息里写出每个数。缺省是每次运行 39 MiB、解码 192 MiB，所以 768 MiB 之下至多 4 个 worker。**为什么用 `GOMEMLIMIT` 而不是自己的设置**：它是进程真正被给的那个数，自己再加一个就要和它保持一致；容器的上限在它之上，不全是 Go 堆的。没有设、没有能看图的模型、没有 `files.viewUrl` 或没有 worker 时不检查。另一半留给别的：会话、工具结果、回答。清单里的 Deployment 设 `GOMEMLIMIT=768MiB`（容器 1Gi，差 256 MiB 是运行时不计的那些），`tests/deploy` 检查它低于容器上限至少 256 MiB、清单里的 worker 数装得下。分成 API 与 worker 两个 Deployment 的部署，两个都要设。 | 设计 §3 |
+
+**模型替身（修订 D214 的 `parts-placement`）：** 更早的用户消息里的图，只有 HOST 的说明声明成 `earlier:N` 才收，至多 2 张，在那条消息的文字之后；没声明的照旧是 `parts-placement`，声明了却没有给的是新的 `earlier-missing`。每一张图都解码、都查元数据与大小，不只最后一条消息里的；答复里另报：`seen 1: …; earlier 2: …`，只有以前的图时是 `seen 0; earlier 2: …`。
+
+**没有做：** 同样内容、不同引用的两个文件不算同一个；看得见的图不因为"这次提问与图无关"而省掉；以前的图被提供方拒绝之后，不先试只带新图的那一种请求；文字识别与工具结果里的图（设计 §4、§5、§8）。
+
+**升级须知：** 没有迁移。**先 HOST，后 Workspace 的 `IDP_WORKSPACE_FILE_VIEW_EARLIER=on`**；回滚 HOST 之前先关掉它，否则带图会话里的每一次追问都是 422。设了 `GOMEMLIMIT` 又把 `IDP_HOST_WORKERS` 调高了的部署，升级后可能拒绝启动：按信息里的数调低 worker 数，或把两个内存上限一起调高。占位那一行的文字变了，有图的会话的提示缓存会失效一次。
+
+**先跑红的测试：** `run`：TestTheEarlierImagesOption、TestTheEarlierImagesAreNotStoredWithTheCallersOptions（断言）；契约的 TestContractFieldsMatchGo（字段多出一个）；替身：TestTheDoubleTakesAnEarlierImageOnlyWhenTheNoteDeclaresIt（断言）；集成（在改之前的代码上，PostgreSQL）：TestAFollowUpSeesTheImagesOfTheConversation、TestAnEarlierImageThatChangedOrIsNowAboveTheCeiling、TestAnImageAProviderRefusedIsNotSentAgain（都是 422）；TestOnlyARefusalThatIsAboutTheImageKeepsItOut（断言：500、501、`context_length` 与旧事件之后图都不再发送）；`tests/deploy`：TestTheGoRuntimeIsHeldBelowThePodsMemory（断言）。harness、api、`cmd` 与 live 的算术是编译不过。**顺便发现**：TestAViewTicketNeverReachesAToolArgument 一直是空的（发布件没有规范化，一次工具调用也没有发生），现在要求那一次导入真的到了网关。
+
+**移除行（跑过：拿掉控制，指定的测试变红，再恢复）：**
+
+| 拿掉 | 变红 |
+| --- | --- |
+| 会话没有给过的引用要忽略 | TestOnlyTheImagesTheConversationHadAreTaken、集成 TestAFollowUpSeesTheImagesOfTheConversation |
+| 只查这个会话；查到的存进运行；忽略的要说；又附上的归这次；`toolExecution: caller` 拒绝 | 集成 TestAFollowUpSeesTheImagesOfTheConversation |
+| SHA-256 与当时的一致 | TestAnEarlierImageThatChangedIsNotShown |
+| 从存下来的选项里剥掉（票据进了库） | TestTheEarlierImagesAreNotStoredWithTheCallersOptions、集成 TestAFollowUpSeesTheImagesOfTheConversation |
+| 票据只给这次运行 | TestTheTicketsOfEarlierImagesAreLookedAtLikeTheOthers |
+| 摘要里有引用；只在非空时有 | TestTheDigestKnowsEarlierImagesByReferenceOnly |
+| 带着以前的图的请求不参与学习 | TestARefusedEarlierImageTeachesNothing |
+| 被拒过的不再发送；拒绝从事件里读；`earlier:N` 对回文件 | TestAtMostTwoEarlierImagesFillWhatTheNewOnesLeave；集成 TestAnImageAProviderRefusedIsNotSentAgain |
+| 只有关于图的拒绝才算：任何拒绝都算；500、501 算；`context_length` 算；413 不算；没有 `code` 的旧事件算 | 集成 TestOnlyARefusalThatIsAboutTheImageKeepsItOut |
+| 事件带 `code` | TestA400ForAnImageRequestIsRetriedOnceWithoutImages |
+| 5xx 与 `context_length` 不教进程 | TestNothingIsLearnedFromARefusalThatIsNotAboutImages（改之前不变红） |
+| 至多 2 张；总数 4 张；准备好了才算 | TestAtMostTwoEarlierImagesFillWhatTheNewOnesLeave |
+| 看得到的图不说看不到；按文件而不是按消息；按位置而不是按 id | TestAFollowUpIsShownTheEarlierImagesAgain、TestTheLineGoesByFile、TestAModelThatCannotSeeHearsOnlyTheLine |
+| 看不了图的模型没有说明、没有事件；不进"没能显示" | TestAModelThatCannotSeeHearsOnlyTheLine；TestAnEarlierImageThatChangedIsNotShown |
+| 像素挂回旧消息 | TestAFollowUpIsShownTheEarlierImagesAgain |
+| 取图前的筛查认识以前的引用；扣下的不封存票据；级别取较高者 | TestEarlierImagesAreScreenedLikeNewOnes；集成 TestAnEarlierImageThatChangedOrIsNowAboveTheCeiling |
+| "打不开的附件"不把 `earlier:1` 当成 `attachment:1` | TestAnEarlierImageDoesNotHideAnAttachmentThatCannotBeOpened |
+| 打码认识以前的图的票据；子运行没有；去掉的行从估算里减掉 | TestAnEarlierImageIsNoArgumentOfATool；TestAChildRunIsNotShownEarlierImages；TestAnEarlierImageIsCountedLikeANewOne |
+| 编码后的字节放掉；`shape` 的理由 | TestTheBytesOfAnImageAreReleasedOnceItIsPrepared；TestEveryRefusalHasWords |
+| 启动时的检查 | TestTheImagesOfAllWorkersMustFitTheMemoryLimit |
+| 替身：没声明的、第三张、声明了却没有的 | TestTheDoubleTakesAnEarlierImageOnlyWhenTheNoteDeclaresIt |
+| 查询里的属主 | **不变红**：一个会话只有一个属主，别人的会话在更早的 `Preflight` 就是 403；留着作第二层 |

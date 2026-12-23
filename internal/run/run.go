@@ -266,6 +266,11 @@ type Input struct {
 	// one the thread took, which the images belong to ("" when there is none). Neither holds a ticket or a byte.
 	ImageRefs    []string `json:"imageRefs,omitempty"`
 	ImageMessage string   `json:"imageMessage,omitempty"`
+	// EarlierImages are images of earlier runs of the conversation that this run may show again: earlier:N is the N-th (D339). EarlierPlaces says which
+	// file each image of the earlier messages was, for the messages that had one of them or of this run's own. The HOST found both in the runs of
+	// the conversation when it created this one; they are not part of the request nor of the contract, and hold no ticket and no byte.
+	EarlierImages []PastImage  `json:"earlierImages,omitempty"`
+	EarlierPlaces []ImagePlace `json:"earlierPlaces,omitempty"`
 	// What the HOST decided when the run was created about content leaving the enterprise (D44). Not part of the
 	// contract: the worker reads it so that a refresh of the context applies the rule the run was created under, even if
 	// the configuration changed since.

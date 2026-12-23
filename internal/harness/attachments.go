@@ -123,7 +123,9 @@ func (t *turn) unopenableEvent() (agui.Event, bool) {
 	shown := map[int]bool{}
 	if t.wantsImages() {
 		for _, it := range t.imagePlan(t.candidates()[0]).active {
-			shown[it.n] = true
+			if !it.earlier { // earlier:N is not attachment:N
+				shown[it.n] = true
+			}
 		}
 	}
 	var refs []string

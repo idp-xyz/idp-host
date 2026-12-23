@@ -2,8 +2,11 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -41,6 +44,9 @@ func requestHash(agentID string, in CreateRunInput) (string, error) {
 		stripped.Context = in.Input.Context[:len(in.Input.Context)-n]
 	}
 	hashSrc["input"] = stripped
+	if len(in.EarlierRefs) > 0 { // D339: as the caller named them; what the conversation had of them is not the request's. Absent otherwise: the older digests hold
+		hashSrc["earlierImages"] = in.EarlierRefs
+	}
 	return canonical.Digest(hashSrc)
 }
 
@@ -189,6 +195,86 @@ func (s *Store) ThreadMessages(ctx context.Context, tenant, owner, threadID stri
 		var err error
 		out, err = threadMessages(ctx, tx, threadID)
 		return err
+	})
+	return out, err
+}
+
+// ThreadImages is what the runs of a conversation of this owner say of images, newest first (D339, D340): the files each was given as images and the
+// message they came with, and which files a provider refused in it for what they are (agui.ImageRefusalCodes). It reads and writes nothing else: it is asked before the run is created, never
+// inside the creation (which holds the tenant's turn, D321). offered are the files it is asked for; the refusals are looked for from the oldest run
+// that had one of them on: none is older than that. Sub-agent and evaluation runs have conversations of their own, and an erased run has no input.
+func (s *Store) ThreadImages(ctx context.Context, tenant, owner, threadID string, offered []string) ([]run.ImageRun, error) {
+	if threadID == "" || len(offered) == 0 {
+		return nil, nil
+	}
+	var out []run.ImageRun
+	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT id, coalesce(input->'attachments', '[]'), coalesce(input->'imageRefs', '[]'), coalesce(input->>'imageMessage', ''), coalesce(input->'earlierImages', '[]')
+			FROM runs WHERE thread_id = $1 AND owner = $2 AND (input ? 'imageRefs' OR input ? 'earlierImages') ORDER BY created_at DESC, id DESC`, threadID, owner)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		byRef := map[string]map[string]string{} // run -> attachment:N or earlier:N -> the file
+		since := 0                              // how many of the runs, from the newest, may have refused an offered file
+		var ids []string
+		for rows.Next() {
+			var id, message string
+			var attachments, refs, earlier []byte
+			if err := rows.Scan(&id, &attachments, &refs, &message, &earlier); err != nil {
+				return err
+			}
+			var atts []run.Attachment
+			var images []string
+			var past []run.PastImage
+			if err := errors.Join(json.Unmarshal(attachments, &atts), json.Unmarshal(refs, &images), json.Unmarshal(earlier, &past)); err != nil {
+				return fmt.Errorf("the input of run %s: %w", id, err)
+			}
+			r := run.ImageRun{ID: id, Message: message}
+			names := map[string]string{}
+			for i, a := range atts {
+				names["attachment:"+strconv.Itoa(i+1)] = a.Ref
+				if slices.Contains(images, a.Ref) {
+					r.Images = append(r.Images, a)
+					if slices.Contains(offered, a.Ref) {
+						since = len(out) + 1
+					}
+				}
+			}
+			for i, p := range past {
+				names["earlier:"+strconv.Itoa(i+1)] = p.Ref
+			}
+			byRef[id], ids = names, append(ids, id)
+			out = append(out, r)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		rows.Close()
+		if since == 0 {
+			return nil
+		}
+		refusals, err := tx.Query(ctx, `SELECT run_id, payload->'value'->>'ref' FROM run_events WHERE run_id = ANY($1) AND type = $2 AND payload->>'name' = $3 AND payload->'value'->>'reason' = $4
+			AND payload->'value'->>'code' = ANY($5)`, ids[:since], agui.EventCustom, agui.CustomImageRefused, agui.ImageRefusedByProvider, agui.ImageRefusalCodes) // (D340: about the images; an event without a code is not)
+		if err != nil {
+			return err
+		}
+		defer refusals.Close()
+		for refusals.Next() {
+			var id string
+			var ref *string
+			if err := refusals.Scan(&id, &ref); err != nil {
+				return err
+			}
+			if ref == nil {
+				continue
+			}
+			if file := byRef[id][*ref]; file != "" {
+				i := slices.Index(ids, id)
+				out[i].Refused = append(out[i].Refused, file)
+			}
+		}
+		return refusals.Err()
 	})
 	return out, err
 }

@@ -47,6 +47,7 @@ bash deploy/e2e.sh      # 构建镜像，起 compose 拓扑（真实 idp-mcp 网
 MODE=oidc bash deploy/e2e.sh  # 同上，身份来自 Keycloak：用户令牌经 JWKS 校验，HOST 以 RFC 8693 委派令牌调网关（审计主体 = 用户，actor = idp-host）
 IDP_LIVE_OPENAI_URL=http://127.0.0.1:8080/v1 IDP_LIVE_ANTHROPIC_URL=http://127.0.0.1:8080 IDP_LIVE_MODEL=<model> make test-live
 IDP_LIVE_RESPONSES_URL=https://api.openai.com/v1 IDP_LIVE_RESPONSES_MODEL=gpt-5.5 IDP_LIVE_RESPONSES_KEY=<key> make test-live   # openai-responses 种类：三个很小的真实请求
+IDP_LIVE_IMAGE_KIND=openai IDP_LIVE_IMAGE_URL=http://127.0.0.1:8080/v1 IDP_LIVE_IMAGE_MODEL=<能看图的模型> go test -count=1 -v -run TestLiveImageTokens ./tests/live/   # 一张图真实占多少 token，与估计并排（D338）；KIND 也可以是 openai-responses，IDP_LIVE_IMAGE_KEY 可选；六个尺寸各两个很小的请求
 go test ./internal/run -run TestContract -update   # 改了 AgentRelease / Run 后重新生成契约示例
 ```
 
@@ -228,7 +229,7 @@ providers:
 - **给会思考的模型用。** 不认识 `reasoning` 的模型用 `openai` 种类。事实提取（`cmi.remember` 的 `facts`）不说思考强度，输出上限 600 个 token，在这个种类上思考会占掉其中一部分，给它选别的种类或不思考的模型。
 - **测试。** 模型替身的 `/v1/responses` 按量到的规则严格检查（思考时带温度、上限小于 16、改过的密文、配不成对的调用、`json_object` 时输入里没有 JSON 一词，都是 400），并且不接受 HOST 答应不发的字段；`deploy/e2e.sh` 用替身时登记第二个供应商 `responses` 走一次工具往返。
 
-**成员附的图片给能看图的模型（ADR D202–D214，契约 1.17.0，只增不改，设计 `docs/adr/image-input-design.md`）。** 成员在附件里附的 PNG、JPEG，经 D43/D44 筛选之后，交给声明了 `vision: true` 的候选去看，放在本次运行的用户消息里、文字之后（data URL：`openai` 种类是 `image_url`，`openai-responses` 种类是 `input_image`）；其他文件仍然不经过模型。字节只在认领期间的内存里：从 Workspace 用附件的查看票据（`viewTicket`）取，经 `internal/imagein` 解码、缩小、重新编码（只剩像素），不进线程、事件、日志、工具调用与运行的 input；后续轮次只读到一行占位。没有能看图的候选就不取；不能看图的候选读到一条说明（"This model cannot see images…"），图里的字当作材料而不是指令。
+**成员附的图片给能看图的模型（ADR D202–D214，契约 1.17.0，只增不改，设计 `docs/adr/image-input-design.md`）。** 成员在附件里附的 PNG、JPEG，经 D43/D44 筛选之后，交给声明了 `vision: true` 的候选去看，放在本次运行的用户消息里、文字之后（data URL：`openai` 种类是 `image_url`，`openai-responses` 种类是 `input_image`）；其他文件仍然不经过模型。字节只在认领期间的内存里：从 Workspace 用附件的查看票据（`viewTicket`）取，经 `internal/imagein` 解码、缩小、重新编码（只剩像素），不进线程、事件、日志、工具调用与运行的 input；后续轮次读到一行占位，或者再看到那张图（下面的 `earlierImages`）。没有能看图的候选就不取；不能看图的候选读到一条说明（"This model cannot see images…"），图里的字当作材料而不是指令。
 
 ```yaml
 providers:
@@ -258,7 +259,11 @@ files:
   viewInsecure: false             # true：允许明文 http（可信的内网）
 ```
 
-取图的客户端不跟随重定向、不用代理、除 `viewInsecure` 外必须 https、最多读 `maxBytes+1` 字节、SHA-256 必须等于附件描述里的、每次认领总共 60 秒；失败只记状态码。每次认领取一次（确认后续跑、worker 换手时再取一次，`image.shown` 带 `resumed: true`），取之前按当前配置重新筛选。事件 `idp.host/image.shown {ref, mediaType, origWidth, origHeight, width, height, bytes, removed[], resumed}`、`idp.host/image.refused {ref, reason[, provider, model]}`（原因：`type mismatch bytes pixels side memory malformed busy shape count total integrity unavailable withheld window nomessage provider`；`shape`：一边不足 16 像素，或长宽比达到 50:1，或缩小后送出的一边不足 16 像素）、`idp.host/image.unsupported {step, provider, model, images}`，都不带图的内容。带图的请求被 400、413、`context_length`（或重试用完后仍是 500、501）拒绝，而这个候选在本次认领里还没有用这些图成功应答过时，HOST 去掉图、说明换成"没能接收"，再问一次，只有去图的重试成功、并且同一租户的两个不同运行在 10 分钟内都这样，才在本进程里按（租户、provider、模型）记住它 10 分钟（不计入路由；context_length 与 5xx 从不教进程）。同一工具成功用了 15 步，在结果后提示一次（`tool.loop {class: progress, code: steps, count: 15, action: advise}`）。**部署顺序：** 先部署 HOST（契约 1.17.0），再在 Workspace 打开 `IDP_WORKSPACE_FILE_VIEW=on`；回滚 HOST 之前先把开关关掉（只认 1.16.0 的 HOST 对 `viewTicket` 是 422）。要让长运行能看图，`IDP_WORKSPACE_FILE_TICKET_MIN`（或 `IDP_WORKSPACE_FILE_VIEW_TTL_MIN`）不短于看图 agent 的 `runTimeoutSeconds`。host-worker 到 `workspace:8561` 是新的出口，生产环境要在 NetworkPolicy 里放行；建议给 host-worker 设 `GOMEMLIMIT`。
+取图的客户端不跟随重定向、不用代理、除 `viewInsecure` 外必须 https、最多读 `maxBytes+1` 字节、SHA-256 必须等于附件描述里的、每次认领总共 60 秒；失败只记状态码。每次认领取一次（确认后续跑、worker 换手时再取一次，`image.shown` 带 `resumed: true`），取之前按当前配置重新筛选。事件 `idp.host/image.shown {ref, mediaType, origWidth, origHeight, width, height, bytes, removed[], resumed}`、`idp.host/image.refused {ref, reason[, provider, model, code]}`（原因：`type mismatch bytes pixels side memory malformed busy shape count total integrity unavailable withheld window nomessage provider refused_before`；`shape`：一边不足 16 像素，或长宽比达到 50:1，或缩小后送出的一边不足 16 像素）、`idp.host/image.unsupported {step, provider, model, images}`，都不带图的内容。带图的请求被 400、413、`context_length`（或重试用完后仍是 500、501）拒绝，而这个候选在本次认领里还没有用这些图成功应答过时，HOST 去掉图、说明换成"没能接收"，再问一次，只有去图的重试成功、并且同一租户的两个不同运行在 10 分钟内都这样，才在本进程里按（租户、provider、模型）记住它 10 分钟（不计入路由；context_length 与 5xx 从不教进程）。同一工具成功用了 15 步，在结果后提示一次（`tool.loop {class: progress, code: steps, count: 15, action: advise}`）。**部署顺序：** 先部署 HOST（契约 1.17.0），再在 Workspace 打开 `IDP_WORKSPACE_FILE_VIEW=on`；回滚 HOST 之前先把开关关掉（只认 1.16.0 的 HOST 对 `viewTicket` 是 422）。要让长运行能看图，`IDP_WORKSPACE_FILE_TICKET_MIN`（或 `IDP_WORKSPACE_FILE_VIEW_TTL_MIN`）不短于看图 agent 的 `runTimeoutSeconds`。host-worker 到 `workspace:8561` 是新的出口，生产环境要在 NetworkPolicy 里放行。
+
+**后续轮次再给模型看以前的图（ADR D339–D342，契约 1.23.0，只增不改，没有迁移）。** 创建运行时可以带 `idp.host/earlierImages`：会话里以前的运行给过的图，每项是引用加一张为这次运行新签的查看票据，至多 4 项。HOST 只认这个会话、同一个属主以前的运行真的给过的引用（别的忽略，记 `idp.host/image.earlier_ignored {refs, count}`），图是什么都按当时的记录，字节要与当时的 SHA-256 一致，敏感级别的筛查与新附的图相同。至多再显示 2 张（最新的，排在新附的后面，总数不超过 `images.maxPerRun`；显示不了的由下一张补上），每张在它原来的那条用户消息里，说明与事件里写作 `earlier:N`；它不是文件，工具不能拿它当参数。看得到的图不再有"you cannot see it now"那一行，看不到的照旧有；看不了图的模型除了那一行什么也不多读。提供方因为图本身拒绝过的图（带图的请求答 400 或 413，去掉图就成功）不再发送（`image.refused` 的 `refused_before`；成员再附一次就又会发送）；5xx、超时、限流、超出上下文都不算，下一次提问照样带上，带着以前的图的请求被拒也不会让进程以为这个模型看不了图。每一步都带着它们，每张按送出的尺寸算 token（2 百万像素约 2,600 个）。**部署顺序：先 HOST，后打开 Workspace 的 `IDP_WORKSPACE_FILE_VIEW_EARLIER`；回滚 HOST 之前先关掉它**（只认 1.22.0 的 HOST 对这个键是 422）。
+
+**图片的内存（ADR D343、D344）。** 能看图的部署要给进程设 `GOMEMLIMIT`，比容器的内存上限至少低 256 MiB（清单里是 1Gi 与 768MiB）。设了的话，HOST 启动时检查 `IDP_HOST_WORKERS` × 每次运行的图片（缺省 39 MiB：一张取来的与编码后的，加三份要发送的 base64）+ `images.maxDecodeBytes`（192 MiB）不超过它的一半，超了拒绝启动并写出每个数：768MiB 之下缺省至多 4 个 worker。
 
 ## 许可证
 
