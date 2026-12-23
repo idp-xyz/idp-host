@@ -12,6 +12,8 @@ import (
 type fakeProvider struct {
 	answer string
 	err    error
+	stop   string
+	usage  model.Usage
 	req    model.Request
 }
 
@@ -21,7 +23,7 @@ func (f *fakeProvider) Complete(_ context.Context, req model.Request, _ func(mod
 	if f.err != nil {
 		return nil, f.err
 	}
-	r := &model.Response{}
+	r := &model.Response{StopReason: f.stop, Usage: f.usage}
 	r.Message.Content = f.answer
 	return r, nil
 }
@@ -77,5 +79,37 @@ func TestExtractFailuresAreErrorsNotFacts(t *testing.T) {
 	}
 	if f, err := (&Extractor{Provider: &fakeProvider{}}).Extract(context.Background(), "   ", nil); f != nil || err != nil {
 		t.Fatal("an empty message needs no call")
+	}
+}
+
+// D345: the answer is read first, and only one that cannot be read is asked why. A model that wrote the whole JSON and then ran to the limit loses nothing.
+func TestOnlyAnAnswerThatTheLimitCutIsTruncated(t *testing.T) {
+	const whole = `{"facts":[{"key":"city","value":"Chengdu","statement":"The user lives in Chengdu"}]}`
+	const half = `{"facts":[{"key":"city","value":"Chengdu","statement":"The user lives in Chengdu"},{"key":"di`
+	for _, c := range []struct {
+		name, answer, stop string
+		facts              int
+		truncated          bool
+	}{
+		{"whole, and the limit reached", whole, model.StopLength, 1, false},
+		{"whole, then talk up to the limit", whole + "\n\nLet me explain {why", model.StopLength, 1, false},
+		{"nothing to remember, and the limit reached", `{"facts":[]}`, model.StopLength, 0, false},
+		{"cut in the JSON", half, model.StopLength, 0, true},
+		{"cut before the JSON", "Let me think about", model.StopLength, 0, true},
+		{"all of the limit went into thinking", "", model.StopLength, 0, true},
+		{"half an answer that the model ended", half, model.StopEnd, 0, false},
+		{"half an answer that ended for another reason", half, model.StopOther, 0, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := &fakeProvider{answer: c.answer, stop: c.stop, usage: model.Usage{PromptTokens: 900, CompletionTokens: 598, ReasoningTokens: 437}}
+			facts, err := (&Extractor{Provider: p, Model: "m"}).Extract(context.Background(), "I live in Chengdu", nil)
+			readable := strings.HasPrefix(c.answer, whole) || c.answer == `{"facts":[]}`
+			if len(facts) != c.facts || (err == nil) != readable || errors.Is(err, ErrTruncated) != c.truncated {
+				t.Fatalf("%v, %v", facts, err)
+			}
+			if c.truncated && (!strings.Contains(err.Error(), "598") || !strings.Contains(err.Error(), "437")) {
+				t.Errorf("the error does not say how many tokens were written and how many of them were thinking: %v", err)
+			}
+		})
 	}
 }

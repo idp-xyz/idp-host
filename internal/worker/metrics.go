@@ -44,7 +44,7 @@ func NewMetrics(m *observability.Metrics) *Metrics {
 		delDropped:  m.Counter("idp_host_delivery_tool_dropped_total", "Delivering tools that were not offered because they are not a staging tool of a delivery service that is ready in the tool list (D268, D288)."),
 		delMismatch: m.Counter("idp_host_delivery_mismatch_total", "Commits whose delivered file is not the stage that was committed (D268): an alarm."),
 		withheld:    m.Counter("idp_host_file_withheld_total", "Files that were not delivered, by reason (D268).", "reason"),
-		memory:      m.Counter("idp_host_memory_writes_total", "Memory records written to the CMI after completed runs, by outcome (written, replayed, rejected, failed, auth_failed, no_credential).", "outcome"),
+		memory:      m.Counter("idp_host_memory_writes_total", "Memory written to the CMI after completed runs, by outcome: of a record (written, replayed), of a fact (fact_created, fact_updated, fact_unchanged, fact_stale), of the extraction of facts (no_facts, extract_failed, extract_truncated: the output limit cut the model's answer), of either (rejected, failed, auth_failed, no_credential, refused_erasing, skipped_erased).", "outcome"),
 	}
 }
 

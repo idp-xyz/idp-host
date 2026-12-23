@@ -256,8 +256,9 @@ type Provider struct {
 	APIKeyFile     string `yaml:"apiKeyFile"` // production
 	UsageInStream  *bool  `yaml:"usageInStream"`
 	MaxTokensField string `yaml:"maxTokensField"`
-	// ReasoningEffort declares that this provider's models take reasoning_effort (kind openai); the question rewrite asks for a low
-	// effort only of a provider that says so (D63-2, D66).
+	// ReasoningEffort declares that this provider's models take reasoning_effort (kind openai): every effort is sent as its own name, off as
+	// "none" (D142). Besides a release's effort that is the off of the question rewrite (D66) and of the fact extraction (D345); a provider
+	// that says neither this nor an effort.off for the model is sent nothing for them.
 	ReasoningEffort bool   `yaml:"reasoningEffort"`
 	CAFile          string `yaml:"caFile"`
 	// Insecure allows plain http to a non-loopback host; honored only in development mode.

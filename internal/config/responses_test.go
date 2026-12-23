@@ -59,6 +59,20 @@ func TestAResponsesProviderIsReadWithItsDefaultEffortsAndItsCapability(t *testin
 	}
 }
 
+// D345: the question rewrite and the fact extraction ask for off, which this kind sends as "none". For a model that refuses it the operator says what off is.
+func TestAResponsesProviderMaySayWhatOffIs(t *testing.T) {
+	f, err := load(t, responsesHead+"    models:\n      - match: old-*\n        effort: {off: {reasoning: {effort: minimal}}}\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"old-1": "minimal", "gpt-5.5": "none"} {
+		frag, applied, _ := f.ProviderSettings()["gpt"].Fragment(name, model.EffortOff)
+		if r, _ := frag["reasoning"].(map[string]any); applied != model.EffortOff || r["effort"] != want {
+			t.Errorf("%s: %v", name, frag)
+		}
+	}
+}
+
 // The README's example, as the HOST reads it.
 func TestTheReadmesExampleOfAResponsesProviderLoads(t *testing.T) {
 	raw, err := os.ReadFile("../../README.md")

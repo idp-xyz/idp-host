@@ -50,6 +50,8 @@ func (f *fakeFacts) handler(w http.ResponseWriter, r *http.Request) {
 type scripted struct {
 	answer string
 	err    error
+	stop   string
+	usage  model.Usage
 	got    model.Request
 }
 
@@ -59,7 +61,7 @@ func (s *scripted) Complete(_ context.Context, req model.Request, _ func(model.D
 	if s.err != nil {
 		return nil, s.err
 	}
-	r := &model.Response{}
+	r := &model.Response{StopReason: s.stop, Usage: s.usage}
 	r.Message.Content = s.answer
 	return r, nil
 }
@@ -145,4 +147,30 @@ func TestLearnOutcomes(t *testing.T) {
 			t.Fatalf("%v %v %d", outs, err, len(f.posts))
 		}
 	})
+}
+
+// D345: an extraction that the output limit cut has an outcome of its own, and one that is complete is stored although the limit was reached.
+func TestLearnTellsAnAnswerTheLimitCut(t *testing.T) {
+	const whole = `{"facts":[{"key":"city","value":"Chengdu","statement":"The user lives in Chengdu"}]}`
+	const half = `{"facts":[{"key":"city","value":"Chengdu","statement":"The user li`
+	for _, c := range []struct{ name, answer, stop, want string }{
+		{"whole, and the limit reached", whole, model.StopLength, "fact_created"},
+		{"cut by the limit", half, model.StopLength, "extract_truncated"},
+		{"half an answer that ended for another reason", half, model.StopOther, "extract_failed"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &fakeFacts{}
+			p := &scripted{answer: c.answer, stop: c.stop, usage: model.Usage{CompletionTokens: 598, ReasoningTokens: 437}}
+			outs, err := newLearner(t, p, f).Learn(context.Background(), exchange(), nil)
+			if len(outs) != 1 || outs[0] != c.want {
+				t.Fatalf("%v (%v), want %s", outs, err, c.want)
+			}
+			if stored := c.want == OutcomeFactCreated; stored != (len(f.posts) == 1) || stored != (err == nil) {
+				t.Fatalf("%d facts sent, %v", len(f.posts), err)
+			}
+			if c.want == OutcomeExtractTruncated && (!strings.Contains(err.Error(), "598") || !strings.Contains(err.Error(), "437")) {
+				t.Errorf("the error does not have the token counts: %v", err)
+			}
+		})
+	}
 }

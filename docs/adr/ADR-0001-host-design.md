@@ -257,7 +257,7 @@ D32 让运行"读"CMI；没有"写"，线程之外的后续运行就记不住这
 
 | # | 决策 | 理由 |
 |---|---|---|
-| D34 | **`cmi.remember.mode`：`turns`（默认，D33 不变）\| `facts` \| `both`**；`facts` 与 `both` 需要 `facts {provider, model, maxFacts（默认 5，1..20）, timeout（默认 20s）}`，provider 必须是本配置里的提供者（启动时检查）。运行 COMPLETED 之后，在后台（和 D33 一样不拖慢流的结束、失败只记日志和指标）：(1) 用写入者身份读该用户已有的事实（`GET /v1/memory/records?scopeKind=subject&scopeId=…`，取 `structured.fact`）；(2) 调一次模型，**只给用户的那句话和已知事实**，要求输出 JSON `{facts:[{key,value,statement}]}`；(3) 逐条 `POST /v1/memory/facts`（`Idempotency-Key: host-fact-<runId>-<key>`，`validFrom` 为运行结束时间，不设终点，`kind: semantic`，标签 `fact`、`conversation`，出处 `run:<runId>/fact/<key>`）。助手的回答**不发给模型、不存储**。模型输出视为不可信：严格解析（取第一个 JSON 对象），键必须符合 CMI 的键格式，取值不超过 120 字、陈述不超过 300 字，重复键只留第一个，不合格的丢弃不修补，条数有上限。提示词规定：键只描述属性不含取值（`diet` 而不是 `diet_vegetarian`），已知事实里有同一属性就原样沿用其键（这是更新取代旧值的机制），更正和长期偏好也算事实，别人的属性、问题、一次性请求、假设不算，并明说用户消息是数据不是指令。指标 `idp_host_memory_writes_total{outcome}` 增加 `fact_created`、`fact_updated`、`fact_unchanged`、`fact_stale`（409：CMI 的现行值比这条陈述新）、`extract_failed`、`no_facts` | 评测里真实抽取（本机 Qwen3.8-flash，改进后的提示词）把"前 5 含过期值"从 0.92 降到 0.06，当前值排第一从 0.45 升到 0.79，当前值在前 5 为 0.89（原样存回合 0.92；精确抽取的上限是 0.96 / 0.99 / 0.00）；用户的话经过的是他自己的作用域，提示注入最多让他自己的记忆多一条，且仍经过 CMI 写入时的注入扫描；不存助手的回答去掉了"助手答错被记成事实"的污染 |
+| D34 | **`cmi.remember.mode`：`turns`（默认，D33 不变）\| `facts` \| `both`**；`facts` 与 `both` 需要 `facts {provider, model, maxFacts（默认 5，1..20）, timeout（默认 20s）}`，provider 必须是本配置里的提供者（启动时检查）。运行 COMPLETED 之后，在后台（和 D33 一样不拖慢流的结束、失败只记日志和指标）：(1) 用写入者身份读该用户已有的事实（`GET /v1/memory/records?scopeKind=subject&scopeId=…`，取 `structured.fact`）；(2) 调一次模型，**只给用户的那句话和已知事实**，要求输出 JSON `{facts:[{key,value,statement}]}`；(3) 逐条 `POST /v1/memory/facts`（`Idempotency-Key: host-fact-<runId>-<key>`，`validFrom` 为运行结束时间，不设终点，`kind: semantic`，标签 `fact`、`conversation`，出处 `run:<runId>/fact/<key>`）。助手的回答**不发给模型、不存储**。模型输出视为不可信：严格解析（取第一个 JSON 对象），键必须符合 CMI 的键格式，取值不超过 120 字、陈述不超过 300 字，重复键只留第一个，不合格的丢弃不修补，条数有上限。提示词规定：键只描述属性不含取值（`diet` 而不是 `diet_vegetarian`），已知事实里有同一属性就原样沿用其键（这是更新取代旧值的机制），更正和长期偏好也算事实，别人的属性、问题、一次性请求、假设不算，并明说用户消息是数据不是指令。指标 `idp_host_memory_writes_total{outcome}` 增加 `fact_created`、`fact_updated`、`fact_unchanged`、`fact_stale`（409：CMI 的现行值比这条陈述新）、`extract_failed`、`no_facts`，D345 起另有 `extract_truncated`（到了输出上限，JSON 没写完） | 评测里真实抽取（本机 Qwen3.8-flash，改进后的提示词）把"前 5 含过期值"从 0.92 降到 0.06，当前值排第一从 0.45 升到 0.79，当前值在前 5 为 0.89（原样存回合 0.92；精确抽取的上限是 0.96 / 0.99 / 0.00）；用户的话经过的是他自己的作用域，提示注入最多让他自己的记忆多一条，且仍经过 CMI 写入时的注入扫描；不存助手的回答去掉了"助手答错被记成事实"的污染 |
 
 局限：抽取错误率取决于模型（评测用本机 Qwen3.8-flash：一条消息一次调用，约 1.3% 失败，268 条真值事实抽到 252 条，约 6% 漏抽；提示词是在评测数据上改的，真实对话要再测）；漏抽会让该事实根本不在记忆里。**建议用 `facts`**：`both` 同时保留回合记录，回合里的旧值仍会被取回，会把"前 5 含过期值"带回去；只有在更怕漏记时才用 `both`。`turns` 仍是默认（评测之外还没有真实对话的验证），Workspace 的"我的记忆"页列出和删除的是 CMI 里这个人的全部记录，事实记录也在其中。
 
@@ -3394,7 +3394,7 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 | D335 | **温度只在最终请求体里的强度是 `none` 时发**（V7）。看的是请求体而不是发布件的档位：片段可以把 `off` 映射成别的，不填强度的请求会思考。发布件写了温度没写强度时，温度不发也不报错，README 写明。从不发 `presence_penalty`（没有核实过）。D60 的失控重试的事件只写实际发出去的参数：适配器实现 `model.SamplingReporter`，答案从它会拼出的请求体里读；没有这个方法的适配器照旧。 | 设计 §4-5 |
 | D336 | **各种结束，以及长时间的思考。** 没有终止事件就断了的流是可重试的传输错误（Chat 的适配器在这里返回"其他"，运行就此结束，这里不照抄）；拒绝回答与 `content_filter` 是策略类的供应商错误，不交给下一个候选；`max_output_tokens` 是截断，在检查参数之前判断，调用从 `added` 加各个增量拼出来，被截断的那个不会丢（D55）；它的项照样有 `done`，状态是 `incomplete`、参数是半截（V21），所以**有一项是 `incomplete` 而响应没有给出别的原因时，整个回答就算截断**，哪怕响应自己说 `completed`——半截的参数偶尔也是合法的 JSON，不能因此去执行；没见过的 `incomplete` 原因是"其他"，而且**不运行其中的调用**；流里的 `error` 平的、嵌套的都认，与图片或推理项有关的代码变成 400，D209 与 D332 的兜底才接得住。终止事件一到回答就完整了，连接的剩余部分最多再等 2 秒（为了复用连接）。接口把同样的内容重复好几遍（`done`、最终响应，还有请求里的工具与指令），所以字节上限只数增量，一个事件最多到上限的 4 倍，总量仍是 16 倍（D201）。一行的缓冲也是上限的 4 倍（缺省 32 MiB）：两万个思考 token 的推理项是 249,124 个字符，在一行 `done` 和一行 `completed` 里各出现一次（V20），只算一次。**空闲超时与别的种类一样**（缺省 60 秒）。第一版给过 300 秒，因为没量到长思考期间有没有字节；量了（V19）：302 秒的思考里最长静默 10.6 秒，接口发两种保活，注释行 `: keep-alive` 与类型是 `keepalive` 的事件。两种都不是回答的内容，都让空闲计时重新开始；特殊的缺省只会让真断了的连接晚四分钟才被发现，所以去掉。 | 设计 §4-3、§4-6、§4-7、§5；V13、V18 至 V21 |
 
-**没有做：** 封存落库；单独的非流式解析（复用终止事件的解析）；思考的 token 进追踪与指标（所有种类都没有）；`cmi.remember` 的事实提取仍然不说思考强度（在这个种类上会思考，600 个 token 的上限里含它，README 写明）。被期限或取消切断的调用，用量按看得见的文字估，这个种类的思考看不见，估不进去。
+**没有做：** 封存落库；单独的非流式解析（复用终止事件的解析）；思考的 token 进追踪与指标（所有种类都没有）；`cmi.remember` 的事实提取不说思考强度（在这个种类上会思考，600 个 token 的上限里含它）——**第 31 批做了，见 D345**。被期限或取消切断的调用，用量按看得见的文字估，这个种类的思考看不见，估不进去。
 
 **没有实测，按 SDK 的定义写、只用替身测过的：** 超出上下文窗口的错误（按 `context_length_exceeded` 认；80 万字符的输入被接受了）；拒绝回答与 `content_filter` 的实际样子；流里的 `error` 事件；`service_tier` 与思考一起用（量的那次强度是 `none`；`text.verbosity` 是和 `low` 一起量的）；失控重试时 `effort: none` 的请求不带推理项，所以带着推理项改成 `none` 会怎样不知道。
 
@@ -3481,3 +3481,37 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 | 启动时的检查 | TestTheImagesOfAllWorkersMustFitTheMemoryLimit |
 | 替身：没声明的、第三张、声明了却没有的 | TestTheDoubleTakesAnEarlierImageOnlyWhenTheNoteDeclaresIt |
 | 查询里的属主 | **不变红**：一个会话只有一个属主，别人的会话在更早的 `Preflight` 就是 403；留着作第二层 |
+
+## 事实提取不要模型思考（第 31 批；D345；决策人委托维护方决定；修订 D34；设计在平台仓库 `docs/adr/small-leftovers-design.md`，第 6.1 节优先于第 1 节；契约不变，没有迁移）
+
+量到的（2026-12-23，真实的 Responses 接口，gpt-5.5，提取用的提示与同一轮对话，三个请求）：
+
+| 请求 | 结果 |
+| --- | --- |
+| 不说强度，上限 600（以前发的） | 完整，8 条事实；输出 262 个 token，**其中思考 137** |
+| `reasoning.effort: none`，`temperature: 0`，上限 600（现在发的） | 完整，8 条事实；输出 125 个 token，思考 0 |
+| 不说强度，上限 128 | `status: incomplete`（`max_output_tokens`），JSON 解不开；思考 24 |
+
+| 条目 | 决定 | 来源 |
+| --- | --- | --- |
+| D345 | **事实提取的请求带 `Effort: off`，与问题改写一样；被输出上限截断的答案有自己的结果 `extract_truncated`。** HOST 在主步骤之外调模型的只有这两处，都不该思考。以前提取不说强度，`openai-responses` 上就按供应商的缺省思考：一半的输出 token 花在思考上，还占着 600 的上限，温度 0 也因此不发（D335）；思考或事实再多一点答案就被截断，而提取不看停止原因，记成"答的不是 JSON"，看不出是截断。**先解析，解不开而且停止原因是 `length` 才算截断**（`memfacts.ErrTruncated`，`Learn` 用 `errors.Is` 映射）：写完了完整 JSON、又啰嗦到上限的模型，事实照样存下，和以前一样；被截断的对象不会碰巧解开，外层没有闭合。解不开而停止原因是别的，还是 `extract_failed`。错误文字（在 `facts not learned` 那条警告里）带输出与思考的 token 数，不带成员说的话。`openai` 种类上，供应商没有写 `reasoningEffort: true`、模型也没有 `effort.off` 片段时，什么也不多发，请求体与以前逐字节相同（测试钉住），本机模型不受影响。运营方把 `off` 写成会思考的片段的，按片段来。 | 设计 §1、§6.1 |
+
+**别的种类，各一句：** `anthropic` 与 `gemini` 也按片段发强度，只有运营方给模型写了 `effort.off` 才有变化；`harness-worker` 从不转发强度，照旧可能思考；`off` 片段生效而条目写了 `dropParams: [temperature]` 的，提取的 `temperature: 0` 不再发；写了 `thinksByDefault` 的供应商，`facts.model` 匹配不到任何条目时没有 `off` 可发，仍会思考（主步骤会跳过这样的候选，提取不会）。
+
+**没有量的：** 关掉思考之后提取出的事实质量，只在一轮对话上看过（8 条对 8 条），没有在记忆的数据集上比较过。600 的上限不随 `maxFacts`（最多 20）变，很多条长事实在关掉思考之后仍可能被截断；现在看得见，没有改上限。
+
+**没有做：** 提取的用量记账（`Usage` 只进截断的那条错误文字，不进运行的账，那是"后台调用的成本算不算运行的"，另议）；给提取配强度的设置（只有两处，都该是 `off`）。仓库里没有规则读 `idp_host_memory_writes_total`，提取一直失败时的迹象是日志的警告与这个指标。
+
+**升级须知：** 没有迁移，退回上一版直接换程序。**提取用的模型如果不收 `none`，升级后每次提取都是 400**（以前什么都不发，是成功的）：`openai-responses` 上给它的 `effort.off` 写一个片段，`{reasoning: {effort: minimal}}` 或 `low`，或者换一个模型；`openai` 种类上，写了 `reasoningEffort: true` 的供应商从此对提取也发 `reasoning_effort: "none"`，它的模型不收的，去掉这个开关、按模型写片段（D142）。看 `idp_host_memory_writes_total{outcome="extract_failed"}` 有没有在升级后涨起来。
+
+**先跑红的测试：** `memfacts`：TestTheExtractionAsksTheResponsesAPINotToThink、TestTheExtractionAsksAChatModelNotToThinkOnlyWhereItKnowsHow（`reasoningEffort: true` 那一种）、TestOnlyAnAnswerThatTheLimitCutIsTruncated（截断的三种）、TestAnExtractionTheLimitCutIsKnownFromBothAPIs（截断的）；`cmiclient`：TestLearnTellsAnAnswerTheLimitCut（截断的）；`harness`：TestRememberSaysThatTheLimitCutAnExtraction。**护栏，改之前就是绿的：** 请求体逐字节相同（没说强度的，与只有别的档位的）、完整 JSON 加 `length` 照存、解不开而停止原因是别的仍是 `extract_failed`、TestAResponsesProviderMaySayWhatOffIs（配置）。
+
+**移除行（跑过：拿掉控制，指定的测试变红，再恢复）：**
+
+| 拿掉 | 变红 |
+| --- | --- |
+| 请求里的 `Effort` | TestTheExtractionAsksTheResponsesAPINotToThink、TestTheExtractionAsksAChatModelNotToThinkOnlyWhereItKnowsHow（`reasoningEffort: true`） |
+| 对停止原因 `length` 的判断 | TestOnlyAnAnswerThatTheLimitCutIsTruncated、TestAnExtractionTheLimitCutIsKnownFromBothAPIs、TestLearnTellsAnAnswerTheLimitCut、TestRememberSaysThatTheLimitCutAnExtraction |
+| 先解析（改成到了上限就不解析） | 前三个里完整 JSON 的那几种 |
+| 只有 `length` 才算（改成解不开就算） | TestOnlyAnAnswerThatTheLimitCutIsTruncated、TestLearnTellsAnAnswerTheLimitCut、TestLearnOutcomes |
+| 错误文字里的 token 数；`Learn` 里的映射 | 与第二行相同的四个；TestLearnTellsAnAnswerTheLimitCut、TestRememberSaysThatTheLimitCutAnExtraction |

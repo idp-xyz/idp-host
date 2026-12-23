@@ -1,8 +1,10 @@
 package harness
 
 import (
+	"bytes"
 	"context"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -304,5 +306,36 @@ func TestRememberFactsExtractionFailureNeverChangesTheRun(t *testing.T) {
 	m := runRemembered(t, e, cmiAgent(), user("hi"), nil)
 	if m.status != run.StatusCompleted {
 		t.Fatal(m.status)
+	}
+}
+
+type cutFactModel struct{}
+
+func (cutFactModel) Name() string { return "facts" }
+func (cutFactModel) Complete(context.Context, model.Request, func(model.Delta)) (*model.Response, error) {
+	r := &model.Response{StopReason: model.StopLength, Usage: model.Usage{CompletionTokens: 598, ReasoningTokens: 437}}
+	r.Message.Content = `{"facts":[{"key":"city","value":"Chengdu","statement":"PRIVATE-WORDS`
+	return r, nil
+}
+
+// D345: the operator can tell an extraction that the output limit cut from one that failed: by the metric, and by the log, which has the token counts and
+// nothing of what was said.
+func TestRememberSaysThatTheLimitCutAnExtraction(t *testing.T) {
+	e := setup(t)
+	var logs bytes.Buffer
+	e.h.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	_, c := newCMISpy(t, 201)
+	mt := &countMetrics{}
+	e.h.Metrics = mt
+	r := factRememberer(c, "facts")
+	r.Extractor = &memfacts.Extractor{Provider: cutFactModel{}, Model: "m"}
+	e.h.Remember = r
+	m := runRemembered(t, e, cmiAgent(), user("PRIVATE-WORDS"), nil)
+	if m.status != run.StatusCompleted || len(mt.outcomes) != 1 || mt.outcomes[0] != "extract_truncated" {
+		t.Fatalf("%s %v", m.status, mt.outcomes)
+	}
+	line := logs.String()
+	if !strings.Contains(line, `msg="facts not learned"`) || !strings.Contains(line, "outcomes=[extract_truncated]") || !strings.Contains(line, "598") || !strings.Contains(line, "437") || strings.Contains(line, "PRIVATE-WORDS") {
+		t.Fatalf("%s", line)
 	}
 }

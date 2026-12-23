@@ -46,6 +46,10 @@ type Extractor struct {
 	Timeout  time.Duration // default 20 s
 }
 
+// ErrTruncated is an answer that is not usable because the output limit cut it: the model was still writing, or thinking. An answer that is complete
+// although the limit was reached is no error.
+var ErrTruncated = errors.New("the output limit cut the model's answer")
+
 const instructions = `You extract facts about a user from ONE message they wrote to an assistant, for a memory store.
 Answer with JSON only: {"facts":[{"key":"...","value":"...","statement":"..."}]}
 
@@ -102,12 +106,17 @@ func (e *Extractor) Extract(ctx context.Context, message string, known []Known) 
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	temp := 0.0
-	resp, err := e.Provider.Complete(ctx, model.Request{Model: e.Model, Instructions: instructions, Temperature: &temp, MaxOutputTokens: 600,
+	// D345: no thinking, as for the question rewrite. The output limit counts it, and a request that names no effort thinks where the provider's default does.
+	resp, err := e.Provider.Complete(ctx, model.Request{Model: e.Model, Instructions: instructions, Temperature: &temp, MaxOutputTokens: 600, Effort: model.EffortOff,
 		Messages: []agui.Message{{Role: agui.RoleUser, Content: b.String()}}}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("extraction model: %w", err)
 	}
-	return Parse(resp.Message.Content, max)
+	facts, err := Parse(resp.Message.Content, max)
+	if err != nil && resp.StopReason == model.StopLength { // only now: a whole answer is taken although the model went on up to the limit
+		return nil, fmt.Errorf("%w (output tokens: %d, of them reasoning: %d): %w", ErrTruncated, resp.Usage.CompletionTokens, resp.Usage.ReasoningTokens, err)
+	}
+	return facts, err
 }
 
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }

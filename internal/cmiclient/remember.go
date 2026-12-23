@@ -260,12 +260,13 @@ func (r *Remember) token(bearer string) (string, error) {
 
 // Outcomes of learning facts, counted with the others in idp_host_memory_writes_total{outcome}.
 const (
-	OutcomeFactCreated   = "fact_created"   // a new fact
-	OutcomeFactUpdated   = "fact_updated"   // a new value closed the old one
-	OutcomeFactUnchanged = "fact_unchanged" // the CMI already held this value
-	OutcomeFactStale     = "fact_stale"     // the CMI holds a newer value than this statement (409)
-	OutcomeExtractFailed = "extract_failed" // the model call or its answer was unusable
-	OutcomeNoFacts       = "no_facts"       // the message states nothing to remember
+	OutcomeFactCreated      = "fact_created"      // a new fact
+	OutcomeFactUpdated      = "fact_updated"      // a new value closed the old one
+	OutcomeFactUnchanged    = "fact_unchanged"    // the CMI already held this value
+	OutcomeFactStale        = "fact_stale"        // the CMI holds a newer value than this statement (409)
+	OutcomeExtractFailed    = "extract_failed"    // the model call or its answer was unusable
+	OutcomeExtractTruncated = "extract_truncated" // the output limit cut the model's answer before its JSON was complete (D345)
+	OutcomeNoFacts          = "no_facts"          // the message states nothing to remember
 )
 
 // factBody is the request of POST /v1/memory/facts: a MemoryRecord's writer part plus key and value.
@@ -348,6 +349,9 @@ func (r *Remember) Learn(ctx context.Context, x Exchange, subjectToken func(cont
 		return []string{OutcomeAuthFailed}, err
 	}
 	facts, err := r.Extractor.Extract(ctx, Cut(x.Message, r.maxChars()), r.known(ctx, first, x.Subject))
+	if errors.Is(err, memfacts.ErrTruncated) {
+		return []string{OutcomeExtractTruncated}, err
+	}
 	if err != nil {
 		return []string{OutcomeExtractFailed}, err
 	}
