@@ -4,6 +4,7 @@ package integration
 // seen (section 7 of the design), applied mechanically. An interval that holds zero reads "没看出差别", whatever the average says.
 
 import (
+	"cmp"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -330,6 +331,37 @@ func evalReport(all []evalResult, unreadable int) string {
 	if len(keys) == 0 {
 		line("- 没有。")
 	}
+	b.WriteString(wrongAnswers(results))
+	return b.String()
+}
+
+// wrongAnswers is the last section: every graded run that is not all right, with the answer it should have given and the one it gave. It is there to be read:
+// a grader that does not know a way of writing a right answer shows here (the pilot had one).
+func wrongAnswers(results []evalResult) string {
+	var b strings.Builder
+	b.WriteString("\n## 五、判错的回答\n\n")
+	wrong := slices.DeleteFunc(slices.Clone(results), func(r evalResult) bool { return r.AllRight })
+	if len(wrong) == 0 {
+		fmt.Fprintf(&b, "有效运行 %d 次，全部全对。\n", len(results))
+		return b.String()
+	}
+	fmt.Fprintf(&b, "有效运行 %d 次，其中 %d 次没有全对。\n", len(results), len(wrong))
+	arms := []string{armSingle, armText, armStructured}
+	slices.SortStableFunc(wrong, func(x, y evalResult) int {
+		return cmp.Or(slices.Index(doctasks.Classes, x.Class)-slices.Index(doctasks.Classes, y.Class), strings.Compare(x.Task, y.Task), slices.Index(arms, x.Arm)-slices.Index(arms, y.Arm), x.Rep-y.Rep)
+	})
+	for _, r := range wrong {
+		wrote := strings.Join(strings.Fields(r.Answer), " ") // one line, whatever the model put after it
+		switch {
+		case wrote == "" && r.Failure != "":
+			wrote = "（没有答案行；失败 " + r.Failure + "）"
+		case wrote == "":
+			wrote = "（没有答案行）"
+		case !r.Answered:
+			wrote += "（读不出来）"
+		}
+		fmt.Fprintf(&b, "\n### %s，%s，第 %d 遍：%s\n\n    标准  %s\n    模型  %s\n    记录  %s\n", r.Task, r.Arm, r.Rep, strings.Join(r.Wrong, "、"), r.Right, wrote, r.Transcript)
+	}
 	return b.String()
 }
 
@@ -502,6 +534,69 @@ func TestTheReportAppliesTheRuleOfTheDefault(t *testing.T) {
 		}
 	}
 	contains(t, evalReport(mixed, 0), "L 单查的得分低 15.0 个百分点")
+}
+
+// With the three arms in one file each of the two that delegate is judged against the one that does not, on its own numbers, and the second rule compares the two.
+func TestTheReportComparesThreeArms(t *testing.T) {
+	all, none := [4]float64{1, 1, 1, 1}, [4]float64{}
+	var results []evalResult
+	for _, class := range doctasks.Classes {
+		results = slices.Concat(results, evalLines(class, armSingle, none, 20000, 60), evalLines(class, armText, none, 40000, 90), evalLines(class, armStructured, all, 44000, 90))
+	}
+	r := evalReport(results, 0)
+	contains(t, r, "### multi-text 减 single", "### multi-structured 减 single", "### multi-structured 减 multi-text", "**把 structured 改成缺省**。总得分 +50.0 个百分点（更高），token 是 multi-text 的 1.10 倍")
+	for _, class := range doctasks.Classes {
+		if got := verdictOf(t, r, evalClassNames[class]+"，multi-text"); !strings.Contains(got, "**推荐单智能体**。全对率 +0.0") || !strings.Contains(got, "token 是 2.0 倍") {
+			t.Error(got)
+		}
+		if got := verdictOf(t, r, evalClassNames[class]+"，multi-structured"); !strings.Contains(got, "**推荐 multi-structured**。全对率 +100.0") || !strings.Contains(got, "token 是 2.2 倍") {
+			t.Error(got)
+		}
+	}
+	if n := strings.Count(r, "，multi-text：**"); n != 4 || strings.Count(r, "，multi-structured：**") != 4 {
+		t.Errorf("%d verdicts on multi-text:\n%s", n, r)
+	}
+}
+
+// The answers that were wrong are at the end, in the order of the tasks, the arms and the repetitions, as they were written.
+func TestTheReportListsTheWrongAnswers(t *testing.T) {
+	wrong := func(task, arm string, rep int, answer string) evalResult {
+		return evalResult{Task: task, Class: task[:1], Arm: arm, Rep: rep, Model: "m", Setup: arm, Wrong: []string{"供应商", "合计"}, Answered: true, Answer: answer, Right: `答案：{"供应商":["甲"],"合计":1}`,
+			Status: "COMPLETED", Transcript: "transcripts/" + task + ".json"}
+	}
+	fine := wrong("P1", armText, 1, "答案：{}")
+	fine.AllRight, fine.Wrong = true, nil
+	void := wrong("P2", armText, 1, "")
+	void.Infra = "status_429"
+	silent, failed := wrong("L1", armSingle, 1, ""), wrong("C2", armSingle, 1, "")
+	silent.Answered, failed.Answered, failed.Failure = false, false, "RUN_TIMEOUT"
+	r := evalReport([]evalResult{wrong("X1", armSingle, 1, "答案：a"), silent, wrong("P1", armStructured, 1, "答案：b"), wrong("P1", armSingle, 2, "答案：```json\n{\"合计\": 2}\n```"), void, failed, fine, wrong("P1", armSingle, 1, "答案：c")}, 0)
+	_, r, ok := strings.Cut(r, "\n## 五、判错的回答\n")
+	want := `
+有效运行 7 次，其中 6 次没有全对。
+
+### P1，single，第 1 遍：供应商、合计
+
+    标准  答案：{"供应商":["甲"],"合计":1}
+    模型  答案：c
+    记录  transcripts/P1.json
+
+### P1，single，第 2 遍：供应商、合计
+
+    标准  答案：{"供应商":["甲"],"合计":1}
+` + "    模型  答案：```json {\"合计\": 2} ```" + `
+    记录  transcripts/P1.json
+
+### P1，multi-structured，第 1 遍：供应商、合计
+`
+	if !ok || !strings.HasPrefix(r, want) {
+		t.Errorf("%s\nwant\n%s", r, want)
+	}
+	contains(t, r, "### C2，single，第 1 遍：供应商、合计\n\n    标准  答案：{\"供应商\":[\"甲\"],\"合计\":1}\n    模型  （没有答案行；失败 RUN_TIMEOUT）\n", "    模型  （没有答案行）\n")
+	if at := strings.Index(r, "### C2"); at < strings.Index(r, "### P1") || at > strings.Index(r, "### L1") || strings.Index(r, "### L1") > strings.Index(r, "### X1") || strings.Contains(r, "P2") {
+		t.Errorf("the order: %s", r)
+	}
+	contains(t, evalReport([]evalResult{fine}, 0), "## 五、判错的回答\n\n有效运行 1 次，全部全对。\n")
 }
 
 // Files that say little: nothing at all, one arm, one task in each class (the pilot), runs that do not count, and lines of two setups.

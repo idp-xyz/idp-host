@@ -51,7 +51,7 @@ func TestTheCorpusHasTheShapeOfTheDesign(t *testing.T) {
 		if n := len(task.Sources); n < want[task.Class][0] || n > want[task.Class][1] {
 			t.Errorf("%s has %d documents", task.ID, n)
 		}
-		if g := task.Grade(rightAnswer(task)); !g.AllRight {
+		if g := task.Grade(task.RightAnswer()); !g.AllRight {
 			t.Errorf("%s: its own answer is graded %+v", task.ID, g)
 		}
 	}
@@ -415,16 +415,6 @@ func TestTheToolsAnswerAndRefuse(t *testing.T) {
 	if out, bad := search(map[string]any{"query": "zzz"}); bad || !strings.Contains(out, "没有找到") {
 		t.Errorf("%v %s", bad, out)
 	}
-}
-
-// rightAnswer is the answer line of a task as it should be.
-func rightAnswer(task Task) string {
-	m := map[string]any{}
-	for _, f := range task.Answer {
-		m[f.Name] = f.Want
-	}
-	b, _ := json.Marshal(m)
-	return AnswerMark + string(b)
 }
 
 func TestTheGrader(t *testing.T) {

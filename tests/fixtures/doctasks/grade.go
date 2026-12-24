@@ -2,6 +2,7 @@ package doctasks
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"regexp"
 	"slices"
@@ -76,6 +77,19 @@ func withoutThousands(s string) string {
 		b.WriteByte(s[i])
 	}
 	return b.String()
+}
+
+// RightAnswer is the answer line of the task as it should be.
+func (t *Task) RightAnswer() string {
+	var b strings.Builder
+	for i, f := range t.Answer {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		want, _ := json.Marshal(f.Want)
+		fmt.Fprintf(&b, "%q:%s", f.Name, want)
+	}
+	return AnswerMark + "{" + b.String() + "}"
 }
 
 func (f Field) right(got any) bool {

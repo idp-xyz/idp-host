@@ -1,8 +1,8 @@
 package integration
 
 // The delegation evaluation (the platform's docs/adr/delegation-eval-design.md): the same sixteen questions about invented documents (tests/fixtures/doctasks)
-// answered by one agent alone and by an agent that may delegate to a sub-agent, on the real HOST with a real model. It is skipped, in CI too, unless the first
-// three are given:
+// answered by one agent alone (single) and by an agent that may delegate to a sub-agent, in one text (multi-text) or in a structured brief (multi-structured,
+// D420), on the real HOST with a real model. It is skipped, in CI too, unless the first three are given:
 //
 //	IDP_EVAL_DELEGATION_URL       base URL of a provider of kind openai-responses (https://api.openai.com/v1)
 //	IDP_EVAL_DELEGATION_MODEL     the model of every agent (gpt-5.5)
@@ -10,13 +10,21 @@ package integration
 //	IDP_EVAL_OUT                  an absolute directory: results.jsonl (one line a run), transcripts/ and report.md. An evaluation that was interrupted goes
 //	                              on where it was: the runs that have a line are not made again
 //	IDP_EVAL_PROXY                HTTP proxy for the provider's requests only
-//	IDP_EVAL_TASKS, IDP_EVAL_ARMS comma-separated, default all (P1,C1,L1,X1; single,multi-text)
+//	IDP_EVAL_TASKS, IDP_EVAL_ARMS comma-separated, default all (P1,C1,L1,X1; single,multi-text,multi-structured)
 //	IDP_EVAL_REPS                 how often each task is run in each arm (default 2)
 //	IDP_EVAL_PARALLEL             runs at the same time (default 2, which is also the most)
 //	IDP_EVAL_MAX_TOKENS           no run is started once the lines of the file add up to this many tokens (default 5000000)
 //	IDP_EVAL_REPORT=1             TestDelegationEvalReport writes report.md from results.jsonl; it needs IDP_EVAL_OUT and nothing else
 //
-// It needs PostgreSQL as every test here does, and a -timeout longer than the go tool's ten minutes: no run is started that could pass it.
+// It needs PostgreSQL as every test here does, and a -timeout longer than the go tool's ten minutes: no run is started that could pass it. The whole evaluation
+// is 96 runs, sixteen tasks in three arms twice, about forty thousand tokens each in the pilot; with what the pilot used it is to stay under five million:
+//
+//	IDP_EVAL_DELEGATION_URL=https://api.openai.com/v1 IDP_EVAL_DELEGATION_MODEL=gpt-5.5 IDP_EVAL_DELEGATION_KEY_FILE=... IDP_EVAL_OUT=... IDP_EVAL_MAX_TOKENS=4680000 \
+//	    go test -count=1 -v -timeout 3h -run '^TestDelegationEval$' ./tests/integration
+//
+// The report, whose last section has every answer that was wrong beside the right one:
+//
+//	IDP_EVAL_REPORT=1 IDP_EVAL_OUT=... go test -count=1 -v -run '^TestDelegationEvalReport$' ./tests/integration
 
 import (
 	"bufio"
@@ -107,8 +115,9 @@ const (
 
 // evalArm is one way of working.
 type evalArm struct {
-	name string
-	team bool // it may delegate to the researcher
+	name  string
+	team  bool   // it may delegate to the researcher
+	brief string // how it gives the researcher its task (D420): "" is one text
 }
 
 const (
@@ -117,16 +126,16 @@ const (
 	armStructured = "multi-structured"
 )
 
-// evalArms are the arms this HOST can run. multi-structured is missing: the field of the release that asks for structured delegation (brief, D420) does not
-// exist here yet. When it does, add {name: armStructured, team: true} and set the field in definition; the report knows the arm already.
-var evalArms = []evalArm{{name: armSingle}, {name: armText, team: true}}
+// evalArms are the arms. The two that delegate have the same words and the same researcher, and differ in the brief alone; what the HOST makes of it (the
+// parameters of the tool, the headings, its note on what came back: D421, D422) is what is compared.
+var evalArms = []evalArm{{name: armSingle}, {name: armText, team: true}, {name: armStructured, team: true, brief: agent.BriefStructured}}
 
 // definition is the release of the arm's agent, the one place where arms differ.
 func (a evalArm) definition(mdl string) agent.Definition {
 	d := evalDefinition(mdl, evalBase)
 	if a.team {
 		d.Instructions += "\n\n" + evalDelegation
-		d.Subagents = []agent.SubagentRef{{Name: evalResearcher, Description: evalResearcherIs}}
+		d.Subagents = []agent.SubagentRef{{Name: evalResearcher, Description: evalResearcherIs, Brief: a.brief}}
 	}
 	return d
 }
@@ -230,8 +239,9 @@ type evalResult struct {
 	AllRight bool     `json:"allRight"`
 	Score    float64  `json:"score"`
 	Wrong    []string `json:"wrong,omitempty"`
-	Answered bool     `json:"answered"` // it has an answer line that can be read
-	Answer   string   `json:"answer"`   // the answer line as written
+	Answered bool     `json:"answered"`        // it has an answer line that can be read
+	Answer   string   `json:"answer"`          // the answer line as written
+	Right    string   `json:"right,omitempty"` // the answer line as it should be, where a field is wrong
 
 	InputTokens     int64   `json:"inputTokens"`
 	CachedTokens    int64   `json:"cachedTokens"`
@@ -525,6 +535,9 @@ func (v *evaluation) run(item evalItem) (*evalResult, error) {
 		}
 		g := task.Grade(answer)
 		r.AllRight, r.Score, r.Wrong, r.Answered, r.Answer = g.AllRight, g.Score, g.Wrong, g.Read, g.Line
+		if !g.AllRight {
+			r.Right = task.RightAnswer()
+		}
 	}
 	// the transcript is there before the line that names it
 	b, err := indented(map[string]any{"result": r, "question": task.Question, "want": task.Answer, "runs": tree})
