@@ -180,6 +180,12 @@ func hostCode(text, args string) string {
 	if strings.HasPrefix(text, fileNameRefusal) {
 		return "file_name_refused" // its own code: a name's shape is not a blocked word, and does not count as one (D262)
 	}
+	if strings.HasPrefix(text, refusalInternalRead) { // D354: whatever tools it goes on to name
+		return refusedInternalRead
+	}
+	if text == refusalAddressLimit {
+		return refusedAddressLimit
+	}
 	return shortHash(normalise(text, args))
 }
 

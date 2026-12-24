@@ -232,6 +232,8 @@ type ChildRunInput struct {
 	ExternalTools map[string][]string
 	// Traceparent is the trace context of the span of the parent's turn that delegated (D57); the child's turn continues it.
 	Traceparent string
+	// InternalDataRead: the parent had read internal data when it delegated (D352). The task text may carry it, so the child starts marked.
+	InternalDataRead bool
 }
 
 // ChildOutcome is what a parent learns of a finished (or still running) child run.
@@ -293,6 +295,9 @@ type Input struct {
 	// ContextNumbered: the first package of the run was numbered (D69-15), even if it had no knowledge item to give a number to, so a
 	// refresh of it numbers what it brings in and neutralises it (D70). Stored with the run; not part of the contract.
 	ContextNumbered bool `json:"contextNumbered,omitempty"`
+	// InternalData says whether the run started as one that has read internal data, and why (D349): InternalNone or one of the Internal* reasons. The store
+	// writes it when it creates the run, after the request's digest is taken; it is not part of the contract. Read it with InternalDataRead.
+	InternalData string `json:"internalData,omitempty"`
 }
 
 // ToolExecutionCaller: the caller executes every tool. The run offers the model only the caller's

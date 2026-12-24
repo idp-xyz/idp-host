@@ -428,6 +428,10 @@ const (
 	// CustomSurfaceChecked (D305): an evaluation run's answer passed the checks of a surface and nothing was fetched: {catalog, spec, sources: []}.
 	CustomSurfaceChecked = "idp.host/surface.checked"
 	CustomToolDenied     = "idp.host/tool.denied"
+	// CustomInternalDataRead: the run counts from now on as one that has read internal data (D354), so the guarded tools of its gateway are held to those
+	// that stay: {reason, toolCallId?, tool?}. reason is one of the run.Internal* words; the call is there when it is one that did it. Written when it happens, or at the start
+	// of a run that was created so, and only for a run that is offered a guarded tool.
+	CustomInternalDataRead = "idp.host/internal_data.read"
 	// CustomToolLoop: a tool failed the same way again and again (D152-D154): {tool, class, code, count, action (advise | withdraw)}. It never
 	// carries the text of the error.
 	CustomToolLoop = "idp.host/tool.loop"

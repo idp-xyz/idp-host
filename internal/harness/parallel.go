@@ -127,6 +127,15 @@ launch:
 			skipFrom = i // nothing new is started (D47), and nothing after a deadline or a cancel (D46)
 			break
 		}
+		if t.held(tc.Tool, false) { // D351: as execute judges it
+			outs[i] = t.heldOutcome(tc)
+			close(ready[i])
+			continue
+		}
+		if err := t.sending(tc); err != nil {
+			launchErr, skipFrom = err, i
+			break
+		}
 		if tc.Tool == agent.ResourceReadTool && t.resources != nil {
 			state, result, errText := t.resourceResult(tc)
 			outs[i] = callOutcome{state: state, result: result, errText: errText, ok: state == run.CallDone}

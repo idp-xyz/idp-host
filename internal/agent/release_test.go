@@ -356,3 +356,50 @@ func TestKnowledgeToolsAndRewriteAreSwitchesOfTheContextPolicy(t *testing.T) {
 		t.Error("nothing is on without context.cmi, or without the switch")
 	}
 }
+
+// D357: package off keeps the knowledge tools and leaves the package at run creation out. What only says something about that package is refused beside it.
+func TestAContextWithoutThePackage(t *testing.T) {
+	with := func(change func(c *ContextPolicy)) error {
+		d := Definition{Instructions: "x", Model: ModelProfile{Provider: "p", Model: "m"}, Context: ContextPolicy{CMI: true, Package: PackageOff, Tools: []string{KnowledgeSearchTool}}}
+		if change != nil {
+			change(&d.Context)
+		}
+		d.Normalize()
+		return d.Validate()
+	}
+	for name, change := range map[string]func(c *ContextPolicy){
+		"alone":                       nil,
+		"what the tools read as well": func(c *ContextPolicy) { c.Purpose, c.Sources, c.MaxItems = "assistant", []string{"handbook"}, 5 },
+		"a rewrite that is off":       func(c *ContextPolicy) { c.Rewrite = RewriteOff },
+		"on, said": func(c *ContextPolicy) {
+			c.Package, c.Tools, c.OnStale, c.Rewrite = PackageOn, nil, "refresh", RewriteModel
+		},
+	} {
+		if err := with(change); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	for name, c := range map[string]struct {
+		change func(c *ContextPolicy)
+		says   string
+	}{
+		"another word":        {func(c *ContextPolicy) { c.Package = "none" }, "context.package"},
+		"without cmi":         {func(c *ContextPolicy) { *c = ContextPolicy{Package: PackageOff} }, "context.cmi"},
+		"nothing reads it":    {func(c *ContextPolicy) { c.Tools = nil }, "context.tools"},
+		"a stale package":     {func(c *ContextPolicy) { c.OnStale = "refresh" }, "context.onStale"},
+		"a stale one, stated": {func(c *ContextPolicy) { c.OnStale = "continue" }, "context.onStale"},
+		"a failed package":    {func(c *ContextPolicy) { c.OnError = "fail" }, "context.onError"},
+		"a rewritten query":   {func(c *ContextPolicy) { c.Rewrite = RewriteModel }, "context.rewrite"},
+		"its size":            {func(c *ContextPolicy) { c.MaxTokens = 1000 }, "context.maxTokens"},
+		"its kinds":           {func(c *ContextPolicy) { c.Kinds = []string{"knowledge"} }, "context.kinds"},
+	} {
+		if err := with(c.change); err == nil || !strings.Contains(err.Error(), c.says) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	on := ContextPolicy{CMI: true}
+	off := ContextPolicy{CMI: true, Package: PackageOff, Tools: KnowledgeTools}
+	if !on.ResolvesPackage() || off.ResolvesPackage() || !off.HasKnowledgeTools() || (ContextPolicy{}).ResolvesPackage() {
+		t.Error("only a policy with cmi and without package off resolves one")
+	}
+}

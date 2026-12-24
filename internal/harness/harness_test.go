@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -47,10 +48,12 @@ type memStore struct {
 	children   map[string]*run.ChildOutcome
 	inputs     map[string]run.ChildRunInput
 	refuse     error
-	released   int           // how many times the claim was given up (D47)
-	sources    run.SourceSet // D49: the run's sources, as the real store keeps them
-	next       int           // D70: the run tree's counter (0 = not started: the first number is 1)
-	numberings int           // how many answers took numbers
+	released   int             // how many times the claim was given up (D47)
+	sources    run.SourceSet   // D49: the run's sources, as the real store keeps them
+	next       int             // D70: the run tree's counter (0 = not started: the first number is 1)
+	numberings int             // how many answers took numbers
+	flowErr    error           // what DataFlow answers instead (D353)
+	notMember  map[string]bool // the user messages that no member wrote (D355)
 }
 
 func newMem(def agent.Definition, msgs []agui.Message, input run.Input) *memStore {
@@ -342,6 +345,39 @@ func (m *memStore) ChildOutcome(_ context.Context, _ *run.Claim, childID string)
 	out, ok := m.children[childID]
 	if !ok {
 		return nil, errors.New("no such child")
+	}
+	return out, nil
+}
+
+// DataFlow is the real store's reading of the run's own rows (D350, D355, D356).
+func (m *memStore) DataFlow(_ context.Context, _ *run.Claim, addresses bool) (*run.DataFlow, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.check(); err != nil {
+		return nil, err
+	}
+	if m.flowErr != nil {
+		return nil, m.flowErr
+	}
+	out := &run.DataFlow{}
+	for _, c := range m.calls {
+		if slices.Contains(run.SentStates, c.State) {
+			out.Sent = append(out.Sent, run.SentCall{Tool: c.Tool, Frontend: c.State == run.CallFrontend})
+		}
+	}
+	if !addresses {
+		return out, nil
+	}
+	out.MemberMessages = map[string]bool{}
+	for _, msg := range m.rc.Messages {
+		if msg.Role == agui.RoleUser && !m.notMember[msg.ID] {
+			out.MemberMessages[msg.ID] = true
+		}
+	}
+	for _, e := range m.events {
+		if v, ok := e["value"].(map[string]any); ok && e["name"] == agui.CustomConfirmationRequired && v["internalDataRead"] == true && (v["addressOrigin"] == run.AddressAgent || v["addressOrigin"] == run.AddressInternal) {
+			out.Asked++
+		}
 	}
 	return out, nil
 }

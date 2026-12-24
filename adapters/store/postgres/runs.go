@@ -48,6 +48,10 @@ type CreateRunInput struct {
 	// resolved (or why it was skipped), appended right after RUN_STARTED
 	ContextPackageID string
 	Extra            []agui.Event
+	// D349: what the store does not see in the rest of the request and needs to say whether the run starts as one that has read internal data: that files of the request were
+	// withheld from it (D43), and the patterns of the tools whose results are public, by gateway, to judge the calls of the thread's earlier runs.
+	FilesWithheld     bool
+	PublicResultTools map[string][]string
 }
 
 const runCols = `tenant_id::text, id, thread_id, agent_id::text, release_id::text, release_digest, owner, status, idempotency_key, input, step_count, event_seq,
@@ -227,6 +231,12 @@ func (s *Store) CreateRun(ctx context.Context, tenant string, in CreateRunInput)
 			if active > 0 {
 				return fail("CONFLICT", "a run is still in progress on this thread")
 			}
+			// D349: what the thread's earlier runs did decides how this one starts; read under the thread's lock (no run of it can begin or end meanwhile) and before the turn
+			// of the tenant's creations, which the reading does not need
+			threadRead, err := threadReadInternal(ctx, tx, threadID, in.PublicResultTools)
+			if err != nil {
+				return err
+			}
 			// governance (D15, D320): concurrency, the tenant's and the owner's, and the daily token budget
 			policy, err := policyOf(ctx, tx, tenant)
 			if err != nil {
@@ -335,6 +345,7 @@ func (s *Store) CreateRun(ctx context.Context, tenant string, in CreateRunInput)
 			input := in.Input // (a copy: the idempotency hash above was taken of the request without the image message)
 			_, fresh = attachImages(runID, &input, fresh)
 			input.EarlierImages, input.EarlierPlaces = in.Past.Images, in.Past.Places
+			input.InternalData = startsWith(in, doc, fresh, threadRead) // D349: after the digest too, or a request sent again would conflict with itself
 			inputRaw, _ := json.Marshal(input)
 			dbNow, err := s.clock(ctx, tx) // D267: the deadline is the database's clock plus the limit: it is what the sweeper judges by
 			if err != nil {
@@ -1340,6 +1351,10 @@ func (s *Store) CreateChildRun(ctx context.Context, c *run.Claim, in run.ChildRu
 			hash, err := canonical.Digest(map[string]any{"agent": ag.ID, "messages": []agui.Message{msg}, "input": input, "release": releaseID, "executionRef": parent.ExecutionRef})
 			if err != nil {
 				return err
+			}
+			input.InternalData = run.InternalNone // D352: stored after the digest, as CreateRun does
+			if in.InternalDataRead || parent.Input.InternalDataRead() != "" {
+				input.InternalData = run.InternalParent
 			}
 			inputRaw, _ := json.Marshal(input)
 			dbNow, err := s.clock(ctx, tx)

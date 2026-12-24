@@ -84,6 +84,9 @@ type Store interface {
 	// sub-agent runs (D22)
 	CreateChildRun(ctx context.Context, c *run.Claim, in run.ChildRunInput) (*run.Run, error)
 	ChildOutcome(ctx context.Context, c *run.Claim, childID string) (*run.ChildOutcome, error)
+	// DataFlow reads from the run's stored rows what the data-flow rule needs at a claim (D350): the calls that were sent and, with addresses, which user
+	// messages of the thread a member wrote and how often the run asked for an address nobody else had (D355, D356).
+	DataFlow(ctx context.Context, c *run.Claim, addresses bool) (*run.DataFlow, error)
 }
 
 // Gateway is one configured MCP Infrastructure gateway.
@@ -112,6 +115,9 @@ type Gateway struct {
 	Deliveries []Delivery
 	// DataTools are the names of the tools a surface release may read data from (ADR-0001 D300): the operator names each one.
 	DataTools []string
+	// The data-flow rule (D347): patterns of the tools whose results are public web content (a call of any other tool is an internal one), patterns of the tools
+	// that are held once a run has read internal data, and the exact names of those that such a run may still call.
+	PublicResultTools, GuardedTools, AfterInternalTools []string
 }
 
 // credentialLeeway: a delegated credential this close to its expiry is renewed before a gateway call.
@@ -349,6 +355,7 @@ type turn struct {
 	resumed        bool                                 // the run had taken steps before this claim: image.shown says so
 	imageHints     []imageHint                          // where this step's messages have the lines that stand for the images of earlier messages (D342)
 	lastImages     *imageUsage                          // what the request that was answered carried of images, for the usage event
+	flow           flowState                            // whether the run has read internal data, and what follows (D347)
 }
 
 // imageUsage is what is recorded of a request with images in place of the correction of D52 (D206): the estimate of the images and what the
@@ -428,6 +435,7 @@ func (h *Harness) Run(ctx context.Context, c *run.Claim) (err error) {
 	t = &turn{h: h, ctx: ctx, claim: c, rc: rc, def: rc.Release.Effective(), messages: rc.Messages, stop: run.StopChan(ctx), frontend: map[string]bool{}, visible: map[string]bool{}, external: map[string]bool{}, marked: map[string]bool{}, gatewayExt: map[string]bool{}, repeatable: map[string]bool{}, readOnly: map[string]bool{}, openWorld: map[string]bool{}, memberText: map[string]bool{},
 		subagents: map[string]agent.EmbeddedSubagent{}, resources: rc.Release.OnDemandResources()}
 	t.resumed = rc.Run.StepCount > 0
+	t.flow.gw = h.Gateways[t.def.Tools.Gateway] // (before the tools of a run that gets none are taken away: the calls it sent earlier are still judged)
 	if t.noTools() {
 		if t.def.Output == nil && (len(t.def.Tools.Allow) > 0 || len(t.def.Context.Tools) > 0 || len(rc.Release.Subagents) > 0 || len(rc.Run.Input.Tools) > 0 || len(t.resources) > 0) {
 			// D192: the release was compiled when its candidates could think beside tools, and one no longer can: its tools are withheld, and the run says so
@@ -509,7 +517,13 @@ func (t *turn) proceed() error {
 	if t.stopping() {
 		return errStopped // boundary 1 (D47): nothing has been done yet
 	}
+	if err := t.flowLoad(); err != nil {
+		return err // D353: a run whose mark cannot be read does nothing
+	}
 	if err := t.prepareTools(); err != nil {
+		return err
+	}
+	if err := t.flowStarted(); err != nil {
 		return err
 	}
 	t.loopRebuild() // D152
@@ -1345,8 +1359,9 @@ func (t *turn) collect(tc run.ToolCall) error {
 
 // delegate creates the child run of a sub-agent call. The call rests as DELEGATED; a store refusal
 // (quota, missing release) becomes the tool's error result and the model continues. A remote
-// (A2A) agent is called synchronously instead: the answer is the tool result.
-func (t *turn) delegate(tc run.ToolCall) error {
+// (A2A) agent is called synchronously instead: the answer is the tool result. marked says that the run had read internal data
+// before this call: the task text may carry it, so the child starts marked (D352).
+func (t *turn) delegate(tc run.ToolCall, marked bool) error {
 	sub := t.subagents[tc.Tool]
 	var args struct {
 		Input string `json:"input"`
@@ -1385,7 +1400,7 @@ func (t *turn) delegate(tc run.ToolCall) error {
 		return t.answer(tc, run.CallDone, answer, "")
 	}
 	if _, err := t.h.Store.CreateChildRun(t.ctx, t.claim, run.ChildRunInput{ToolCallID: tc.ID, Agent: sub, Input: args.Input, Gateway: t.def.Tools.Gateway, ExternalTools: t.externalToolPatterns(),
-		Traceparent: observability.Traceparent(t.ctx)}); err != nil { // D57: the child's turn continues from this turn's span
+		Traceparent: observability.Traceparent(t.ctx), InternalDataRead: marked}); err != nil { // D57: the child's turn continues from this turn's span
 		if errors.Is(err, run.ErrFenced) || t.ctx.Err() != nil {
 			return err
 		}
@@ -1567,8 +1582,18 @@ func (t *turn) execute(tc run.ToolCall) (bool, error) {
 	if t.stopping() {
 		return false, errStopped // boundary 5 (D47): no call is started once the worker was told to stop; this one stays as it is
 	}
+	if t.held(tc.Tool, false) {
+		return t.settleOutcome(tc, t.heldOutcome(tc)) // D351: judged again right before it is sent: the row may be from before the run was marked, or from an older worker
+	}
+	if t.stageSvc[tc.Tool] != nil && t.lg != nil && t.lg.isWithdrawn(tc.Tool) {
+		return false, t.answerDenied(tc, t.withdrawnText()) // D268: the service was withdrawn: nothing stages again, the salvage included
+	}
+	marked := t.flow.read != ""
+	if err := t.sending(tc); err != nil {
+		return false, err
+	}
 	if _, ok := t.subagents[tc.Tool]; ok {
-		return true, t.delegate(tc)
+		return true, t.delegate(tc, marked)
 	}
 	if tc.Tool == agent.ResourceReadTool && t.resources != nil {
 		return true, t.readResource(tc)
@@ -1583,9 +1608,6 @@ func (t *turn) execute(tc run.ToolCall) (bool, error) {
 	}
 	if t.gateway == nil {
 		return false, t.answer(tc, run.CallFailed, "", "no gateway configured")
-	}
-	if t.stageSvc[tc.Tool] != nil && t.lg != nil && t.lg.isWithdrawn(tc.Tool) {
-		return false, t.answerDenied(tc, t.withdrawnText()) // D268: the service was withdrawn: nothing stages again, the salvage included
 	}
 	args, delivers, refusal, err := t.fileArguments(tc)
 	if err != nil {
@@ -2876,6 +2898,7 @@ func (t *turn) classify(step int, msg agui.Message) ([]run.ToolCall, []agui.Even
 	var events []agui.Event
 	var interrupts []map[string]any
 	now := h.Now()
+	internalBefore := false // D351: a call of this message that comes before is an internal one and was not refused
 	for i, call := range msg.ToolCalls {
 		args := call.Function.Arguments
 		if strings.TrimSpace(args) == "" {
@@ -2923,7 +2946,22 @@ func (t *turn) classify(step int, msg agui.Message) ([]run.ToolCall, []agui.Even
 			// before any confirmation is asked, and the rest of the run goes on
 			tc.State, tc.Result = run.CallDenied, "not run: the gateway now marks this tool as one that sends content outside the enterprise, and this run was created without its context being screened for such a tool; start a new run"
 			events = append(events, agui.Custom(agui.CustomToolDenied, map[string]any{"toolCallId": tc.ID, "tool": tc.Tool, "reason": tc.Result, "marked": true}))
-		case t.def.Confirmation.For(tc.Tool) == agent.ConfirmConfirm || t.hostRequiresConfirmation(tc.Tool):
+		case t.held(tc.Tool, internalBefore):
+			tc.State, tc.Result = run.CallDenied, t.internalReadText()
+			events = append(events, t.flowRefused(tc, refusedInternalRead))
+		case t.waitsForMember(tc.Tool):
+			read, origin := t.flow.read != "" || internalBefore, ""
+			if t.guarded(tc.Tool) {
+				origin = t.addressOrigin(canon) // D355
+			}
+			if read && unseen(origin) {
+				if t.flow.asked >= maxUnseenAddresses { // D356
+					tc.State, tc.Result = run.CallDenied, refusalAddressLimit
+					events = append(events, t.flowRefused(tc, refusedAddressLimit))
+					break
+				}
+				t.flow.asked++
+			}
 			tc.State = run.CallPendingConfirmation
 			tc.ConfirmationTTL = time.Duration(t.def.Limits.ConfirmationTimeoutSeconds) * time.Second
 			tc.ConfirmationExpiresAt = now.Add(tc.ConfirmationTTL) // (what the event shows: the store writes the one that counts, from the database's clock, D267)
@@ -2934,10 +2972,19 @@ func (t *turn) classify(step int, msg agui.Message) ([]run.ToolCall, []agui.Even
 			if t.def.Confirmation.For(tc.Tool) != agent.ConfirmConfirm {
 				required["requiredBy"] = "host" // D44: the HOST's configuration, not the release
 			}
+			if t.guarded(tc.Tool) {
+				required["internalDataRead"] = read
+				if origin != "" {
+					required["addressOrigin"] = origin
+				}
+			}
 			events = append(events, agui.Custom(agui.CustomConfirmationRequired, required))
 			interrupts = append(interrupts, map[string]any{"type": "confirmation", "toolCallId": tc.ID, "tool": tc.Tool, "arguments": json.RawMessage(canon), "expiresAt": tc.ConfirmationExpiresAt.UTC().Format(time.RFC3339)})
 		default:
 			tc.State = run.CallConfirmed
+		}
+		if tc.State != run.CallDenied && t.internal(tc.Tool) {
+			internalBefore = true
 		}
 		records = append(records, tc)
 	}
@@ -2984,6 +3031,9 @@ func (t *turn) dispatch(records []run.ToolCall, interrupts []map[string]any) (st
 			}
 		case run.CallFrontend:
 			frontend = true
+			if err := t.sending(tc); err != nil { // D350: its answer comes with a later run; the call goes out with this one
+				return "", err
+			}
 		}
 	}
 	if len(interrupts) > 0 {

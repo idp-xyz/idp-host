@@ -16,6 +16,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"idp-host/internal/agent"
 	"idp-host/internal/ctxwin"
 	"idp-host/internal/model"
 	"idp-host/internal/structout"
@@ -713,6 +714,13 @@ type Gateway struct {
 	Deliveries []Delivery `yaml:"deliveries"`
 	// DataTools are the exact names of the tools a surface release may read data from (ADR-0001 D300); empty: none.
 	DataTools []string `yaml:"dataTools"`
+	// The data-flow rule (ADR-0001 D347): once a run has read internal data, a guarded tool is called only when it is one of those that stay. The lists are used
+	// by name and nothing else. PublicResultTools are patterns of the tools whose RESULTS are public web content; a call of any other tool is an internal one
+	// (externalTools says something else: what a call sends out). GuardedTools are patterns of the tools the rule holds. AfterInternalTools are the exact names of the
+	// guarded tools that a run may still call afterwards; a guarded tool that is not on it is refused, one added later included.
+	PublicResultTools  []string `yaml:"publicResultTools"`
+	GuardedTools       []string `yaml:"guardedTools"`
+	AfterInternalTools []string `yaml:"afterInternalTools"`
 }
 
 // GatewayAuth is how the HOST authenticates to the gateway on the user's behalf.
@@ -1037,12 +1045,18 @@ func Load(path string) (*File, error) {
 			}
 			named[n] = true
 		}
-		for key, patterns := range map[string][]string{"externalTools": g.ExternalTools, "confirmTools": g.ConfirmTools, "neverResendTools": g.NeverResendTools, "sequentialTools": g.SequentialTools} {
+		for key, patterns := range map[string][]string{"externalTools": g.ExternalTools, "confirmTools": g.ConfirmTools, "neverResendTools": g.NeverResendTools, "sequentialTools": g.SequentialTools,
+			"publicResultTools": g.PublicResultTools, "guardedTools": g.GuardedTools} {
 			for _, pat := range patterns {
 				if _, err := pathpkg.Match(pat, ""); pat == "" || err != nil {
 					return nil, fmt.Errorf("gateway %s: %s pattern %q is not a valid tool name pattern", g.Name, key, pat)
 				}
 			}
+		}
+	}
+	for _, g := range f.Gateways {
+		if err := validateDataFlow(g); err != nil {
+			return nil, fmt.Errorf("gateway %s: %w", g.Name, err)
 		}
 	}
 	if f.ToolTimeoutSeconds < 0 {
@@ -1054,6 +1068,30 @@ func Load(path string) (*File, error) {
 		}
 	}
 	return &f, nil
+}
+
+// validateDataFlow refuses lists that would leave the data-flow rule open (D353): guarded tools with no word on what is public, everything public, and among the tools
+// that stay anything but the exact name of a guarded tool (a pattern would let in a tool that is added later).
+func validateDataFlow(g Gateway) error {
+	if len(g.GuardedTools) > 0 && len(g.PublicResultTools) == 0 {
+		return errors.New("guardedTools needs publicResultTools: without it no call is known not to read internal data")
+	}
+	for _, pat := range g.PublicResultTools {
+		if strings.Trim(pat, "*?") == "" {
+			return fmt.Errorf("publicResultTools pattern %q matches every tool: name the tools whose results are public web content", pat)
+		}
+	}
+	named := map[string]bool{}
+	for _, n := range g.AfterInternalTools {
+		if !dataToolRE.MatchString(n) || named[n] {
+			return fmt.Errorf("afterInternalTools entry %q is not one exact tool name, or is named twice", n)
+		}
+		if !agent.MatchesTool(g.GuardedTools, n) {
+			return fmt.Errorf("afterInternalTools entry %q is matched by no pattern of guardedTools", n)
+		}
+		named[n] = true
+	}
+	return nil
 }
 
 // validateDeliveries checks the delivery entries of a gateway (D268): every tool of an entry has the same target prefix (the part before the last "__"),

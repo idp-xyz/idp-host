@@ -372,15 +372,12 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 		if err != nil {
 			return fmt.Errorf("gateway %s: %w", g.Name, err)
 		}
-		var deliveries []harness.Delivery
-		for _, d := range g.Deliveries {
-			deliveries = append(deliveries, harness.Delivery{Stage: d.Stage, Commit: d.Commit, Discard: d.Discard})
-		}
-		if len(deliveries) == 0 {
+		if len(g.Deliveries) == 0 {
 			// D288: no delivery service configured: no tool of the gateway that delivers files is offered
 			log.Warn("gateway has no deliveries configured: the HOST offers none of its tools that deliver files", "gateway", g.Name)
 		}
-		gw := &harness.Gateway{Name: g.Name, Deliveries: deliveries, Endpoint: endpoint, ExternalTools: g.ExternalTools, ConfirmTools: g.ConfirmTools, DataTools: g.DataTools, NeverResendTools: g.NeverResendTools, ParallelCalls: g.ParallelCalls, SequentialTools: g.SequentialTools, Client: &mcpclient.Client{HTTP: mcpclient.NewHTTPClient(max(60*time.Second, cfg.ToolTimeout()+5*time.Second), tlsCfg), Info: mcpclient.ClientInfo{Name: "idp-host", Version: version}}}
+		gw := gatewayRules(g)
+		gw.Endpoint, gw.Client = endpoint, &mcpclient.Client{HTTP: mcpclient.NewHTTPClient(max(60*time.Second, cfg.ToolTimeout()+5*time.Second), tlsCfg), Info: mcpclient.ClientInfo{Name: "idp-host", Version: version}}
 		auth := api.GatewayAuth{Endpoint: endpoint, Client: gw.Client} // D51: the API reads the catalogue at run creation
 		switch g.Auth.Mode {
 		case "static":
@@ -545,7 +542,7 @@ func serve(log *slog.Logger, apiEnabled bool) error {
 		wg.Wait()
 		return nil
 	}
-	srvAPI := &api.API{OutputSettings: settings, Files: filePolicy, Store: store, Auth: verifier, Gateways: gatewayAuth, Providers: registry.Names(), Log: log, Metrics: metrics, Version: version, CMI: cmiClient, CMIKey: cmiKey, CMIToken: cmiToken, CMIAuth: cmiAuth, CreateBudget: createBudget}
+	srvAPI := &api.API{OutputSettings: settings, Files: filePolicy, PublicResultTools: publicResultTools(cfg.Gateways), Store: store, Auth: verifier, Gateways: gatewayAuth, Providers: registry.Names(), Log: log, Metrics: metrics, Version: version, CMI: cmiClient, CMIKey: cmiKey, CMIToken: cmiToken, CMIAuth: cmiAuth, CreateBudget: createBudget}
 	srvAPI.Surfaces = &harness.SurfaceRefresher{Gateways: gateways}             // D313: a member's refresh binds with the code and the gateways of the runs
 	for _, role := range strings.Split(env("IDP_HOST_MEMBER_ROLES", ""), ",") { // D68: who may have the knowledge tools; none configured: nobody
 		if role = strings.TrimSpace(role); role != "" {

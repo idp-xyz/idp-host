@@ -68,6 +68,9 @@ func (c ContextPolicy) KnowledgeToolOn(tool string) bool {
 // HasKnowledgeTools reports whether any of the knowledge tools is on.
 func (c ContextPolicy) HasKnowledgeTools() bool { return c.CMI && len(c.Tools) > 0 }
 
+// ResolvesPackage reports whether a run of the release gets a context package from the CMI when it is created (D32, D357).
+func (c ContextPolicy) ResolvesPackage() bool { return c.CMI && c.Package != PackageOff }
+
 // RewritesQuestion reports whether the release lets the HOST rewrite the first question of a thread that has earlier turns (D66).
 func (c ContextPolicy) RewritesQuestion() bool { return c.CMI && c.Rewrite == RewriteModel }
 
@@ -130,7 +133,16 @@ type ContextPolicy struct {
 	OnStale   string   `json:"onStale,omitempty"`   // continue (default) | refresh | fail: what a stale package means at a later step (CMI D24)
 	Tools     []string `json:"tools,omitempty"`     // the HOST's knowledge tools this release turns on: knowledge__search | knowledge__read | knowledge__find (D65)
 	Rewrite   string   `json:"rewrite,omitempty"`   // off (default) | model: the question of a thread with earlier turns is rewritten before the first retrieval (D66)
+	// Package is on (default) or off (D357): off leaves out the package at run creation and keeps the knowledge tools, so that a run starts without internal data and
+	// reads the CMI only when the model calls one of them.
+	Package string `json:"package,omitempty"`
 }
+
+// The values of ContextPolicy.Package.
+const (
+	PackageOn  = "on"
+	PackageOff = "off"
+)
 
 // Guards are the release's content guards.
 type Guards struct {
@@ -453,7 +465,7 @@ func (d *Definition) Validate() error {
 	if err := d.Evaluation.Validate(); err != nil {
 		bad("evaluation: %v", err)
 	}
-	if c := d.Context; c.CMI || c.Purpose != "" || c.MaxTokens != 0 || c.MaxItems != 0 || len(c.Kinds) > 0 || len(c.Sources) > 0 || c.OnError != "" || len(c.Tools) > 0 || c.Rewrite != "" {
+	if c := d.Context; c.CMI || c.Purpose != "" || c.MaxTokens != 0 || c.MaxItems != 0 || len(c.Kinds) > 0 || len(c.Sources) > 0 || c.OnError != "" || len(c.Tools) > 0 || c.Rewrite != "" || c.Package != "" {
 		if !c.CMI {
 			bad("context: settings need context.cmi = true")
 		}
@@ -485,6 +497,26 @@ func (d *Definition) Validate() error {
 		}
 		if c.Rewrite != "" && c.Rewrite != RewriteOff && c.Rewrite != RewriteModel {
 			bad("context.rewrite must be off or model")
+		}
+		switch c.Package {
+		case "", PackageOn:
+		case PackageOff: // D357: a setting that only says something about the package that is not resolved would look as if it did something
+			if len(c.Tools) == 0 {
+				bad("context.package off needs context.tools: nothing else would read the CMI")
+			}
+			for _, x := range []struct {
+				name string
+				set  bool
+				why  string
+			}{{"onError", c.OnError != "", "no package is resolved that could fail"}, {"onStale", c.OnStale != "", "there is no package that could go stale"},
+				{"rewrite", c.Rewrite == RewriteModel, "there is no first retrieval to rewrite the question for"},
+				{"maxTokens", c.MaxTokens != 0, "it is the budget of the package; the tools' results have the HOST's limit"}, {"kinds", len(c.Kinds) > 0, "the tools read knowledge only"}} {
+				if x.set {
+					bad("context.%s has no meaning with context.package off: %s", x.name, x.why)
+				}
+			}
+		default:
+			bad("context.package must be on or off")
 		}
 	}
 	if !validEffort(d.Model.Effort) {

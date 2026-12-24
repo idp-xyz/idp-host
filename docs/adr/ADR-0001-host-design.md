@@ -3542,3 +3542,58 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 | 失败记 `error` | TestAnExtractionsModelCallIsCounted（供应商失败） |
 | `worker.Metrics` 的方法与接口一致 | TestAnExtractionIsInTheExposition |
 | 没有报的种类没有系列 | TestExtractionCallsAreCounted |
+
+## 数据流向：读过内部数据之后，受管的工具只去成员逐个确认的地址（浏览器第 2 层，L2-4a；D347–D357；设计在平台仓库 `docs/adr/browser-layer2-design.md` v4，以它的第 6 节为准；契约 1.23.0 → 1.24.0 只增不改，没有迁移）
+
+起因：平台要有浏览器工具（`browser__*`，别处做）。网页可以劝模型把它知道的东西带出去。负责人 2026-12-24 定：浏览器工具与内部数据工具可以在同一个智能体里，**一次运行读过内部数据之后，浏览器只能去成员逐个确认的地址**，不能再跟链接、滚动、后退。由 HOST 在运行时强制。HOST 不认识浏览器：规则只看配置里的工具名字，Go 代码里没有任何浏览器工具的名字。
+
+保证的性质（照实写）：**经由受管的工具**，内部数据要到网页上只有一条路——写在成员看得到并点了"允许"的地址里。**不是"这次运行没有别的出口"**：已标记的运行照旧能在联网搜索的查询词里写任意文字、经能写的连接器或远端智能体发出去。
+
+| 条目 | 决定 | 来源 |
+| --- | --- | --- |
+| D347 | **按网关三张名单，只按名字用。** `publicResultTools`：**结果**是公开网页内容的工具（模式，`web__*`、`browser__*`）；`guardedTools`：受管的工具（模式，`browser__*`）；`afterInternalTools`：标记之后**还许用**的受管工具，逐个写全名。受管而不在最后一张上的，标记之后一律拒绝：以后加一个浏览器工具、没人去列，它是被拒的。三张都不配，除了每次运行多存一个值（D349）、每次认领多一次查询（D350），什么都不变：没有拒绝、没有事件、没有新字段。 | 设计 §6.2-1 |
+| D348 | **"内部调用"是 HOST 发出去的、不匹配 `publicResultTools` 的任何一个调用**（`run.InternalCall`，存储与 harness 共用一个函数）。HOST 自己的工具（`knowledge__*`、`agent__*`、`resource__*`）与调用方的前端工具**永远是**，不管名单怎么写、名字叫什么：前端工具的名字是调用方起的，可以叫 `web__x`。**不看 `externalTools` 与网关的"对外"标记**：那说的是调用会把内容送出去，连接器也是，它的结果却可能是私有的。 | 设计 §6.2-2 |
+| D349 | **每个智能体的每次运行在 `runs.input` 里存它开始时算不算读过内部数据**（`internalData`：`clean` 或第一个成立的原因）。按顺序：`attachments`（附件，留下的或扣下的，或以前的图）；`context`（`idp.workspace/action` 之外的任何上下文条目，CMI 的条目、"扣下了几条"的说明都算）；`context_refresh`（有 CMI 的包，哪怕是空的，而发布件写了 `onStale: refresh`：刷新来的条目只在那一个 worker 的内存里，下一次认领读回的是创建时的输入）；`execution_ref`；`a2a`（按幂等键的 `a2a:` 前缀认，旧的运行也认得出）；`caller_messages`（请求带来 HOST 没有的、角色不是 `user` 的消息；HOST 自己说过的话被客户端换了 id 送回来不算）；`earlier_run`（线程以前的某次运行不是 `clean`、没有这个值、值不认识，或发过内部调用）；`parent_run`（D352）。在 `CreateRun` 的线程锁之下算，写在幂等摘要**之后**，不然重放会与自己冲突。以前的运行发过的调用按**那次运行自己的发布件用的网关**的名单判断；那个网关没有名单，就没有公开的结果。评测运行存 `clean`。 | 设计 §6.2-3 |
+| D350 | **运行中：一个内部调用发出去之前就标上，不管结果如何**（`turn.sending`）；每次认领从 `tool_calls` 的行重新做出来（状态 EXECUTING、DONE、FAILED、DELEGATED、FRONTEND；认领只载入没做完的调用，所以另查一次，`Store.DataFlow`）。标记不会消失。被拒绝、被成员否决、过期的调用什么都没发出去，不算。HOST 开始处理之后自己拒绝的调用（参数不对、没有那个附件）行上是 FAILED，**也算**：内存里与从行里做出来的必须一样，否则换一个 worker，同一次运行的规则就变了。前端工具的调用在交给调用方时标。 | 设计 §6.2-4 |
+| D351 | **在 `classify` 里判（在要不要确认之前），在发出去之前再判一次**（`execute` 与同时执行的一组，`turn.held`）。`classify` 把一条消息里的调用一起判完才开始执行，所以除了"运行已标记"，还看**同一条消息里排在前面的某个调用是不是内部调用而且没被拒绝**（等确认的也算没被拒绝）。`[跟随, 内部]` 允许。再判一次是为旧 worker 留下的 CONFIRMED 行。 | 设计 §6.2-5、6 |
+| D352 | **子运行**：harness 把"父运行在这次委托**之前**已标记"交给 `CreateChildRun`，存进子运行的输入，每一层都往下传；存储另看父运行存着的值。父运行从发出委托起已标记。所以一条消息里委托两个，第二个的父运行已经因为第一个而标记：第二个子运行一开始就标着。 | 设计 §6.2-7 |
+| D353 | **关着失败**：查不到标记就结束这一轮（在问模型与任何工具之前），留给下一次认领；没有存的值或不认识的值按已标记（`not_recorded`）。HOST 拒绝启动：`guardedTools` 有而 `publicResultTools` 没有；`publicResultTools` 里有只由 `*` 与 `?` 组成的模式；`afterInternalTools` 里有通配、重复、或不匹配 `guardedTools` 的名字。 | 设计 §6.2-8 |
+| D354 | **说出来**：事件 `idp.host/internal_data.read {reason, toolCallId?, tool?}`，在变成已标记时写一次（创建时就标着的，在第一次认领时）；只有**给了受管工具**的运行写，对别的运行这个标记什么也不改变。被拒的调用是现成的 `idp.host/tool.denied`，原因码 `internal_data_read`；模型读到的话由配置拼出来：为什么、`afterInternalTools` 里它有的哪些要问成员、哪些不用。指标 `idp_host_internal_data_read_total{reason}` 与 `idp_host_internal_data_refused_total{reason}`。标记与它的那个调用是两次写入，worker 恰好死在中间时事件可能写两次。 | 设计 §6.2-9 |
+| D355 | **地址是谁写的。** 受管的工具要成员确认时，参数顶层的每个 http(s) 地址与线程里已有的文字比对，取第一个成立的：`member`（成员的消息）、`page`（公开网页的结果，而且在那个结果之前模型没有写过它）、`internal`（别的工具的结果，或运行的上下文）、否则 `agent`；几个地址说最靠不住的那个。`confirmation.required` 上带 `addressOrigin` 与 `internalDataRead`。**整个地址逐字相同才算**（`run.HasAddress`）：前后有别的地址字符、在另一个地址里面、大小写不同、被转义，都不算；出现在被截断处的（HOST 的上限、一页的一部分的末尾、`...` 与 `…`）也不算，因为模型能用起点挑截断在哪里。`user` 角色的消息只有成员写的才是 `member`：子运行的任务文字、A2A、流程发起的运行都不是。`page` 只认 HOST 自己写的、成功的结果：调用方带来的工具消息可以叫任何名字，失败的说明常常把问的东西重复一遍。**谁先有的算谁的**：公开的工具会重复问它的话（搜索结果里写着查询词），所以一个公开的结果里有这个地址、而在它之前模型已经写过——在自己的话里，或在某个调用的参数里（原文，与解码后任何一层的字符串：供应商会把 `/`、`&` 写成转义）——就不是 `page`；这里故意用最松的比对，模型写过的更长的地址里含着它也算写过。网页先给、模型后来再抓它，仍是 `page`；成员重复模型的地址，是 `member`。它的限度：公开的网页可以把模型送过去的东西解码（比如夹在抓取地址里的 base64）再写出来，那时这个地址仍是 `page`；但数据在抓取的那一刻已经经由联网工具出去了，那条路不归这条规则管（D347：只管受管的工具）。拿不准就是 `agent`。 | 设计 §6.3 |
+| D356 | **已标记的运行里，`agent` 与 `internal` 的地址至多请求 10 次确认**，之后的以 `address_limit` 拒绝，不问成员；`member` 与 `page` 的不限，没标记的运行不限。请求过几次从运行的事件里数，跨认领有效；成员否决的也算问过。 | 设计 §6.3 |
+| D357 | **发布件 `context.package: off`：知识工具照常可用，创建运行时不取上下文包。** 今天知识工具要 `context.cmi: true`，它在每次创建时取一个包，包里有一条就标记。核过：知识工具每次自己向 CMI 请求（`knowledgeCall`），编号来自线程的计数器（`lockCounter` 没有就建），开场的包取失败、工具照用的运行今天就有；成员的凭据照旧在创建时换、随运行密封；续编号、子智能体、`numbering()` 都不靠那个包。换凭据失败仍记 `context.skipped`。编译时拒绝只对那个包有意义的设置：`onError`、`onStale`、`rewrite: model`、`maxTokens`、`kinds`；也拒绝没有 `tools` 的（没有别的东西会去读 CMI）。`purpose`、`sources`、`maxItems` 对工具有效，照收。 | 设计 §6.4 |
+
+**各种来源（设计 §6.2 的表）对应的测试：** 附件、扣下的附件、以前的图、上下文条目、发布件指令与成员自己的字、非 `user` 消息、`executionRef`、A2A：TestWhatARunStartsWithIsStoredOnPostgres；CMI 的包（有条目、空、空而会刷新）：TestAPackageOfTheCMIMarksARunOnPostgres；以前的轮次（什么都没做、只上网、内部调用成功/失败/被否决、前端工具、旧版本）：TestARunStartsFromTheThreadsEarlierRunsOnPostgres；网关工具、连接器、内部工具的报错与超时、`web__*`：TestAnInternalCallMarksWhateverBecomesOfIt；知识工具、`resource__read`、子智能体：TestTheHostsOwnToolsAreInternal；前端工具：TestTheCallsOfOneMessageAreJudgedTogether。
+
+**知道的限度：** (1) 规则只管受管的工具，别的出口见上。(2) 在公网地址上、却信任平台出口地址的网站，`web_fetch` 仍可能抓回内部页面，算公开。(3) 替模型解码它送去的东西的网页能把模型的地址说成自己的（D355）。(4) 地址按 ASCII 断开：文字里 `https://x.example/产品` 中的 `https://x.example/` 算完整的地址（受管的工具本来就拒绝非 ASCII 的地址）。(5) 只看参数顶层的字符串，没写 `http:` 或 `https:` 的不算地址。(6) 成员记忆照旧写入（`remember`），不受 `package: off` 影响。(7) 请求里调用方的前端工具的**定义**（名字、说明、参数的说明）也是给模型读的文字，不标记：调用方的责任，不往里面写内部数据；设计的来源表没有列它。
+
+**升级须知：** 没有迁移，退回上一版直接换程序（旧程序不认识 `internalData`，忽略它；写了 `context.package` 的发布件旧程序打不开，写了三张名单的配置旧程序拒绝启动）。升级之前的线程没有存过这个值，一律按已标记：要自由浏览得开一段新对话。先升 HOST，再登记浏览器工具。
+
+**先跑红的测试：** `config`：TestTheDataFlowListsAreReadAndRefusedWhenTheyLeaveTheRuleOpen；`run`：TestWhatCountsAsAnInternalCall、TestTheStoredMarkIsReadClosed、TestAnAddressIsSeenOnlyWhole、TestWhatIsAnAddress、TestTheWeakestOriginIsSaid；`agent`：TestAContextWithoutThePackage；`harness`：`dataflow_test.go` 里除 TestWithoutTheListsNothingChanges 与 TestAGroupJudgesItsCallsAgainBeforeItSendsThem（写在实现之后）的全部；集成：`tests/integration/dataflow_test.go`。**护栏，改之前就是绿的：** TestWithoutTheListsNothingChanges；TestTheRuleHoldsAfterAWorkerDiedOnPostgres（那时没有存的值，一律按已标记）。
+
+**移除行（跑过：拿掉控制，指定的测试变红，再从副本恢复并逐字节比对）：**
+
+| 拿掉 | 变红 |
+| --- | --- |
+| 内部调用改看 `externalTools` | TestAnInternalCallMarksWhateverBecomesOfIt（连接器） |
+| 前端工具按名字判断；HOST 自己的工具按名单判断 | TestWhatCountsAsAnInternalCall，前者还有 TestTheCallsOfOneMessageAreJudgedTogether、TestARunStartsFromTheThreadsEarlierRunsOnPostgres |
+| 同一条消息里的检查 | TestTheCallsOfOneMessageAreJudgedTogether |
+| 只有成功才标（运行中；从行里） | TestAnInternalCallMarksWhateverBecomesOfIt、TestTheHostsOwnToolsAreInternal；TestTheMarkIsMadeAgainAtEveryClaim、TestARunStartsFromTheThreadsEarlierRunsOnPostgres、TestWhatAClaimReadsForTheRuleOnPostgres |
+| 认领时从行里重建 | TestTheMarkIsMadeAgainAtEveryClaim、TestTheRuleHoldsOverTheClaimsOfARunOnPostgres、TestTheRuleHoldsAfterAWorkerDiedOnPostgres 等 |
+| `execute` 里的再判；一组里的再判 | TestAGuardedCallIsJudgedAgainBeforeItIsSent、TestTheRuleHoldsAfterAWorkerDiedOnPostgres；TestAGroupJudgesItsCallsAgainBeforeItSendsThem |
+| 子运行存父运行的标记；harness 传给存储；按委托之前判 | TestAChildStartsFromItsParentsMarkOnPostgres；TestAChildIsToldWhetherItsParentHadReadInternalData；两者都红 |
+| 不认识的值按已标记（读自己的；看以前的运行） | TestTheStoredMarkIsReadClosed、TestARunThatStartsMarkedSaysWhyOnce；TestARunStartsFromTheThreadsEarlierRunsOnPostgres |
+| 查不到标记就结束 | TestAMarkThatCannotBeReadEndsTheTurn |
+| 启动时的拒绝：最后一张名单里的通配、只有 `guardedTools`、公开的是 `*` | TestTheDataFlowListsAreReadAndRefusedWhenTheyLeaveTheRuleOpen |
+| `idp.workspace/action` 不标；`idp.workspace/entities` 要标 | TestWhatARunStartsWithIsStoredOnPostgres |
+| 创建时的每一条：附件、扣下的、以前的图、上下文、`executionRef`、A2A、非 `user` 消息 | TestWhatARunStartsWithIsStoredOnPostgres |
+| 空的包加 `refresh`；只在 `refresh` 时 | TestAPackageOfTheCMIMarksARunOnPostgres，前者还有 TestAContextRefreshedInMemoryIsNotForgottenAtTheNextClaim |
+| 只看线程真正收下的新消息（改成请求里的全部） | TestARunStartsFromTheThreadsEarlierRunsOnPostgres |
+| 以前的运行（存的值；它的调用；用它自己网关的名单） | TestARunStartsFromTheThreadsEarlierRunsOnPostgres |
+| 值写在幂等摘要之后 | TestARepeatedRequestFindsItsRunWhateverItStartedWith |
+| 整个地址比对（改成子串）；另一个地址里面的；截断处的；一页的一部分的末尾 | TestAnAddressIsSeenOnlyWhole，第一、三项还有 TestWhoWroteTheAddressIsSaid |
+| 谁先有的算谁的（去掉"模型在那之前写过"的检查）；只看那个结果之前的；参数既看原文也看解码后的；对模型的话用松的比对 | TestAnAddressTheModelWroteFirstIsNotThePages |
+| 几个地址取最弱的；失败的公开调用不算页面；调用方的工具消息不算页面；只有成员写的 `user` 消息算成员的（harness；存储） | TestWhoWroteTheAddressIsSaid；最后一项的存储一侧是 TestWhatAClaimReadsForTheRuleOnPostgres |
+| 10 次的上限；没标记的不限；`page` 不限；跨认领数 | TestAMarkedRunAsksForTenUnseenAddresses，第一、四项还有 TestTheLimitOfAddressesHoldsOverTheClaimsOnPostgres |
+| 创建时就标着的只说一次；前端工具的调用要标 | TestARunThatStartsMarkedSaysWhyOnce；TestTheCallsOfOneMessageAreJudgedTogether |
+| `package: off` 不取包；与只对包有意义的设置不能同写 | TestKnowledgeToolsWithoutTheOpeningPackageOnPostgres；TestAContextWithoutThePackage |

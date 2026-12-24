@@ -324,7 +324,7 @@ func renderRead(it webItem, n int, title, tool string, budget int, limited bool)
 		}
 		h += fmt.Sprintf(" (%sbytes %d–%d of %d", what, it.Start, end, it.Total)
 		if next != nil {
-			h += fmt.Sprintf("; the rest: %s with offset %d)", tool, *next)
+			h += fmt.Sprintf(partOfPage+"%s with offset %d)", tool, *next)
 		} else {
 			h += ")"
 		}

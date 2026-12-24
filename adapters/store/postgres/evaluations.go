@@ -162,6 +162,7 @@ func (s *Store) CreateEvaluation(ctx context.Context, tenant, releaseID, by stri
 			if err != nil {
 				return err
 			}
+			input.InternalData = run.InternalNone // D349: every run stores what it starts with; a case of a release brings nothing of a member
 			inputRaw, _ := json.Marshal(input)
 			if _, err := tx.Exec(ctx, `INSERT INTO runs (tenant_id, id, thread_id, agent_id, release_id, release_digest, owner, status, idempotency_key, request_sha256, input,
 			credential, credential_expires_at, deadline_at, purpose, evaluation_id) VALUES ($1, $2, $2, $3, $4, $5, $6, 'QUEUED', $7, $8, $9, $10, $11, $12, 'evaluation', $13)`,

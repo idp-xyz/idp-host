@@ -65,6 +65,9 @@ type API struct {
 	Providers []string
 	// Files decides which attachments a run gets when its release may use an external model (D43).
 	Files FilePolicy
+	// PublicResultTools are the gateways' patterns of the tools whose results are public web content, by gateway name (D348): a new run on a thread whose earlier runs called
+	// any other tool starts as one that has read internal data.
+	PublicResultTools map[string][]string
 	// CMI resolves context packages for runs whose release asks for them (D32); nil disables.
 	CMI     *cmiclient.Client
 	CMIAuth GatewayAuth // how the HOST obtains the caller's CMI credential; APIKey when static
@@ -862,7 +865,7 @@ func (a *API) createRun(r *http.Request, p authorization.Principal, ref, key str
 	// retrieval's reason to skip, and the run then has no credential
 	var cmiCred *credential.Token
 	var credErr error
-	if a.CMI != nil && a.CMIAuth.Exchanger != nil && (pol.CMI || keepCred) {
+	if a.CMI != nil && a.CMIAuth.Exchanger != nil && (pol.ResolvesPackage() || keepCred) {
 		tok, _ := identity.Bearer(r)
 		cmiCred, credErr = a.delegate(octx, a.CMIAuth, tok)
 	}
@@ -884,6 +887,7 @@ func (a *API) createRun(r *http.Request, p authorization.Principal, ref, key str
 	}
 	out, replayed, err := a.Store.CreateRun(r.Context(), p.Tenant, postgres.CreateRunInput{ThreadID: in.ThreadID, RunID: in.RunID, AgentRef: ag.ID, Owner: p.Subject,
 		IdempotencyKey: key, Messages: in.Messages, Input: input, Credential: cred, FileTickets: tickets, TraceID: observability.TraceID(r.Context()), Traceparent: observability.Traceparent(r.Context()),
+		FilesWithheld: len(withheld) > 0, PublicResultTools: a.PublicResultTools,
 		ReleaseID: releaseID, ExecutionRef: opts.ExecutionRef, ContextPackageID: packageID, Extra: extra, CMICredential: cmiCred, RewriteUsage: rewrote, RawHash: rawHash, CitationNext: input.CitationNext, CitationFirst: input.CitationFirst, Sources: input.CitedSources,
 		EarlierRefs: opts.EarlierRefs(), Past: past})
 	return out, replayed, err
@@ -947,7 +951,7 @@ func (a *API) listGateway(ctx context.Context, gateway, runGateway string, cred 
 // credential the caller's token was exchanged for (credErr why it was not); the HOST's own credential serves only when the CMI is not
 // reached by delegation. numbered says whether the run (or a sub-agent of it) has the knowledge tools: only then are the first
 // package's knowledge items numbered (D67), and a release without them sees the text it saw before KB8. It returns the usage of the
-// question rewrite, when one was made, for the run to be charged for (D66).
+// question rewrite, when one was made, for the run to be charged for (D66). A release that says package off (D357) gets no package.
 func (a *API) resolveContext(r *http.Request, p authorization.Principal, doc *agent.Document, in agui.RunAgentInput, input *run.Input, cred *credential.Token, credErr error, numbered bool) (string, []agui.Event, *postgres.RewriteUsage, error) {
 	pol := doc.Definition.Context
 	if !pol.CMI {
@@ -969,6 +973,12 @@ func (a *API) resolveContext(r *http.Request, p authorization.Principal, doc *ag
 	}
 	if a.CMI == nil {
 		return skip("no CMI configured on this host", nil)
+	}
+	if !pol.ResolvesPackage() { // D357: the knowledge tools ask the CMI when the model calls them; a member's credential that was refused for them is said here, as it is with a package
+		if credErr != nil {
+			return skip("delegation to the CMI refused", credErr)
+		}
+		return "", nil, nil, nil
 	}
 	query := ""
 	for i := len(in.Messages) - 1; i >= 0; i-- {
