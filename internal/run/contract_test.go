@@ -35,7 +35,7 @@ var update = flag.Bool("update", false, "regenerate api/contracts/examples.json 
 
 const (
 	contractDir = "../../api/contracts"
-	contractID  = "urn:idp:telos:host:1.24.0"
+	contractID  = "urn:idp:telos:host:1.25.0"
 )
 
 type noLoader struct{}
@@ -199,6 +199,10 @@ func exampleRuns(releaseID, digest string) []run.Run {
 				{N: 5, Title: "Rate sheet", DocumentID: "doc-rates-3", Where: "sheet Q3 A12:F40", Source: "ops-handbook", Locator: &run.Locator{Sheet: "Q3", Range: "A12:F40"}}},
 			UnlistedCitations:   []int{5},
 			UnverifiedCitations: []int{8}},
+		// 1.25.0 (D404): the member cancelled the run while a call waited for them; what they had written to it meanwhile was given to no step
+		{ID: "run_01JD7Q3Z8M8T0G3C6N4V9S2A1G", ThreadID: "thr-ops-46", AgentID: "9e8d7c6b-0000-4000-8000-000000000002", ReleaseID: releaseID, ReleaseDigest: digest, Owner: "carol",
+			Status: run.StatusCanceled, StepCount: 2, CancelRequested: true, DeadlineAt: at.Add(60 * time.Minute), CreatedAt: at.Add(50 * time.Minute), StartedAt: at.Add(50*time.Minute + time.Second), FinishedAt: at.Add(53 * time.Minute),
+			UndeliveredMessages: []run.UndeliveredMessage{{MessageID: exampleMessage, Content: "只要 9 月的，单位用欧元", CreatedAt: at.Add(52 * time.Minute)}}},
 		{ID: "run_01JD7Q3Z8M8T0G3C6N4V9S2A1D", ThreadID: "thr-ops-43", AgentID: "9e8d7c6b-0000-4000-8000-000000000002", ReleaseID: releaseID, ReleaseDigest: digest, Owner: "carol",
 			Status: run.StatusFailed, StepCount: 12, CancelRequested: false, FailureCode: run.FailStepLimit, FailureMessage: "the run reached its limit of 12 steps",
 			ExecutionRef: "eer:execution:0192f3a1", DeadlineAt: at.Add(30 * time.Minute), CreatedAt: at.Add(20 * time.Minute), StartedAt: at.Add(20*time.Minute + time.Second), FinishedAt: at.Add(25 * time.Minute)},
@@ -227,6 +231,9 @@ func exampleOptions(digest string) []run.Options {
 			{Ref: "5c0f7a91-6b3d-4e28-8f14-d92b06ce7a55", ViewTicket: exampleTicket}}},
 	}
 }
+
+// exampleMessage has the shape of the id the HOST gives a member's message.
+const exampleMessage = "msg_3f1c9a5e7b2d4068a1c3e5f70918b2d4"
 
 // exampleTicket has the shape of a ticket (the HOST does not read it).
 const exampleTicket = "eyJhbGciOiJFUzI1NiIsImtpZCI6IndzLTEifQ.eyJhdWQiOiJpZHAtd29ya3NwYWNlLWZpbGVzIn0.c2lnbmF0dXJl"
@@ -318,6 +325,10 @@ func buildExamples(t *testing.T) []byte {
 	}
 	add("SurfaceView", exampleSurfaceView(t))
 	add("ContextPolicy", agent.ContextPolicy{CMI: true, Package: agent.PackageOff, Purpose: "parcel operations assistant", MaxItems: 12, Tools: agent.KnowledgeTools}) // 1.24.0 (D357)
+	for _, m := range []run.RunMessage{{State: run.MessageWaiting}, {State: run.MessageDelivered, Step: 3}, {State: run.MessageUndelivered}} {                         // 1.25.0 (D400): taken in; a repeat after it was delivered; a repeat after the run ended
+		m.MessageID, m.RunID, m.CreatedAt = exampleMessage, "run_01JD7Q3Z8M8T0G3C6N4V9S2A1G", time.Date(2026, 11, 3, 13, 52, 0, 0, time.UTC)
+		add("RunMessage", m)
+	}
 	fullText := "季度报告\x1e一、概述\x1e本季度收入同比增长 12.5%。"
 	add("StagedDelivery", run.StagedDelivery{Stage: strings.Repeat("a1", 16), SHA256: strings.Repeat("3b", 32), Name: "季度报告.docx", Size: 48213, Verdict: "ok",
 		MediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", Forms: &run.StagedForms{Full: &fullText}, Checked: "text"})
@@ -325,7 +336,7 @@ func buildExamples(t *testing.T) []byte {
 	add("StagedDelivery", run.StagedDelivery{Size: 48213, Verdict: "active_content", Detail: "docx.field.DDEAUTO", Name: "季度报告.docx", SHA256: strings.Repeat("3b", 32), MediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"})
 	add("StagedDelivery", run.StagedDelivery{Stage: strings.Repeat("e5", 16), Size: 48213, Verdict: "unreadable", Detail: "zip.overlap", Name: "report.docx", SHA256: strings.Repeat("7a", 32), MediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"})
 	b, err := json.MarshalIndent(examplesFile{
-		Description: "idp.telos.host 1.24.0 的示例：每一个都是 idp-host 实际产出或原样接受的文档（AgentRelease 经 agent.Seal 密封，AgentRun 是 API 返回的运行记录，RunOptions 经 run.ParseOptions 解析后原样往返）。",
+		Description: "idp.telos.host 1.25.0 的示例：每一个都是 idp-host 实际产出或原样接受的文档（AgentRelease 经 agent.Seal 密封，AgentRun 是 API 返回的运行记录，RunOptions 经 run.ParseOptions 解析后原样往返）。",
 		GeneratedBy: "go test ./internal/run -run TestContract -update",
 		Examples:    out,
 	}, "", "  ")
@@ -443,7 +454,8 @@ func TestContractFieldsMatchGo(t *testing.T) {
 		"Routing": agent.Routing{}, "Output": agent.Output{}, "Candidate": agent.Candidate{}, "A2ARef": agent.A2ARef{}, "ContextPolicy": agent.ContextPolicy{},
 		"FileAttachment": run.Attachment{}, "FileDelivery": run.Delivery{}, "EarlierImage": run.EarlierImage{}, "RunSource": run.WebSource{}, "KnowledgeSource": run.KnowledgeSource{}, "SourceLocator": run.Locator{}, "Erasure": postgres.Erasure{}, "ErasureDomain": postgres.Domain{}, "StagedDelivery": run.StagedDelivery{},
 		"Surface": agent.Surface{}, "SurfaceSource": agent.SurfaceSource{},
-		"SurfaceBound": run.SurfaceBound{}, "SurfaceBoundSource": run.SurfaceBoundSource{}, "SurfaceInput": run.SurfaceInput{}, "SurfaceRefreshRequest": run.SurfaceRefreshRequest{}, "SurfaceView": run.SurfaceView{}}
+		"SurfaceBound": run.SurfaceBound{}, "SurfaceBoundSource": run.SurfaceBoundSource{}, "SurfaceInput": run.SurfaceInput{}, "SurfaceRefreshRequest": run.SurfaceRefreshRequest{}, "SurfaceView": run.SurfaceView{},
+		"RunMessage": run.RunMessage{}, "UndeliveredMessage": run.UndeliveredMessage{}}
 	for def, zero := range closed {
 		d, ok := defs[def].(map[string]any)
 		if !ok {
@@ -705,6 +717,54 @@ func TestContractRejectsWhatOpenRejects(t *testing.T) {
 	// the schema describes only the idp.host/ keys: the API ignores the caller's other keys
 	if _, err := run.ParseOptions(json.RawMessage(`{"app/theme":"dark","idp.host/toolExecution":"server"}`)); err != nil {
 		t.Errorf("the API rejects a caller's own forwardedProps key: %v", err)
+	}
+}
+
+// D400, D404: the shapes of a run message are closed: a step belongs to one that was delivered, and a message that was not delivered is said with its text.
+func TestContractRejectsRunMessagesTheHostWouldNotAnswer(t *testing.T) {
+	k := loadContract(t)
+	at := "2026-11-03T13:52:00Z"
+	message := func(change map[string]any) []byte {
+		m := map[string]any{"messageId": exampleMessage, "runId": "run_1", "state": "waiting", "createdAt": at}
+		for key, v := range change {
+			if m[key] = v; v == nil {
+				delete(m, key)
+			}
+		}
+		raw, _ := json.Marshal(m)
+		return raw
+	}
+	if err := k.validate("RunMessage", message(nil)); err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]map[string]any{"another state": {"state": "read"}, "delivered to no step": {"state": "delivered"}, "a step of one that waits": {"step": 2}, "a step of one not delivered": {"state": "undelivered", "step": 2},
+		"step 0": {"state": "delivered", "step": 0}, "the text": {"content": "x"}, "no state": {"state": nil}, "an id that is not the HOST's": {"messageId": "m-1"}} {
+		if err := k.validate("RunMessage", message(change)); err == nil {
+			t.Errorf("%s: the schema accepts it", name)
+		}
+	}
+	undelivered := func(list ...any) []byte {
+		raw, _ := json.Marshal(map[string]any{"runId": "run_1", "threadId": "thr_1", "agentId": "a", "releaseId": "r", "releaseDigest": "sha256:" + strings.Repeat("a", 64), "owner": "o",
+			"status": "FAILED", "stepCount": 1, "cancelRequested": false, "deadlineAt": at, "createdAt": at, "undeliveredMessages": append([]any{}, list...)})
+		return raw
+	}
+	good := map[string]any{"messageId": exampleMessage, "content": "x", "createdAt": at}
+	if err := k.validate("AgentRun", undelivered(good)); err != nil {
+		t.Fatal(err)
+	}
+	many := make([]any, run.MaxMessages+1)
+	for i := range many {
+		many[i] = good
+	}
+	for name, raw := range map[string][]byte{"an empty list": undelivered(), "more than a run takes": undelivered(many...), "no text": undelivered(map[string]any{"messageId": exampleMessage, "createdAt": at}),
+		"a blank text": undelivered(map[string]any{"messageId": exampleMessage, "content": "", "createdAt": at}), "a text that is too long": undelivered(map[string]any{"messageId": exampleMessage, "content": strings.Repeat("字", run.MaxMessageCharacters+1), "createdAt": at}),
+		"a state": undelivered(map[string]any{"messageId": exampleMessage, "content": "x", "createdAt": at, "state": "undelivered"})} {
+		if err := k.validate("AgentRun", raw); err == nil {
+			t.Errorf("%s: the schema accepts it", name)
+		}
+	}
+	if err := k.validate("AgentRun", undelivered(map[string]any{"messageId": exampleMessage, "content": strings.Repeat("字", run.MaxMessageCharacters), "createdAt": at})); err != nil {
+		t.Errorf("the longest text: %v", err)
 	}
 }
 

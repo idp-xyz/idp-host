@@ -585,8 +585,9 @@ func packageIDsOf(ctx context.Context, tx pgx.Tx, tenant string, runs []string) 
 }
 
 // purge deletes the content of the threads and runs a deletion or an erasure tombstoned (erased_by): the messages, the events, the tool
-// calls and their results, the sources, the refreshed surfaces, and the citation counter of the thread. run_steps stay (the usage tombstone: no content, and the
-// tenant's daily budget must not be refundable by deleting a conversation). It returns the rows deleted and is safe to repeat.
+// calls and their results, the messages the member sent to a run in progress, the sources, the refreshed surfaces, and the citation counter of the
+// thread. run_steps stay (the usage tombstone: no content, and the tenant's daily budget must not be refundable by deleting a conversation). It returns
+// the rows deleted and is safe to repeat.
 func (e *Eraser) purge(ctx context.Context, tx pgx.Tx, tenant, by string) (int, error) {
 	total := 0
 	threads := `(SELECT id FROM threads WHERE tenant_id = $1 AND erased_by = $2)`
@@ -595,6 +596,7 @@ func (e *Eraser) purge(ctx context.Context, tx pgx.Tx, tenant, by string) (int, 
 		`DELETE FROM thread_messages WHERE tenant_id = $1 AND thread_id IN ` + threads,
 		`DELETE FROM run_events WHERE tenant_id = $1 AND run_id IN ` + runs,
 		`DELETE FROM tool_calls WHERE tenant_id = $1 AND run_id IN ` + runs,
+		`DELETE FROM run_messages WHERE tenant_id = $1 AND run_id IN ` + runs, // D405: what the member said to a run in progress, delivered or not
 		`DELETE FROM run_sources WHERE tenant_id = $1 AND run_id IN ` + runs,
 		`DELETE FROM surface_refreshes WHERE tenant_id = $1 AND run_id IN ` + runs, // D318: the refreshed data of a surface, and what the member set
 		`DELETE FROM citation_known WHERE tenant_id = $1 AND thread_id IN ` + threads,

@@ -30,7 +30,7 @@ const AppRole = "idp_host_app"
 
 // Error is a store failure callers can map to a response: a stable code and a safe message.
 type Error struct {
-	Code    string // NOT_FOUND, CONFLICT, FORBIDDEN, INVALID, GONE, QUOTA_EXCEEDED, EVALUATION_REQUIRED, UNAVAILABLE
+	Code    string // NOT_FOUND, CONFLICT, FORBIDDEN, INVALID, GONE, QUOTA_EXCEEDED, EVALUATION_REQUIRED, UNAVAILABLE, and those of a run message (run_messages.go)
 	Message string
 	cause   error // what a caller that does not know this package can recognise the failure by; nil for most
 }

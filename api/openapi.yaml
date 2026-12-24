@@ -150,7 +150,7 @@ paths:
       summary: 'Subject erasure (H6, D104; role host-eraser): idempotent per (tenant, subject) and Idempotency-Key; 201 new (awaiting_approval) or 200 the existing one; 409 for self-erasure'
       parameters: [{name: Idempotency-Key, in: header, required: true, schema: {type: string}}]
       requestBody: {required: true, content: {application/json: {schema: {type: object, required: [subject, reason], properties: {subject: {type: string}, reason: {type: string}}}}}}
-      responses: {'201': {description: erasure, content: {application/json: {schema: {type: object, description: 'urn:idp:telos:host:1.24.0#/$defs/Erasure'}}}}, '200': {description: the existing erasure}, '409': {$ref: '#/components/responses/Problem'}}
+      responses: {'201': {description: erasure, content: {application/json: {schema: {type: object, description: 'urn:idp:telos:host:1.25.0#/$defs/Erasure'}}}}, '200': {description: the existing erasure}, '409': {$ref: '#/components/responses/Problem'}}
   /api/v1/erasures/{id}:
     parameters: [{$ref: '#/components/parameters/id'}]
     get: {summary: 'An erasure and its domains (host-eraser; another tenant 404)', responses: {'200': {description: erasure}, '404': {$ref: '#/components/responses/Problem'}}}
@@ -207,6 +207,19 @@ paths:
       summary: The owner confirms or rejects a pending tool call; the run resumes when none is pending
       requestBody: {required: true, content: {application/json: {schema: {type: object, required: [decision], properties: {decision: {type: string, enum: [confirm, reject]}}}}}}
       responses: {'200': {description: decided, content: {application/json: {schema: {$ref: '#/components/schemas/ToolCall'}}}}, '403': {$ref: '#/components/responses/Problem'}, '409': {$ref: '#/components/responses/Problem'}}
+  /v1/runs/{id}/messages:
+    parameters: [{$ref: '#/components/parameters/id'}]
+    post:
+      summary: The run's owner says something to it while it is in progress (ADR-0001 D400); it waits for the run's next step, which reads it as a user message of the conversation. It confirms no call that waits, wakes no run and moves no deadline
+      parameters: [{name: Idempotency-Key, in: header, required: true, schema: {type: string, minLength: 1, maxLength: 128}, description: 'the same key with the same content is one message, and answers what became of it, also after the run has ended'}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [content], additionalProperties: false, properties: {content: {type: string, minLength: 1, maxLength: 16000}}}}}}
+      responses:
+        '202': {description: taken in (state waiting), content: {application/json: {schema: {$ref: '#/components/schemas/RunMessage'}}}}
+        '200': {description: a repeat; the message as it is now (waiting, delivered with its step, or undelivered), content: {application/json: {schema: {$ref: '#/components/schemas/RunMessage'}}}}
+        '400': {description: 'BAD_REQUEST: not JSON, or another field than content', content: {application/json: {schema: {type: object}}}}
+        '404': {description: 'NOT_FOUND: no such run, or not the caller''s own (an administrator is told the same)', content: {application/json: {schema: {type: object}}}}
+        '409': {description: 'CONFLICT (the key was used for another message), RUN_ENDED, RUN_ENDING (cancelled, past its deadline or at its last step), MESSAGE_NOT_TAKEN (sub-agent, flow, A2A and evaluation runs, structured output, toolExecution caller; the text says which) or MESSAGE_LIMIT (20 messages of one run)', content: {application/json: {schema: {type: object}}}}
+        '422': {description: 'INVALID: content blank, over 16000 characters, not UTF-8 or with U+0000; no Idempotency-Key or one over 128 characters', content: {application/json: {schema: {type: object}}}}
   /v1/runs/{id}/cancel:
     parameters: [{$ref: '#/components/parameters/id'}]
     post: {summary: Cancel a queued or waiting run at once; ask a running one to stop, responses: {'200': {description: run, content: {application/json: {schema: {$ref: '#/components/schemas/Run'}}}}}}
@@ -219,9 +232,9 @@ paths:
     parameters: [{$ref: '#/components/parameters/id'}]
     post:
       summary: Fetch the data of a finished surface again for the run's owner, with the values the member set (ADR-0001 D313); synchronous, at most 45 seconds; no run and no model call
-      requestBody: {required: true, content: {application/json: {schema: {type: object, description: 'urn:idp:telos:host:1.24.0#/$defs/SurfaceRefreshRequest', additionalProperties: false, properties: {set: {type: object, description: 'data-model path to an integer, boolean or string, or null to take it back; {} keeps what was set before'}}}}}}
+      requestBody: {required: true, content: {application/json: {schema: {type: object, description: 'urn:idp:telos:host:1.25.0#/$defs/SurfaceRefreshRequest', additionalProperties: false, properties: {set: {type: object, description: 'data-model path to an integer, boolean or string, or null to take it back; {} keeps what was set before'}}}}}}
       responses:
-        '200': {description: the refreshed surface, content: {application/json: {schema: {type: object, description: 'urn:idp:telos:host:1.24.0#/$defs/SurfaceView', required: [snapshot, bound, asOf], properties: {snapshot: {type: object}, bound: {type: object}, asOf: {type: string, format: date-time}}}}}}
+        '200': {description: the refreshed surface, content: {application/json: {schema: {type: object, description: 'urn:idp:telos:host:1.25.0#/$defs/SurfaceView', required: [snapshot, bound, asOf], properties: {snapshot: {type: object}, bound: {type: object}, asOf: {type: string, format: date-time}}}}}}
         '403': {description: DELEGATION_REFUSED, content: {application/json: {schema: {type: object}}}}
         '404': {$ref: '#/components/responses/Problem'}
         '409': {description: 'surface.refresh_unavailable, surface.source_unusable or superseded', content: {application/json: {schema: {type: object}}}}
@@ -233,7 +246,7 @@ paths:
     parameters: [{$ref: '#/components/parameters/id'}]
     get:
       summary: The last refresh of the run's surface, for the run's owner; 404 when it was never refreshed (read the run's events then)
-      responses: {'200': {description: the refreshed surface, content: {application/json: {schema: {type: object, description: 'urn:idp:telos:host:1.24.0#/$defs/SurfaceView'}}}}, '404': {$ref: '#/components/responses/Problem'}}
+      responses: {'200': {description: the refreshed surface, content: {application/json: {schema: {type: object, description: 'urn:idp:telos:host:1.25.0#/$defs/SurfaceView'}}}}, '404': {$ref: '#/components/responses/Problem'}}
   /a2a/agents/{ref}/.well-known/agent-card.json:
     parameters: [{$ref: '#/components/parameters/ref'}]
     get:
@@ -320,7 +333,7 @@ components:
       description: AG-UI message (developer, system, user, assistant, tool)
       type: object
       required: [id, role]
-      properties: {id: {type: string}, role: {type: string}, content: {type: string}, name: {type: string}, toolCalls: {type: array, items: {type: object}}, toolCallId: {type: string}, error: {type: string}, kind: {type: string, enum: [activity], description: 'the assistant message that holds an answer delivered as an activity (contract 1.16.0): activityType and the messageId of the ACTIVITY_SNAPSHOT (id) come with it; clients that render history skip it'}, activityType: {type: string}}
+      properties: {id: {type: string}, role: {type: string}, content: {type: string}, name: {type: string}, toolCalls: {type: array, items: {type: object}}, toolCallId: {type: string}, error: {type: string}, kind: {type: string, enum: [activity, interjection], description: 'interjection: a user message that was given to a run in progress (contract 1.25.0). activity: the assistant message that holds an answer delivered as an activity (contract 1.16.0): activityType and the messageId of the ACTIVITY_SNAPSHOT (id) come with it; clients that render history skip it'}, activityType: {type: string}}
     RunAgentInput:
       description: AG-UI RunAgentInput; tools are frontend tools the HOST never executes, state is ignored
       type: object
@@ -329,7 +342,7 @@ components:
     ForwardedProps:
       description: >-
         Caller options (ADR-0001 D19). The idp.host/ keys are the published contract object
-        urn:idp:telos:host:1.24.0#/$defs/RunOptions; keys outside the idp.host/ namespace are kept with
+        urn:idp:telos:host:1.25.0#/$defs/RunOptions; keys outside the idp.host/ namespace are kept with
         the run and ignored; an unknown idp.host/ key is rejected (422).
       type: object
       properties:
@@ -343,7 +356,12 @@ components:
     Run:
       description: contract idp.telos.host AgentRun
       type: object
-      properties: {runId: {type: string}, threadId: {type: string}, agentId: {type: string}, releaseId: {type: string}, releaseDigest: {type: string}, owner: {type: string}, status: {type: string, enum: [QUEUED, RUNNING, AWAITING_INPUT, AWAITING_SUBAGENT, COMPLETED, FAILED, CANCELED]}, stepCount: {type: integer}, cancelRequested: {type: boolean}, failureCode: {type: string}, failureMessage: {type: string}, executionRef: {type: string}, parentRunId: {type: string, description: 'the run that delegated to this one (sub-agent run, ADR-0001 D22)'}, depth: {type: integer}, contextPackageId: {type: string, description: 'the CMI ContextPackage the run context came from (ADR-0001 D32)'}, sources: {type: array, maxItems: 100, description: 'the web sources the run tree numbered (ADR-0001 D49, D70; contract RunSource), by n: n is the HOST number the model read and the answer cites, unique in the whole thread. Titles come from web pages: show them as plain text', items: {type: object, required: [n, title, url, cited], properties: {n: {type: integer}, title: {type: string}, url: {type: string}, fetchedAt: {type: string, format: date-time}, sha256: {type: string, description: 'idp-web digest of its text, not of the text the model read'}, webN: {type: integer, description: 'idp-web own number, for audit'}, cited: {type: boolean}}}}, knowledgeSources: {type: array, maxItems: 100, description: 'the knowledge passages the run tree numbered (contract KnowledgeSource, 1.13.0); merge with sources by n', items: {type: object, required: [n, title, documentId, cited], properties: {n: {type: integer}, title: {type: string}, documentId: {type: string}, where: {type: string}, source: {type: string}, locator: {type: object, description: 'where in the document (contract SourceLocator, 1.14.0, D101): the idp-cmi ContextItem.locator as CMI returned it (headings, page, slide, sheet, range, table), bounded as CMI bounds a read locator; untrusted text, clean it for display; absent on runs recorded before 1.14.0', properties: {headings: {type: array, maxItems: 16, items: {type: string, minLength: 1, maxLength: 500}}, page: {type: integer, minimum: 1}, slide: {type: integer, minimum: 1}, sheet: {type: string, maxLength: 500}, range: {type: string, pattern: '^[A-Z]{1,3}[0-9]+:[A-Z]{1,3}[0-9]+$'}, table: {type: string, maxLength: 500}}}, cited: {type: boolean}}}}, unverifiedCitations: {type: array, items: {type: integer}, description: 'numbers the final answer cites that nobody gave (ADR-0001 D49); a mark, the answer is unchanged'}, unlistedCitations: {type: array, items: {type: integer}, description: 'numbers the final answer cites that the thread gave but neither list holds (1.13.0, D74): check them, they are not invented'}, traceId: {type: string}, deadlineAt: {type: string, format: date-time}, createdAt: {type: string, format: date-time}, startedAt: {type: string, format: date-time}, finishedAt: {type: string, format: date-time}}
+      properties: {runId: {type: string}, undeliveredMessages: {type: array, description: 'contract 1.25.0 (D404): messages of the member that no step was given before the run ended; only on a run that has ended and has some', items: {type: object, required: [messageId, content, createdAt], properties: {messageId: {type: string}, content: {type: string}, createdAt: {type: string, format: date-time}}}}, threadId: {type: string}, agentId: {type: string}, releaseId: {type: string}, releaseDigest: {type: string}, owner: {type: string}, status: {type: string, enum: [QUEUED, RUNNING, AWAITING_INPUT, AWAITING_SUBAGENT, COMPLETED, FAILED, CANCELED]}, stepCount: {type: integer}, cancelRequested: {type: boolean}, failureCode: {type: string}, failureMessage: {type: string}, executionRef: {type: string}, parentRunId: {type: string, description: 'the run that delegated to this one (sub-agent run, ADR-0001 D22)'}, depth: {type: integer}, contextPackageId: {type: string, description: 'the CMI ContextPackage the run context came from (ADR-0001 D32)'}, sources: {type: array, maxItems: 100, description: 'the web sources the run tree numbered (ADR-0001 D49, D70; contract RunSource), by n: n is the HOST number the model read and the answer cites, unique in the whole thread. Titles come from web pages: show them as plain text', items: {type: object, required: [n, title, url, cited], properties: {n: {type: integer}, title: {type: string}, url: {type: string}, fetchedAt: {type: string, format: date-time}, sha256: {type: string, description: 'idp-web digest of its text, not of the text the model read'}, webN: {type: integer, description: 'idp-web own number, for audit'}, cited: {type: boolean}}}}, knowledgeSources: {type: array, maxItems: 100, description: 'the knowledge passages the run tree numbered (contract KnowledgeSource, 1.13.0); merge with sources by n', items: {type: object, required: [n, title, documentId, cited], properties: {n: {type: integer}, title: {type: string}, documentId: {type: string}, where: {type: string}, source: {type: string}, locator: {type: object, description: 'where in the document (contract SourceLocator, 1.14.0, D101): the idp-cmi ContextItem.locator as CMI returned it (headings, page, slide, sheet, range, table), bounded as CMI bounds a read locator; untrusted text, clean it for display; absent on runs recorded before 1.14.0', properties: {headings: {type: array, maxItems: 16, items: {type: string, minLength: 1, maxLength: 500}}, page: {type: integer, minimum: 1}, slide: {type: integer, minimum: 1}, sheet: {type: string, maxLength: 500}, range: {type: string, pattern: '^[A-Z]{1,3}[0-9]+:[A-Z]{1,3}[0-9]+$'}, table: {type: string, maxLength: 500}}}, cited: {type: boolean}}}}, unverifiedCitations: {type: array, items: {type: integer}, description: 'numbers the final answer cites that nobody gave (ADR-0001 D49); a mark, the answer is unchanged'}, unlistedCitations: {type: array, items: {type: integer}, description: 'numbers the final answer cites that the thread gave but neither list holds (1.13.0, D74): check them, they are not invented'}, traceId: {type: string}, deadlineAt: {type: string, format: date-time}, createdAt: {type: string, format: date-time}, startedAt: {type: string, format: date-time}, finishedAt: {type: string, format: date-time}}
+    RunMessage:
+      description: contract idp.telos.host RunMessage (1.25.0); a member's message to a run in progress. messageId is the HOST's, and the id of the thread message once it is delivered
+      type: object
+      required: [messageId, runId, state, createdAt]
+      properties: {messageId: {type: string}, runId: {type: string}, state: {type: string, enum: [waiting, delivered, undelivered]}, step: {type: integer, description: the step that was given it (delivered only)}, createdAt: {type: string, format: date-time}}
     ToolCall:
       type: object
       properties: {runId: {type: string}, toolCallId: {type: string}, step: {type: integer}, messageId: {type: string}, tool: {type: string}, arguments: {type: string}, argumentsSha256: {type: string}, state: {type: string, enum: [PENDING_CONFIRMATION, CONFIRMED, REJECTED, EXPIRED, EXECUTING, DONE, FAILED, FRONTEND, DENIED]}, confirmationExpiresAt: {type: string, format: date-time}, decidedBy: {type: string}, decidedAt: {type: string, format: date-time}, result: {type: string}, isError: {type: boolean}, createdAt: {type: string, format: date-time}, finishedAt: {type: string, format: date-time}}

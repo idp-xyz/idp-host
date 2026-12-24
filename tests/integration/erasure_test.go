@@ -1136,7 +1136,7 @@ func TestH6TheTokensOfAFencedStepStillCountForTheQuota(t *testing.T) {
 	if err != nil || c == nil {
 		t.Fatal(err, c)
 	}
-	step, _, err := x.store.StartStep(ctx, c, 10, 0, "fake", "fake-1")
+	start, _, err := x.store.StartStep(ctx, c, 10, 0, "fake", "fake-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1144,7 +1144,7 @@ func TestH6TheTokensOfAFencedStepStillCountForTheQuota(t *testing.T) {
 	if err := x.er.DeleteThread(ctx, x.tenantA, "carol", "ta-fq"); err != nil {
 		t.Fatal(err)
 	}
-	err = x.store.FinishStep(ctx, c, run.Step{Step: step, Provider: "fake", Model: "fake-1", PromptTokens: 30, CompletionTokens: 20, Latency: 800 * time.Millisecond, StopReason: "stop"}, nil)
+	err = x.store.FinishStep(ctx, c, run.Step{Step: start.Step, Provider: "fake", Model: "fake-1", PromptTokens: 30, CompletionTokens: 20, Latency: 800 * time.Millisecond, StopReason: "stop"}, nil)
 	if !errors.Is(err, run.ErrFenced) {
 		t.Fatalf("the worker must still be told it is fenced: %v", err)
 	}
@@ -1157,7 +1157,7 @@ func TestH6TheTokensOfAFencedStepStillCountForTheQuota(t *testing.T) {
 	// another worker's, or an already finished step, is not written
 	other := *c
 	other.WorkerID = "w-other"
-	_ = x.store.FinishStep(ctx, &other, run.Step{Step: step, Provider: "fake", Model: "fake-1", PromptTokens: 1000, CompletionTokens: 1000}, nil)
+	_ = x.store.FinishStep(ctx, &other, run.Step{Step: start.Step, Provider: "fake", Model: "fake-1", PromptTokens: 1000, CompletionTokens: 1000}, nil)
 	if got := x.count(`SELECT coalesce(sum(prompt_tokens + completion_tokens), 0) FROM run_steps WHERE run_id = 'run-fq'`); got != before+50 {
 		t.Fatalf("a second or foreign write changed the usage: %d", got)
 	}

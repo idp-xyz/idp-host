@@ -46,7 +46,8 @@ type Store interface {
 	Context(ctx context.Context, c *run.Claim) (*run.Context, error)
 	AppendEvents(ctx context.Context, c *run.Claim, events []agui.Event) error
 	AppendMessages(ctx context.Context, c *run.Claim, msgs []agui.Message, events []agui.Event) error
-	StartStep(ctx context.Context, c *run.Claim, maxSteps int, maxTokensPerRun int64, provider, model string) (step int, cancelRequested bool, err error)
+	// StartStep starts the next step and gives it the member's messages that wait for the run (D401), none when a cancel is pending.
+	StartStep(ctx context.Context, c *run.Claim, maxSteps int, maxTokensPerRun int64, provider, model string) (start run.StepStart, cancelRequested bool, err error)
 	// CancelRequested reads whether the owner asked to cancel the run, without taking it; run.ErrFenced for a lost claim (D46).
 	CancelRequested(ctx context.Context, c *run.Claim) (bool, error)
 	FinishStep(ctx context.Context, c *run.Claim, st run.Step, events []agui.Event) error
@@ -76,6 +77,10 @@ type Store interface {
 	// dies, but the next Claim may take it immediately. Fenced by the claim's epoch like every other write.
 	Release(ctx context.Context, c *run.Claim) error
 	Finish(ctx context.Context, c *run.Claim, status, failureCode, failureMessage string, events []agui.Event) error
+	// MessagesWaiting looks, without the run's lock, whether messages of the member wait for the run; FinishUnlessWaiting completes the run, or writes nothing and answers
+	// run.ErrMessagesWaiting when some do (D403). Neither counts them once a cancel was requested.
+	MessagesWaiting(ctx context.Context, c *run.Claim) (bool, error)
+	FinishUnlessWaiting(ctx context.Context, c *run.Claim, events []agui.Event) error
 	Credential(ctx context.Context, c *run.Claim) (string, error)
 	FileTickets(ctx context.Context, c *run.Claim) (*run.FileTickets, error) // the member's file tickets (D37)
 	// the run's delegated credential with its refresh token, and its renewal (D38)
@@ -239,7 +244,7 @@ var (
 // noTools reports whether the run offers no tool by any path: a structured answer (D132), or a candidate that thinks and cannot in a request that carries
 // tools (D137, D174, D333).
 func (t *turn) noTools() bool {
-	return t.def.NoTools() || model.ThinkingBlocksTools(t.h.ProviderSettings, t.def.Model) != ""
+	return model.NoTools(t.h.ProviderSettings, &t.def)
 }
 
 func (h *Harness) defaults() {
@@ -356,6 +361,7 @@ type turn struct {
 	imageHints     []imageHint                          // where this step's messages have the lines that stand for the images of earlier messages (D342)
 	lastImages     *imageUsage                          // what the request that was answered carried of images, for the usage event
 	flow           flowState                            // whether the run has read internal data, and what follows (D347)
+	answered       bool                                 // the run has its answer and turned back for a message that waits; the step that gets it has not started (D403)
 }
 
 // imageUsage is what is recorded of a request with images in place of the correction of D52 (D206): the estimate of the images and what the
@@ -436,6 +442,8 @@ func (h *Harness) Run(ctx context.Context, c *run.Claim) (err error) {
 		subagents: map[string]agent.EmbeddedSubagent{}, resources: rc.Release.OnDemandResources()}
 	t.resumed = rc.Run.StepCount > 0
 	t.flow.gw = h.Gateways[t.def.Tools.Gateway] // (before the tools of a run that gets none are taken away: the calls it sent earlier are still judged)
+	callerTools := rc.Run.Input.ToolExecution == run.ToolExecutionCaller
+	t.def.Limits.MaxSteps = model.StepLimit(h.ProviderSettings, &t.def, callerTools) // one step where the run gets no tool, or only the caller's (D400: the API asks the same function)
 	if t.noTools() {
 		if t.def.Output == nil && (len(t.def.Tools.Allow) > 0 || len(t.def.Context.Tools) > 0 || len(rc.Release.Subagents) > 0 || len(rc.Run.Input.Tools) > 0 || len(t.resources) > 0) {
 			// D192: the release was compiled when its candidates could think beside tools, and one no longer can: its tools are withheld, and the run says so
@@ -448,14 +456,12 @@ func (h *Harness) Run(ctx context.Context, c *run.Claim) (err error) {
 		// sub-agent, no skill resource, and one model step (the attempts at a valid answer are within the step)
 		t.def.Tools = agent.ToolPolicy{Allow: []string{}}
 		t.def.Context.Tools = nil
-		t.def.Limits.MaxSteps = 1
 		t.resources = nil
-	} else if rc.Run.Input.ToolExecution == run.ToolExecutionCaller {
+	} else if callerTools {
 		// ADR-0001 D19: the caller executes every tool. No gateway tools are offered (the release's
 		// and its skills' alike), no sub-agents and no resources, and the run is one model call: a
 		// final answer, or proposals the caller executes and answers in its next run.
 		t.def.Tools = agent.ToolPolicy{Allow: []string{}}
-		t.def.Limits.MaxSteps = 1
 		t.resources = nil
 	} else if rc.Run.Depth < t.def.Limits.MaxSubagentDepth {
 		for _, sub := range rc.Release.Subagents {
@@ -1896,6 +1902,9 @@ func (s *streamer) finish() error {
 func (t *turn) loop() error {
 	h := t.h
 	for {
+		if t.overAnswered() {
+			return t.end(h.finish) // D403
+		}
 		if run.Overdue(t.rc.Run.DeadlineAt, h.Now()) {
 			return h.fail(t.ctx, t.claim, run.FailTimeout, timeoutMessage)
 		}
@@ -1903,7 +1912,10 @@ func (t *turn) loop() error {
 			return errStopped // boundary 2 (D47): every earlier step is stored and answered; no step is started
 		}
 		primary := t.def.Model
-		step, cancelRequested, err := h.Store.StartStep(t.ctx, t.claim, t.def.Limits.MaxSteps, t.def.Limits.MaxTokensPerRun, primary.Provider, primary.Model)
+		start, cancelRequested, err := h.Store.StartStep(t.ctx, t.claim, t.def.Limits.MaxSteps, t.def.Limits.MaxTokensPerRun, primary.Provider, primary.Model)
+		if over, ferr := t.refusedAnswered(start, cancelRequested, err); over {
+			return ferr // D403
+		}
 		if errors.Is(err, run.ErrStepLimit) {
 			// D41: a finished file can still be in the workspace. Deliver it before the run is failed, while
 			// the write ticket is still there. A store or credential error already finished the run.
@@ -1920,10 +1932,12 @@ func (t *turn) loop() error {
 		if err != nil {
 			return err
 		}
+		step := start.Step
 		t.step = step
 		if cancelRequested {
 			return t.canceled()
 		}
+		t.deliver(start) // D401
 		if step > 1 {
 			if failed, err := t.verifyContext(); err != nil || failed {
 				return err
@@ -2118,7 +2132,10 @@ func (t *turn) loop() error {
 				}
 				return h.fail(t.ctx, t.claim, run.FailModel, msg)
 			}
-			return t.complete()
+			if err := t.complete(); !errors.Is(err, run.ErrMessagesWaiting) {
+				return err
+			}
+			continue // D403: a message of the member waits: the next step is given it
 		}
 		rest, err := t.dispatch(calls, interrupts)
 		if err != nil {
@@ -2133,10 +2150,8 @@ func (t *turn) loop() error {
 	}
 }
 
-func (t *turn) complete() error {
-	if t.h.Metrics != nil {
-		t.h.Metrics.RunFinished(run.StatusCompleted)
-	}
+// end completes the run: finish is how the store is asked, and may find that messages wait (run.ErrMessagesWaiting: nothing was written, and the run is not counted).
+func (t *turn) end(finish func(ctx context.Context, c *run.Claim, events []agui.Event) error) error {
 	x, remember := t.exchange()
 	subject := ""
 	if remember && t.h.Remember.Exchanger != nil {
@@ -2147,8 +2162,11 @@ func (t *turn) complete() error {
 	if err := t.h.Store.CheckSources(t.ctx, t.claim, t.finalAnswer()); err != nil {
 		return err
 	}
-	if err := t.h.Store.Finish(t.ctx, t.claim, run.StatusCompleted, "", "", []agui.Event{agui.RunFinished(t.rc.Run.ThreadID, t.rc.Run.ID, agui.OutcomeSuccess, nil)}); err != nil {
+	if err := finish(t.ctx, t.claim, []agui.Event{agui.RunFinished(t.rc.Run.ThreadID, t.rc.Run.ID, agui.OutcomeSuccess, nil)}); err != nil {
 		return err
+	}
+	if t.h.Metrics != nil {
+		t.h.Metrics.RunFinished(run.StatusCompleted) // D403: once, when the run has ended
 	}
 	if remember {
 		t.h.remember(x, subject)
@@ -2156,22 +2174,9 @@ func (t *turn) complete() error {
 	return nil
 }
 
-// finalAnswer is the text of the run's last assistant message: what the citation check reads.
-func (t *turn) finalAnswer() string {
-	if t.endText != "" {
-		return t.endText
-	}
-	for i := len(t.messages) - 1; i >= 0; i-- {
-		if t.messages[i].Role == agui.RoleAssistant {
-			return t.messages[i].Content
-		}
-	}
-	return ""
-}
-
 // exchange says whether this turn's run is to be remembered (D33) and what was said: a caller's run
 // of an agent with context.cmi, owned by a subject, ending in a final answer (no tool calls) to a
-// non-empty last user message. Sub-agent and evaluation runs are not remembered.
+// non-empty user message. Sub-agent and evaluation runs are not remembered.
 func (t *turn) exchange() (cmiclient.Exchange, bool) {
 	if t.def.Output != nil {
 		return cmiclient.Exchange{}, false // D133: no JSON is handed to the CMI and no fact is extracted from it
@@ -2188,13 +2193,7 @@ func (t *turn) exchange() (cmiclient.Exchange, bool) {
 	if last.Role != agui.RoleAssistant || len(last.ToolCalls) > 0 || strings.TrimSpace(last.Content) == "" {
 		return cmiclient.Exchange{}, false
 	}
-	user := ""
-	for i := len(t.messages) - 1; i >= 0; i-- {
-		if t.messages[i].Role == agui.RoleUser && strings.TrimSpace(t.messages[i].Content) != "" {
-			user = t.messages[i].Content
-			break
-		}
-	}
+	user := t.question()
 	if user == "" {
 		return cmiclient.Exchange{}, false
 	}
@@ -2202,7 +2201,7 @@ func (t *turn) exchange() (cmiclient.Exchange, bool) {
 	if t.h.Now != nil {
 		now = t.h.Now
 	}
-	x := cmiclient.Exchange{RunID: run.ID, ThreadID: run.ThreadID, Agent: t.rc.Release.AgentName, Subject: run.Owner, Message: user, Answer: last.Content, At: now()}
+	x := cmiclient.Exchange{RunID: run.ID, ThreadID: run.ThreadID, Agent: t.rc.Release.AgentName, Subject: run.Owner, Message: user, Answer: t.finalAnswer(), At: now()}
 	// H6 (design 5.2): before every attempt the write asks whether the run was erased since (its conversation deleted, its subject erased)
 	if g, ok := t.h.Store.(interface {
 		RunErased(ctx context.Context, tenant, runID string) (bool, error)
@@ -3246,10 +3245,15 @@ func (t *turn) guardedMessages() ([]agui.Message, error) {
 			}
 		}
 	}
-	for i, m := range t.messages {
-		for nextNote < len(t.notes) && t.notes[nextNote].after <= i { // D59: a note stays where it was written: after the thread as it was then
+	for _, s := range answersInPlace(t.messages) { // D406: every call with its answer; a call and its answers have one place, so no note comes between them
+		m := s.msg
+		for nextNote < len(t.notes) && t.notes[nextNote].after <= s.at { // D59: a note stays where it was written: after the thread as it was then
 			msgs = append(msgs, t.notes[nextNote].msg)
 			nextNote++
+		}
+		if s.filler {
+			msgs = append(msgs, m) // the HOST's own words: not wrapped as untrusted
+			continue
 		}
 		body := m.Content
 		if s, ok := view.results[m.ID]; ok {
@@ -3448,7 +3452,7 @@ func (t *turn) verifyContext() (bool, error) {
 	if mode == "refresh" {
 		query := ""
 		for i := len(t.rc.Messages) - 1; i >= 0; i-- {
-			if m := t.rc.Messages[i]; m.Role == agui.RoleUser && m.Content != "" {
+			if m := t.rc.Messages[i]; m.Role == agui.RoleUser && m.Kind != agui.KindInterjection && m.Content != "" { // D405: the question the run was started with
 				query = cmiclient.CutBytes(m.Content, 4096)
 				break
 			}

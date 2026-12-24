@@ -156,6 +156,13 @@ func (c *crashStore) Finish(ctx context.Context, cl *run.Claim, status, code, ms
 	return c.memStore.Finish(ctx, cl, status, code, msg, ev)
 }
 
+func (c *crashStore) FinishUnlessWaiting(ctx context.Context, cl *run.Claim, ev []agui.Event) error {
+	if c.dead.Load() {
+		return run.ErrFenced
+	}
+	return c.memStore.FinishUnlessWaiting(ctx, cl, ev)
+}
+
 // interruptions are the idp.host/tool.interrupted events of the run's stream.
 func interruptions(m *memStore) []map[string]any {
 	m.mu.Lock()

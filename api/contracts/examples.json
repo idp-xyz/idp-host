@@ -1,5 +1,5 @@
 {
-  "description": "idp.telos.host 1.24.0 的示例：每一个都是 idp-host 实际产出或原样接受的文档（AgentRelease 经 agent.Seal 密封，AgentRun 是 API 返回的运行记录，RunOptions 经 run.ParseOptions 解析后原样往返）。",
+  "description": "idp.telos.host 1.25.0 的示例：每一个都是 idp-host 实际产出或原样接受的文档（AgentRelease 经 agent.Seal 密封，AgentRun 是 API 返回的运行记录，RunOptions 经 run.ParseOptions 解析后原样往返）。",
   "generatedBy": "go test ./internal/run -run TestContract -update",
   "examples": [
     {
@@ -868,6 +868,31 @@
       "definition": "AgentRun",
       "value": {
         "agentId": "9e8d7c6b-0000-4000-8000-000000000002",
+        "cancelRequested": true,
+        "createdAt": "2026-11-03T13:50:00Z",
+        "deadlineAt": "2026-11-03T14:00:00Z",
+        "finishedAt": "2026-11-03T13:53:00Z",
+        "owner": "carol",
+        "releaseDigest": "sha256:3db82abeef8d3d583aa5c606885f177cc804a13ed4d26456a583a7027a75d060",
+        "releaseId": "7f3c1a2e-5b6d-4c8e-9f01-23456789abcd",
+        "runId": "run_01JD7Q3Z8M8T0G3C6N4V9S2A1G",
+        "startedAt": "2026-11-03T13:50:01Z",
+        "status": "CANCELED",
+        "stepCount": 2,
+        "threadId": "thr-ops-46",
+        "undeliveredMessages": [
+          {
+            "content": "只要 9 月的，单位用欧元",
+            "createdAt": "2026-11-03T13:52:00Z",
+            "messageId": "msg_3f1c9a5e7b2d4068a1c3e5f70918b2d4"
+          }
+        ]
+      }
+    },
+    {
+      "definition": "AgentRun",
+      "value": {
+        "agentId": "9e8d7c6b-0000-4000-8000-000000000002",
         "cancelRequested": false,
         "createdAt": "2026-11-03T13:20:00Z",
         "deadlineAt": "2026-11-03T13:30:00Z",
@@ -1124,6 +1149,34 @@
           "knowledge__read",
           "knowledge__find"
         ]
+      }
+    },
+    {
+      "definition": "RunMessage",
+      "value": {
+        "createdAt": "2026-11-03T13:52:00Z",
+        "messageId": "msg_3f1c9a5e7b2d4068a1c3e5f70918b2d4",
+        "runId": "run_01JD7Q3Z8M8T0G3C6N4V9S2A1G",
+        "state": "waiting"
+      }
+    },
+    {
+      "definition": "RunMessage",
+      "value": {
+        "createdAt": "2026-11-03T13:52:00Z",
+        "messageId": "msg_3f1c9a5e7b2d4068a1c3e5f70918b2d4",
+        "runId": "run_01JD7Q3Z8M8T0G3C6N4V9S2A1G",
+        "state": "delivered",
+        "step": 3
+      }
+    },
+    {
+      "definition": "RunMessage",
+      "value": {
+        "createdAt": "2026-11-03T13:52:00Z",
+        "messageId": "msg_3f1c9a5e7b2d4068a1c3e5f70918b2d4",
+        "runId": "run_01JD7Q3Z8M8T0G3C6N4V9S2A1G",
+        "state": "undelivered"
       }
     },
     {

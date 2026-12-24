@@ -86,8 +86,7 @@ func (s *Store) DataFlow(ctx context.Context, c *run.Claim, addresses bool) (*ru
 			return err
 		}
 		if rows, err = tx.Query(ctx, `SELECT m.id FROM thread_messages m JOIN runs r ON r.tenant_id = m.tenant_id AND r.id = m.run_id
-			WHERE m.thread_id = $1 AND m.message->>'role' = 'user' AND r.parent_run_id IS NULL AND r.execution_ref IS NULL AND r.purpose IS NULL AND NOT starts_with(r.idempotency_key, $2)`,
-			r.ThreadID, run.A2AKeyPrefix); err != nil {
+			WHERE m.thread_id = $1 AND m.message->>'role' = 'user' AND `+memberStarted, r.ThreadID); err != nil {
 			return err
 		}
 		ids, err := pgx.CollectRows(rows, pgx.RowTo[string])

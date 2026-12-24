@@ -96,6 +96,21 @@ func ThinkingBlocksTools(settings map[string]ProviderSettings, m agent.ModelProf
 	return ""
 }
 
+// NoTools reports whether a run of the definition gets no tool by any path: a structured answer (D132), or a candidate that thinks and cannot in a request that
+// carries tools (D137, D174, D333).
+func NoTools(settings map[string]ProviderSettings, def *agent.Definition) bool {
+	return def.NoTools() || ThinkingBlocksTools(settings, def.Model) != ""
+}
+
+// StepLimit is how many steps a run of the effective definition may make: one where it gets no tool, or only the caller's, who answers them in another run (D19). The
+// harness runs by it, and the API decides by it whether a message to a run in progress can still be given to a step (D400).
+func StepLimit(settings map[string]ProviderSettings, def *agent.Definition, callerTools bool) int {
+	if callerTools || NoTools(settings, def) {
+		return 1
+	}
+	return def.Limits.MaxSteps
+}
+
 // CheckThinking is the compile and activation check of a release with tools (D137, D174): every candidate that is asked to think must be able to beside
 // tools (ThinkingBlocksTools), and one that gives its reasoning back must have an explicit way to be asked not to. It names the candidate.
 func CheckThinking(settings map[string]ProviderSettings, doc *agent.Document) error {

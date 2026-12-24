@@ -38,8 +38,8 @@ type Message struct {
 	ToolCallID string     `json:"toolCallId,omitempty"`
 	Error      string     `json:"error,omitempty"`
 	// Kind is "activity" for the assistant message that holds the answer of an agent whose answer is delivered as an activity (ADR-0001 D133):
-	// its content is the validated JSON text, ActivityType the type the release named, and ID the messageId of the ACTIVITY_SNAPSHOT. Only
-	// the HOST sets them; a message a caller supplies has them cleared.
+	// its content is the validated JSON text, ActivityType the type the release named, and ID the messageId of the ACTIVITY_SNAPSHOT. It is
+	// "interjection" for a user message that was given to a run already in progress (D401). Only the HOST sets them; a message a caller supplies has them cleared.
 	Kind         string `json:"kind,omitempty"`
 	ActivityType string `json:"activityType,omitempty"`
 	// Host is what the HOST knows of a tool message and the model is not told as part of the result (D156): which run wrote it, how the call
@@ -115,6 +115,9 @@ var ImageRefusalCodes = []string{"status_400", "status_413"}
 
 // KindActivity is the Kind of the thread message of an activity.
 const KindActivity = "activity"
+
+// KindInterjection is the Kind of a message its member sent while the run was in progress (D401).
+const KindInterjection = "interjection"
 
 // ToolCall is a function call the assistant requested.
 type ToolCall struct {
@@ -438,6 +441,11 @@ const (
 	// CustomToolInterrupted: a tool call was cut short and was either sent again or answered as interrupted (D47).
 	// Payload {toolCallId, tool, resent, reason}; reason is worker_stopped, deadline or canceled.
 	CustomToolInterrupted = "idp.host/tool.interrupted"
+	// CustomMessageReceived: the member said something to the run while it was in progress, and it waits for the next step (D401): {messageId, content,
+	// createdAt}. CustomMessageDelivered: a step was given it: {messageId, step}. A message without the second when the run's last event comes was not
+	// delivered (D404).
+	CustomMessageReceived  = "idp.host/message.received"
+	CustomMessageDelivered = "idp.host/message.delivered"
 	// sub-agent runs (ADR-0001 D22), emitted on the parent run's stream
 	CustomSubagentStarted       = "idp.host/subagent.started"
 	CustomSubagentAwaitingInput = "idp.host/subagent.awaiting_input"
@@ -512,7 +520,8 @@ const (
 	// as it was and has no number (D71): {toolCallId, tool, reason: no_structured_citations}.
 	CustomCitationsUnnumbered = "idp.host/citations.unnumbered"
 	// CustomRunSources is written once when a run that has sources, or that was dropping entries, completes: the full list
-	// of the run's web sources with the counts of what was not recorded (D49).
+	// of the run's web sources with the counts of what was not recorded (D49). A run that goes on for a message that came at that very
+	// moment writes it again (D403): the last one counts.
 	CustomRunSources = "idp.host/run.sources"
 
 	// CustomReasoningUnavailable: the thread cannot give a provider its reasoning back (D174), so the requests of it that carry tools are made with

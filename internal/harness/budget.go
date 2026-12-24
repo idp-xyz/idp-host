@@ -61,6 +61,9 @@ func (t *turn) budgetNote() string {
 			fmt.Fprintf(&b, " The run ends at %s (%s left).", d.UTC().Format(time.RFC3339), humanRemain(remain))
 		}
 	}
+	if n := t.waited(); n > 0 { // D401: not "above": some providers are given the notes apart from the conversation
+		fmt.Fprintf(&b, " While you were working the member sent more: the last %d user message(s) of the conversation. Take them into account and go on; they do not cancel the earlier request unless they say so.", n)
+	}
 	b.WriteString(t.hint) // D52: set by guardedMessages when the context is filling; empty otherwise
 	if t.wrappingUp() {
 		b.WriteString(" Wrap-up: only file delivery is available now. Deliver each file the user should receive, with target output. Do not inspect, edit or run code.")

@@ -114,6 +114,7 @@ type Context struct {
 	Run       Run
 	Release   *agent.Document
 	Messages  []agui.Message
+	RunFrom   int        // the place of the run's first message: a thread has one run at a time, so the run's messages are the last ones (D405)
 	ToolCalls []ToolCall // unresolved: pending, confirmed, rejected, expired or delegated but not yet answered
 	// LastCalls are the records, in any state, of the tool calls of the thread's last assistant message that has tool
 	// calls. Data written before D47 (the message and its calls in two transactions, a call's state and its tool message in
@@ -336,14 +337,16 @@ type Run struct {
 	KnowledgeSources    []KnowledgeSource `json:"knowledgeSources,omitempty"` // D75: the knowledge passages the run's tree numbered, in a list of their own
 	UnverifiedCitations []int             `json:"unverifiedCitations,omitempty"`
 	UnlistedCitations   []int             `json:"unlistedCitations,omitempty"` // cited, given by the tree, but not in either list
-	EvaluationID        string            `json:"-"`
-	CredentialExpiresAt time.Time         `json:"-"`
-	TraceID             string            `json:"traceId,omitempty"`
-	Traceparent         string            `json:"-"` // the W3C traceparent of the request that created the run; the worker's turn continues it (D57)
-	DeadlineAt          time.Time         `json:"deadlineAt"`
-	CreatedAt           time.Time         `json:"createdAt"`
-	StartedAt           time.Time         `json:"startedAt,omitzero"`
-	FinishedAt          time.Time         `json:"finishedAt,omitzero"`
+	// UndeliveredMessages are the member's messages that came too late for a run that has ended (D404).
+	UndeliveredMessages []UndeliveredMessage `json:"undeliveredMessages,omitempty"`
+	EvaluationID        string               `json:"-"`
+	CredentialExpiresAt time.Time            `json:"-"`
+	TraceID             string               `json:"traceId,omitempty"`
+	Traceparent         string               `json:"-"` // the W3C traceparent of the request that created the run; the worker's turn continues it (D57)
+	DeadlineAt          time.Time            `json:"deadlineAt"`
+	CreatedAt           time.Time            `json:"createdAt"`
+	StartedAt           time.Time            `json:"startedAt,omitzero"`
+	FinishedAt          time.Time            `json:"finishedAt,omitzero"`
 }
 
 // Event is one persisted AG-UI event of a run.

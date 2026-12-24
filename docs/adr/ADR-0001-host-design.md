@@ -3597,3 +3597,62 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 | 10 次的上限；没标记的不限；`page` 不限；跨认领数 | TestAMarkedRunAsksForTenUnseenAddresses，第一、四项还有 TestTheLimitOfAddressesHoldsOverTheClaimsOnPostgres |
 | 创建时就标着的只说一次；前端工具的调用要标 | TestARunThatStartsMarkedSaysWhyOnce；TestTheCallsOfOneMessageAreJudgedTogether |
 | `package: off` 不取包；与只对包有意义的设置不能同写 | TestKnowledgeToolsWithoutTheOpeningPackageOnPostgres；TestAContextWithoutThePackage |
+
+## 运行中插话（ST-1；D400–D406；设计在平台仓库 `docs/adr/host-steering-delegation-design.md` v2，以它的第 1 节为准；契约 1.24.0 → 1.25.0 只增不改，迁移 0023）
+
+起因：会话里有运行在进行时，发新消息是 409。成员看到助手走偏了，只能停掉重来，已经花掉的步骤和 token 全部作废。负责人 2026-12-24 定：成员可以在运行中途说一句话，由下一步读到。复核时另外查出一个现有的毛病（D406）：成员在等确认时停止运行之后，那段会话从此每次都被供应商拒绝。
+
+保证的性质：**收下的一条消息，要么交给了某一步、在线程里、模型读到了，要么在运行结束之后说得出它没有送达。** 没有第三种。不保证模型照着做；也不保证收下的一定送得到——收下之后运行仍可能被取消、超时、失败，或以前端工具的调用结束。
+
+| 条目 | 决定 | 来源 |
+| --- | --- | --- |
+| D400 | **接口：`POST /v1/runs/{id}/messages`，只收属主本人的纯文本。** `Idempotency-Key` 必填（1–128 个字符），体只有 `content`（1–16,000 个字符，不含 NUL，是 UTF-8；字节在解码之前就查，因为 JSON 解码器会悄悄把坏字节换成 U+FFFD，成员说的就成了别的话）。属主按 `p.Subject` 查，管理员也是 404：不能替成员说话，与 D315 相同。**重发先答，再看运行的状态**：发送方没收到答复时，问的是"我那条怎样了"，运行结束了也得答得出。检查的次序：422、404、重发、`RUN_ENDED`、`MESSAGE_NOT_TAKEN`、`RUN_ENDING`、`MESSAGE_LIMIT`。`RUN_ENDING` 防的是收下了却必然送不到：已要求取消、过了时限（数据库的时钟）、已在最后一步。最后一步是第几步，由 `model.StepLimit` 说，harness 用的也是它：会思考而不能带工具的模型（D137、D192）发布件写 10 步、实际只走 1 步，两处各算一遍就会不一致。运行的发布件打不开（或已不是 APPROVED）也答 `RUN_ENDING`：接手它的 worker 会让它失败。不带附件、上下文、前端工具：数据流向的规则（D347–D357）因此一个字都不用改。每次运行累计 20 条，时限、步数、token 上限都不因插话延长。 | 设计 §1.2 |
+| D401 | **存放与送达。** 新表 `run_messages`（迁移 0023，授权与行级安全照 0022）。收下是一个事务：先锁运行行，再检查，再插入，并写 `idp.host/message.received`。送达在 `StartStep` 的事务里，步数与预算都通过之后，而且没有要求取消（`StartStep` 遇到取消照样加一步再把标志交回，所以是一条显式的条件）：按次序写进线程（`role: user`，`kind: "interjection"`，id 是收下时 HOST 给的那个），记 `delivered_at` 与步号，清空 `content`（重发靠哈希比对），在 `STEP_STARTED` 之后写 `idp.host/message.delivered`。同一个事务加 fencing，所以换 worker 不会送两遍，死在提交之后也不会丢。`StartStep` 返回一个小结构（步号与送达的消息）。**"成员发起的"只有一处实现**：存储层的 SQL 片段 `memberStarted`（没有父运行、`execution_ref`、`purpose`，幂等键不以 `a2a:` 开头），`DataFlow`（D355）、收下、送达三处共用，所以送达的必然是成员写的，harness 只把消息号加进 `t.flow.member`；没有受管工具的运行那个 map 是 nil，就不加。模型怎么知道这是半路来的：预算注记里一句固定的话，条数由线程推出（最后一条助手消息或普通用户消息之后的插话），换 worker 不丢；不改成员的原文，也不说"上面"——Anthropic 与 Gemini 的适配器把注记并进系统提示，没有位置。 | 设计 §1.3 |
+| D402 | **哪些运行收。** 根运行、由成员发起、回答不是结构化输出的，在 `QUEUED`、`RUNNING`、`AWAITING_INPUT`、`AWAITING_SUBAGENT` 时收。子运行、流程、A2A、评测、结构化输出、`toolExecution: caller` 答 `MESSAGE_NOT_TAKEN`，文字说明是哪一种：结构化输出与 `caller` 只有一步，前四种的"用户消息"不是成员写的。**插话从来不是确认**：不碰 `tool_calls`，等确认的调用只有 `decide` 能改。不转给子智能体（话是对这次运行说的），也不提前叫醒父运行。 | 设计 §1.4 |
+| D403 | **与"正要结束"抢先后。** 单步的聊天智能体几乎每次都是在写最后一个回答时收到插话，所以有消息在等就不结束，回到循环顶端再走一步。`complete()` 的第一件事是不加锁地看一眼：有就直接回头，不计数、不取凭据、不核对引用（`CheckSources` 自成事务、发 `idp.host/run.sources`，两个消费方都把它当成"运行完成了"）。真正算数的检查在 `Store.FinishUnlessWaiting`：锁住运行行之后查，有就什么都不写，返回 `ErrMessagesWaiting`。同一把行锁：要么消息先提交、它看见；要么它先提交、发送方得到 `RUN_ENDED`。已要求取消时不看，照常完成（D46：取消来得比存下的回答晚）。**只在还能往下走时回头**：有回答；还有步数——有工具的至少两步（只剩一步时模型若去调工具，下一步就是 `STEP_LIMIT`，已经答完的运行变成失败），没有工具的至少一步；没过时限；不是死路收尾（D171、D173），不是以前端工具的调用结束。**已经有了完整回答的运行，不因为送不到插话而失败**：回头之后、下一步开始之前遇到时限、停止、步数、预算或取消，照常 `COMPLETED`。这只是 worker 内存里的一个标记：唯一的窗口是死在"存下回答"与"下一步开始"之间，与今天死在"存下回答"与"结束"之间是同一回事。`idp_host_runs_finished_total` 移到真的结束之后才计，否则回头的运行计两次。 | 设计 §1.5 |
+| D404 | **"未送达"是推出来的，不是写进去的。** 运行到了终态而 `delivered_at` 为空就是；不写状态、不发事件。结束运行的路径有好几条（完成、失败、取消、清扫、级联），靠每一条都记得写，迟早漏一条。`AgentRun.undeliveredMessages` 只在终态而且有的时候出现，`GetRun` 与线程的运行列表里都有，一个列表一次查询。 | 设计 §1.6 |
+| D405 | **被它牵动的。** 长期记忆（D33）的问题是开场消息加它之后的插话，回答是这次运行里每个没有工具调用的助手消息，各以空行相连；以前只取最后一条用户消息，会把原来的问题丢掉。引用核对（D49）读同一段回答。"这次运行的"从线程里第几条开始，由存储随运行交给 worker（`run.Context.RunFrom`）。`onStale: refresh` 的问题是开场消息，不因换了 worker 变成插话。`run_messages` 进净化的表清单，擦除自己的全表扫描照样查它。指标 `idp_host_run_messages_total{outcome}`；日志只有运行号、消息号、字符数。 | 设计 §1.7 |
+| D406 | **交给模型的视图里，每个调用后面都按次序紧跟恰好一个回答。** 毛病：成员在等确认时停止运行，那个调用在线程里永远没有回答；`repairLastTurn`（D47）只看最后一步，下一次运行的最后一条是新的用户消息，于是这段会话从此每次都是 `MODEL_ERROR status_400`。等确认时超时、父运行在等子智能体时被取消，同理；一步里既有前端工具又有要确认的工具，确认之后前端那个还没有回答就调了模型，也是。改法（`answersInPlace`，在 `guardedMessages` 里）：回答在后面别处的移过来；没有的补一句 HOST 的固定话；重复的只留前面的；找不到调用的丢掉。**只改视图，不改线程**：已经坏掉的会话因此恢复，调用方之后补交的结果会替换那句话；补进线程则要在每条结束运行的路径上都记得写，也救不了已经坏掉的。有了它，"插话不会落在调用与结果之间"由构造保证。整齐的线程一条不动：对改动之前的代码录下的四种供应商的请求逐字节相同（`testdata/requests.golden`），供应商的前缀缓存不受影响。 | 设计 §1.3a |
+
+**对设计的补充（设计没有写、实现时定的）：** (1) `StartStep` 发现要求取消时，若运行已经回头，照常完成；存储已经加了一步，先把这一步关上（`error_code: canceled` 与 `STEP_FINISHED`）。(2) 一条回答属于它前面最近的、有这个调用号的助手消息；同一条消息里用了两次的号，按次序各得一个。(3) 注记里的条数遇到普通用户消息也停：上一次运行的插话不再报一遍。(4) 以前端工具的调用或死路结束的运行，引用核对与记忆的回答末尾仍是今天的那段文字：没有插话的运行，两处的结果与以前一样。(5) `undeliveredMessages` 只在那两处；创建运行的重放、取消的应答、`subruns` 不带。
+
+**知道的限度：** (1) 有工具的运行在倒数第二步收下的消息，模型若在那一步就答完，不会再走（要留两步），成为未送达。(2) 运行死在"存下回答"与"结束"之间、由别的 worker 接手时会再答一次（D47 以来如此），记忆与引用核对现在读到的是两个回答相连。(3) 线程里已有的、回答的次序与调用不同的旧消息，视图会变一次，那一段的前缀缓存失效一次。(4) 调用方补交的回答若是线程的最后一条、而它的调用在前面，移上去之后视图可以以助手消息结尾；带着新的用户消息来的不受影响。(5) 等确认的运行收下消息时，`message.received` 排在那次 `RUN_FINISHED`（interrupt）之后：读事件流的一方要用 `after` 或 `Last-Event-ID` 接着读。(6) 每次完成多一次不加锁的查询。(7) 经 AG-UI 把整段对话重发的调用方，不用 HOST 给的 `messageId`，插话会在线程里存两份。
+
+**升级须知：** 迁移 0023 只加一张空表，不用停机。程序要求数据库的版本完全相等，上一版的副本在迁移之后重启会拒绝启动，**回滚必须恢复数据库备份**，备份之后收下的插话会丢。idp-workspace 的收件箱把等确认期间的别的事件当成"运行继续了"，所以先升 Workspace，再升 HOST。
+
+**先跑红的测试（5bd7789 上）：** `tests/integration/unanswered_call_test.go`（`MODEL_ERROR status_400`）与 `tests/integration/run_messages_test.go` 里除 TestAWorkerKnowsWhereTheRunsMessagesBegin（写在实现之后）的全部（没有路由，404；没有表）。`internal/harness/messages_test.go` 写在实现之后，靠下面的移除行证明它们会红。**护栏：** TestAThreadInOrderIsSentAsItWas，它的 golden 文件由 5bd7789 的代码写成。
+
+**移除行（跑过：在工作树的一份副本里逐条拿掉控制，指定的测试变红，再从原文件恢复并逐字节比对）：**
+
+| 拿掉 | 变红 |
+| --- | --- |
+| 按属主查 | TestOnlyTheOwnerOfARunSpeaksInIt |
+| 收下时锁运行行 | TestAMessageAndTheEndOfTheRunAreInOneOrder、TestARepeatedMessageIsOneMessage |
+| 重发先答（改成先看运行的状态）；重发比对内容 | TestAMessageSentWhileARunWorksIsGivenToItsNextStep、TestWhatWasNotDeliveredIsSaidSo；前者 |
+| `RUN_ENDED` | TestAMessageAndTheEndOfTheRunAreInOneOrder、TestAMessageSentWhileARunWorksIsGivenToItsNextStep |
+| `memberStarted` 的四个条件，逐个；送达不问它 | TestWhichRunsTakeMessages，`execution_ref` 与 `a2a:` 还有 TestWhatAClaimReadsForTheRuleOnPostgres |
+| 不收的六种，逐个 | TestWhichRunsTakeMessages |
+| `RUN_ENDING` 的三个原因，逐个；API 改用发布件写的步数 | TestAMessageIsNotTakenWhenNoStepComes |
+| 20 条；空白；长度；NUL；解码前查 UTF-8；键；多余的字段，逐个 | TestTheBoundsOfAMessage |
+| `writeError` 里的四个新代码 | TestAMessageSentWhileARunWorksIsGivenToItsNextStep、TestAMessageIsNotTakenWhenNoStepComes、TestWhichRunsTakeMessages、TestTheBoundsOfAMessage |
+| 要求取消后不送达；要求取消后不为消息留住运行 | TestACancelledRunIsGivenNoMessage |
+| 只送等待中的；送达时改那一行 | TestAMessageIsDeliveredOnce |
+| 结束时在锁里再看一次 | TestAMessageAndTheEndOfTheRunAreInOneOrder（存储）；TestAMessageAfterTheLookTurnsTheEndBack（harness） |
+| 净化清单里的 `run_messages`；行级安全；服务角色不能删 | TestTheMessagesOfARunAreErasedWithIt |
+| 未送达：只在终态；`GetRun`；列表；列表一次查询，逐个 | TestWhatWasNotDeliveredIsSaidSo |
+| 日志不带内容（改成带） | TestAMessageIsNotInTheLogsOrTheMetrics |
+| 送达的消息算成员写的；nil map 的判断 | TestAnAddressInAMessageIsTheMembers；TestADeliveredMessageIsTheMembers |
+| `kind: "interjection"` | TestAMessageSentWhileARunWorksIsGivenToItsNextStep、TestARunWithItsAnswerGoesOnForAWaitingMessage |
+| `complete()` 先看一眼 | TestARunWithItsAnswerLooksBeforeItEnds |
+| 能不能往下走的五个条件，逐个；有工具要两步 | TestARunThatMayNotGoOnEnds |
+| 回头之后照常完成：时限、停止、步数、预算、取消，逐个；关上已经加的那一步 | TestARunThatTurnedBackStillEndsWithItsAnswer |
+| 步开始之后标记作废 | TestARunThatWentOnCanFail |
+| 真的结束之后才计数 | TestAMessageAfterTheLookTurnsTheEndBack |
+| 注记里的那句话；条数停在别的消息 | TestARunWithItsAnswerLooksBeforeItEnds；TestTheNoteCountsTheMessagesTheModelHasNotReadYet |
+| 记忆的问题：开场消息，加插话；回答：每一个，只取这次运行的 | TestWhatARunWithMessagesLeavesBehind |
+| 这次运行的消息从哪里开始（存储） | TestAWorkerKnowsWhereTheRunsMessagesBegin |
+| 刷新用开场的问题 | TestARefreshAsksTheQuestionTheRunWasStartedWith |
+| 视图归位（整个拿掉） | TestTheConversationGoesOnAfterACancelWhileACallWaits、TestTheConversationGoesOnAfterATimeoutWhileACallWaits、TestTheConversationGoesOnAfterACancelWhileASubAgentWorks、TestAMessageAfterAStepWithACallersToolAndAConfirmation |
+| 没有回答的补一句；按调用次序；先到的回答算数；在调用之前的不算它的 | TestEveryCallIsAnsweredInItsPlace、TestTheViewOfAnyThread，次序那条还有 TestEveryProviderIsSentAnAnswerForEveryCall |
+| 留下的注记（D59）不插进一组里 | TestAKeptNoteDoesNotStandBetweenACallAndItsAnswer |
+| 补的那句话不包成不可信 | TestAMessageAfterAStepWithACallersToolAndAConfirmation |

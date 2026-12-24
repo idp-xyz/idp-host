@@ -107,6 +107,7 @@ type API struct {
 	quota      *observability.CounterVec
 
 	surfaceRefreshes *observability.CounterVec
+	runMessages      *observability.CounterVec // D405
 	refreshRate      minuteRate
 	refreshing       inProgress
 }
@@ -180,7 +181,8 @@ func (a *API) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.As(err, &pb):
 	case errors.As(err, &se):
-		status := map[string]int{"NOT_FOUND": 404, "CONFLICT": 409, "FORBIDDEN": 403, "INVALID": 422, "GONE": 410, "QUOTA_EXCEEDED": 429, "EVALUATION_REQUIRED": 409, "UNAVAILABLE": 503}[se.Code]
+		status := map[string]int{"NOT_FOUND": 404, "CONFLICT": 409, "FORBIDDEN": 403, "INVALID": 422, "GONE": 410, "QUOTA_EXCEEDED": 429, "EVALUATION_REQUIRED": 409, "UNAVAILABLE": 503,
+			"RUN_ENDED": 409, "RUN_ENDING": 409, "MESSAGE_NOT_TAKEN": 409, "MESSAGE_LIMIT": 409}[se.Code] // D400
 		if se.Code == "QUOTA_EXCEEDED" && a.quota != nil {
 			a.quota.Inc(quotaKind(se.Message))
 		}
@@ -235,6 +237,7 @@ func (a *API) Handler() http.Handler {
 	if a.Metrics != nil {
 		a.quota = a.Metrics.Counter("idp_host_quota_rejections_total", "Run requests refused by tenant governance, by kind.", "kind")
 		a.surfaceRefreshes = a.Metrics.Counter("idp_host_surface_refresh_total", "Refreshes of a surface's data (D319), by outcome.", "outcome")
+		a.runMessages = a.Metrics.RunMessages()
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
@@ -608,6 +611,7 @@ func (a *API) Handler() http.Handler {
 		out, err := a.Store.DecideToolCall(r.Context(), p.Tenant, p.Subject, r.PathValue("id"), r.PathValue("call"), in.Decision)
 		return 200, out, err
 	}))
+	mux.Handle("POST /v1/runs/{id}/messages", a.role(user, a.addMessage)) // D400
 	mux.Handle("POST /v1/runs/{id}/cancel", a.role(user, func(r *http.Request, p authorization.Principal) (int, any, error) {
 		out, err := a.Store.CancelRun(r.Context(), p.Tenant, ownerScope(p), r.PathValue("id"))
 		return 200, out, err

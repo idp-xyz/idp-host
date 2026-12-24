@@ -123,6 +123,12 @@ func (m *Metrics) Counter(name, help string, labels ...string) *CounterVec {
 	return c
 }
 
+// RunMessages is the counter of the members' messages to runs in progress (D405). The API counts what it takes and refuses, a worker what a step was given; in one process they
+// share it.
+func (m *Metrics) RunMessages() *CounterVec {
+	return m.Counter("idp_host_run_messages_total", "Messages of members to runs in progress, by outcome: received, delivered (given to a step), refused (the code of the answer says why).", "outcome")
+}
+
 // Histogram registers (or returns) a histogram.
 func (m *Metrics) Histogram(name, help string, buckets []float64, labels ...string) *HistogramVec {
 	m.mu.Lock()

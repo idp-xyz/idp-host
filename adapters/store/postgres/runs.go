@@ -69,7 +69,7 @@ const purgeSealed = `credential = NULL, credential_expires_at = NULL, credential
 	cmi_credential = NULL, cmi_credential_ref = NULL, cmi_renewing_until = NULL, cmi_renew_token = NULL, file_tickets = NULL`
 
 // SetTestHook sets a function the store calls at a few points of its transactions, with the point and the run: "sweep:locked" (the sweeper holds the
-// run's row), "sweep:listed" (the sweeper is about to deal with a run it listed), "finish:locked" and "decide:locked" (Finish and the owner's decision hold it). A test blocks in it to make a race happen in the order it
+// run's row), "sweep:listed" (the sweeper is about to deal with a run it listed), "finish:locked", "decide:locked" and "message:locked" (Finish, the owner's decision and a member's message hold it). A test blocks in it to make a race happen in the order it
 // wants, or returns an error (a deadlock, say) to see what the caller does with it. nil is no hook, which is how production runs.
 func (s *Store) SetTestHook(fn func(point, runID string) error) {
 	s.hookMu.Lock()
@@ -432,6 +432,9 @@ func (s *Store) GetRun(ctx context.Context, tenant, owner, id string) (*run.Run,
 		if out, err = scanRun(tx.QueryRow(ctx, `SELECT `+runCols+` FROM runs WHERE id = $1 AND ($2 = '' OR owner = $2)`, id, owner)); err != nil {
 			return err
 		}
+		if err := attachUndelivered(ctx, tx, out); err != nil {
+			return err
+		}
 		return attachSources(ctx, tx, out)
 	})
 	return out, err
@@ -456,7 +459,14 @@ func (s *Store) ListRuns(ctx context.Context, tenant, owner, threadID string) ([
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		return attachSourcesTo(ctx, tx, out)
+		ptrs := make([]*run.Run, len(out))
+		for i := range out {
+			ptrs[i] = &out[i]
+		}
+		if err := attachUndelivered(ctx, tx, ptrs...); err != nil {
+			return err
+		}
+		return attachSources(ctx, tx, ptrs...)
 	})
 	return out, err
 }
@@ -862,6 +872,9 @@ func (s *Store) Context(ctx context.Context, c *run.Claim) (*run.Context, error)
 		if out.Messages, out.ReasoningBytes, err = s.threadMessagesWithState(ctx, tx, c.TenantID, r.ThreadID); err != nil { // D174: the only reader of the sealed column
 			return err
 		}
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM thread_messages WHERE thread_id = $1 AND run_id IS DISTINCT FROM $2`, r.ThreadID, c.RunID).Scan(&out.RunFrom); err != nil { // D405
+			return err
+		}
 		if err := tx.QueryRow(ctx, `SELECT reasoning_gap_noted FROM threads WHERE id = $1`, r.ThreadID).Scan(&out.ReasoningNoted); err != nil {
 			return err
 		}
@@ -950,9 +963,9 @@ func (s *Store) AppendAssistantTurn(ctx context.Context, c *run.Claim, msg agui.
 	})
 }
 
-// StartStep increments the step counter and records the step's start, emitting STEP_STARTED. It
-// returns run.ErrStepLimit when the release's limit is reached, and whether a cancel is pending.
-func (s *Store) StartStep(ctx context.Context, c *run.Claim, maxSteps int, maxTokensPerRun int64, provider, model string) (step int, cancelRequested bool, err error) {
+// StartStep increments the step counter and records the step's start, emitting STEP_STARTED, and gives the step the messages of the member that wait for
+// the run (D401), unless a cancel is pending. It returns run.ErrStepLimit when the release's limit is reached, and whether a cancel is pending.
+func (s *Store) StartStep(ctx context.Context, c *run.Claim, maxSteps int, maxTokensPerRun int64, provider, model string) (start run.StepStart, cancelRequested bool, err error) {
 	err = s.InTenant(ctx, c.TenantID, func(tx pgx.Tx) error {
 		r, err := s.owned(ctx, tx, c)
 		if err != nil {
@@ -989,15 +1002,19 @@ func (s *Store) StartStep(ctx context.Context, c *run.Claim, maxSteps int, maxTo
 				return &run.Failure{Code: run.FailBudget, Message: "the run's token cap is reached"}
 			}
 		}
-		if err := tx.QueryRow(ctx, `UPDATE runs SET step_count = step_count + 1 WHERE id = $1 RETURNING step_count`, c.RunID).Scan(&step); err != nil {
+		if err := tx.QueryRow(ctx, `UPDATE runs SET step_count = step_count + 1 WHERE id = $1 RETURNING step_count`, c.RunID).Scan(&start.Step); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO run_steps (tenant_id, run_id, step, provider, model, worker) VALUES ($1, $2, $3, $4, $5, $6)`, c.TenantID, c.RunID, step, provider, model, c.WorkerID); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO run_steps (tenant_id, run_id, step, provider, model, worker) VALUES ($1, $2, $3, $4, $5, $6)`, c.TenantID, c.RunID, start.Step, provider, model, c.WorkerID); err != nil {
 			return err
 		}
-		return appendEvents(ctx, tx, c.TenantID, c.RunID, []agui.Event{agui.StepStarted(run.StepName(step))})
+		if err := appendEvents(ctx, tx, c.TenantID, c.RunID, []agui.Event{agui.StepStarted(run.StepName(start.Step))}); err != nil || cancelRequested {
+			return err
+		}
+		start.Messages, err = deliverMessages(ctx, tx, c, r, start.Step) // D401
+		return err
 	})
-	return step, cancelRequested, err
+	return start, cancelRequested, err
 }
 
 // durMs is a duration in milliseconds with the fraction kept, or nil (stored as NULL) when it is not known.
@@ -1197,10 +1214,16 @@ func (s *Store) Release(ctx context.Context, c *run.Claim) error {
 // the final events are appended in the same transaction.
 func (s *Store) Finish(ctx context.Context, c *run.Claim, status, failureCode, failureMessage string, events []agui.Event) error {
 	// D249: a transaction the database ends to resolve a deadlock (the sweeper holds a row this one wants while it wants one the sweeper has) is made again
-	return withDeadlockRetry(func() error { return s.finish(ctx, c, status, failureCode, failureMessage, events) })
+	return withDeadlockRetry(func() error { return s.finish(ctx, c, status, failureCode, failureMessage, events, false) })
 }
 
-func (s *Store) finish(ctx context.Context, c *run.Claim, status, failureCode, failureMessage string, events []agui.Event) error {
+// FinishUnlessWaiting completes the run unless messages of the member wait for it: then it writes nothing and answers run.ErrMessagesWaiting (D403). The run's row is locked
+// when it looks, as it is when a message is taken in, so either the message is seen here or its sender is told that the run has ended.
+func (s *Store) FinishUnlessWaiting(ctx context.Context, c *run.Claim, events []agui.Event) error {
+	return withDeadlockRetry(func() error { return s.finish(ctx, c, run.StatusCompleted, "", "", events, true) })
+}
+
+func (s *Store) finish(ctx context.Context, c *run.Claim, status, failureCode, failureMessage string, events []agui.Event, unlessWaiting bool) error {
 	return s.InTenant(ctx, c.TenantID, func(tx pgx.Tx) error {
 		// a sub-agent run's parent is locked first, as a cancel of the parent locks it before its children (childEnded takes it later
 		// anyway); the parent id never changes, so reading it unlocked is safe
@@ -1216,6 +1239,15 @@ func (s *Store) finish(ctx context.Context, c *run.Claim, status, failureCode, f
 		}
 		if err := s.hook("finish:locked", c.RunID); err != nil {
 			return err
+		}
+		if unlessWaiting {
+			var waiting bool
+			if err := tx.QueryRow(ctx, messagesWait, c.RunID).Scan(&waiting); err != nil {
+				return err
+			}
+			if waiting {
+				return run.ErrMessagesWaiting
+			}
 		}
 		if status == run.StatusAwaitingSubagent {
 			// a child may have ended while this turn was still running: then there is nothing to wait for

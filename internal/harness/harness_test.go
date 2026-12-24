@@ -54,6 +54,8 @@ type memStore struct {
 	numberings int             // how many answers took numbers
 	flowErr    error           // what DataFlow answers instead (D353)
 	notMember  map[string]bool // the user messages that no member wrote (D355)
+	waiting    []agui.Message  // what the member said to the run in progress, not given to a step yet (D401)
+	atFinish   func()          // D403: runs when the end of the run is asked for, before the store looks at what waits
 }
 
 func newMem(def agent.Definition, msgs []agui.Message, input run.Input) *memStore {
@@ -247,18 +249,46 @@ func (m *memStore) Release(context.Context, *run.Claim) error {
 	return nil
 }
 
-func (m *memStore) StartStep(_ context.Context, _ *run.Claim, maxSteps int, _ int64, provider, mdl string) (int, bool, error) {
+func (m *memStore) StartStep(_ context.Context, _ *run.Claim, maxSteps int, _ int64, provider, mdl string) (run.StepStart, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.check(); err != nil {
-		return 0, false, err
+		return run.StepStart{}, false, err
 	}
 	if m.rc.Run.StepCount >= maxSteps {
-		return 0, false, run.ErrStepLimit
+		return run.StepStart{}, false, run.ErrStepLimit
 	}
 	m.rc.Run.StepCount++
 	m.steps = append(m.steps, run.Step{Step: m.rc.Run.StepCount, Provider: provider, Model: mdl})
-	return m.rc.Run.StepCount, m.rc.Run.CancelRequested, m.appendEvents([]agui.Event{agui.StepStarted(run.StepName(m.rc.Run.StepCount))})
+	start := run.StepStart{Step: m.rc.Run.StepCount}
+	events := []agui.Event{agui.StepStarted(run.StepName(start.Step))}
+	if !m.rc.Run.CancelRequested { // D401
+		start.Messages, m.waiting = m.waiting, nil
+		m.rc.Messages = append(m.rc.Messages, start.Messages...)
+		for _, msg := range start.Messages {
+			events = append(events, agui.Custom(agui.CustomMessageDelivered, map[string]any{"messageId": msg.ID, "step": start.Step}))
+		}
+	}
+	return start, m.rc.Run.CancelRequested, m.appendEvents(events)
+}
+
+func (m *memStore) MessagesWaiting(context.Context, *run.Claim) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.waiting) > 0 && !m.rc.Run.CancelRequested, m.check()
+}
+
+// FinishUnlessWaiting is the real store's rule (D403).
+func (m *memStore) FinishUnlessWaiting(ctx context.Context, c *run.Claim, events []agui.Event) error {
+	if m.atFinish != nil {
+		m.atFinish()
+	}
+	if waiting, err := m.MessagesWaiting(ctx, c); err != nil {
+		return err
+	} else if waiting {
+		return run.ErrMessagesWaiting
+	}
+	return m.Finish(ctx, c, run.StatusCompleted, "", "", events)
 }
 
 func (m *memStore) CancelRequested(context.Context, *run.Claim) (bool, error) {

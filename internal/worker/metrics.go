@@ -32,6 +32,7 @@ type Metrics struct {
 	// the data-flow rule (D354)
 	flowRead    *observability.CounterVec
 	flowRefused *observability.CounterVec
+	messages    *observability.CounterVec // D405
 }
 
 // NewMetrics registers the worker's instruments.
@@ -53,6 +54,7 @@ func NewMetrics(m *observability.Metrics) *Metrics {
 		flowRead: m.Counter("idp_host_internal_data_read_total", "Runs offered a guarded tool that began to count as having read internal data, by why (D354): at their creation (attachments, context, context_refresh, execution_ref, a2a, "+
 			"caller_messages, earlier_run, parent_run, not_recorded) or by a call (tool_call).", "reason"),
 		flowRefused: m.Counter("idp_host_internal_data_refused_total", "Tool calls the data-flow rule refused (D354): a guarded tool after internal data (internal_data_read), one more address that only the model or an internal result had (address_limit).", "reason"),
+		messages:    m.RunMessages(),
 		memory:      m.Counter("idp_host_memory_writes_total", "Memory written to the CMI after completed runs, by outcome: of a record (written, replayed), of a fact (fact_created, fact_updated, fact_unchanged, fact_stale), of the extraction of facts (no_facts, extract_failed, extract_truncated: the output limit cut the model's answer), of either (rejected, failed, auth_failed, no_credential, refused_erasing, skipped_erased).", "outcome"),
 		extractions: m.Counter("idp_host_extraction_calls_total", "Model calls of the fact extraction, by whether the provider answered (answered: idp_host_memory_writes_total says what became of the answer) or the call failed (error, a timeout included). They are in no idp_host_model_* series and are not charged to the tenant's token budget.", "outcome"),
 		extractTok:  m.Counter("idp_host_extraction_tokens_total", "Tokens of the fact extraction's model calls as the provider reported them, by kind (prompt, completion, reasoning: the part of completion spent thinking). A call that failed or was cut by its deadline reports none.", "kind"),
@@ -114,6 +116,9 @@ func (m *Metrics) InternalDataRead(reason string) { m.flowRead.Inc(reason) }
 
 // InternalDataRefused counts a call the rule refused.
 func (m *Metrics) InternalDataRefused(reason string) { m.flowRefused.Inc(reason) }
+
+// RunMessageDelivered implements the harness's messageMetrics (D405).
+func (m *Metrics) RunMessageDelivered() { m.messages.Inc("delivered") }
 
 // withheldReasons are the reasons of idp.host/file.withheld, the words the HOST wrote; anything else is counted as "other".
 var withheldReasons = map[string]bool{"active_content": true, "unreadable": true, "encrypted": true, "not_allowed": true, "too_large": true, "check_oom": true, "check_timeout": true,
