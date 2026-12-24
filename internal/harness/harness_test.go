@@ -62,8 +62,10 @@ type memStore struct {
 
 func newMem(def agent.Definition, msgs []agui.Message, input run.Input) *memStore {
 	def.Normalize()
+	// the release's own limit (five minutes by default), as in production: a minute was too short on a slow CI runner for the runs of thirty long steps under the race detector
+	deadline := time.Now().Add(time.Duration(def.Limits.RunTimeoutSeconds) * time.Second)
 	return &memStore{calls: map[string]*run.ToolCall{}, cred: "tok", status: run.StatusRunning, children: map[string]*run.ChildOutcome{}, inputs: map[string]run.ChildRunInput{},
-		rc: run.Context{Run: run.Run{ID: "run_1", ThreadID: "thr_1", Owner: "alice", Status: run.StatusRunning, Input: input, DeadlineAt: time.Now().Add(time.Minute)},
+		rc: run.Context{Run: run.Run{ID: "run_1", ThreadID: "thr_1", Owner: "alice", Status: run.StatusRunning, Input: input, DeadlineAt: deadline},
 			Release: &agent.Document{Definition: def}, Messages: msgs},
 		events: []agui.Event{agui.RunStarted("thr_1", "run_1")}}
 }
