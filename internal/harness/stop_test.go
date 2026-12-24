@@ -217,10 +217,9 @@ func TestAStopBeforeAnythingWasDoneHandsTheRunOverAtOnce(t *testing.T) {
 	e := setup(t)
 	m := newMem(def(), user("please sum"), run.Input{})
 	e.h.Store = m
-	stop, cancel, done := runStoppable(e.h)
-	defer cancel()
-	stop()
-	_ = within(t, 5*time.Second, done, "stop at the start")
+	told := make(chan struct{})
+	close(told) // before the run begins: told after it, the run may have asked for its tools already
+	_ = within(t, 5*time.Second, runIn(e.h, run.WithStop(context.Background(), told)), "stop at the start")
 	if n := len(e.mcp.Bearers()); n != 0 || e.model.Calls() != 0 {
 		t.Errorf("the gateway saw %d requests (not even tools/list) and the model %d; want none", n, e.model.Calls())
 	}
