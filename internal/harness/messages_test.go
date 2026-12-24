@@ -58,7 +58,7 @@ func (s *steered) Credential(ctx context.Context, c *run.Claim) (string, error) 
 	return s.memStore.Credential(ctx, c)
 }
 
-func (s *steered) StartStep(ctx context.Context, c *run.Claim, maxSteps int, tokens int64, provider, model string, tree ...*run.TreeBudget) (run.StepStart, bool, error) {
+func (s *steered) StartStep(ctx context.Context, c *run.Claim, maxSteps int, tokens int64, provider, model string, tree ...int64) (run.StepStart, bool, error) {
 	if s.startStep != nil {
 		if err := s.startStep(s.rc.Run.StepCount + 1); err != nil {
 			return run.StepStart{}, false, err

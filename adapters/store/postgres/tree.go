@@ -55,7 +55,8 @@ func closes(ctx context.Context, tx pgx.Tx, r *run.Run, own int64, p Policy) (bo
 	return true, nil
 }
 
-// closeAgain is a run that a worker left in its closing step (runs.closing_step says so). When the answer is on the thread there is nothing left to do but to end the run.
+// closeAgain is a run that a worker left in its closing step (runs.closing_step says so). When the answer is on the thread there is nothing left to do but to end the run:
+// it is the last message there, so an answer of an earlier step that the run went on from for a message of the member (D403) is not taken for it.
 // Otherwise the same step is taken again, in its own row: its number, and with it the limit of steps, stays what it was, and STEP_STARTED, which is in the stream, is not written
 // again. The row is open again and keeps what an attempt that ended had used (stepUsage adds to it).
 func closeAgain(ctx context.Context, tx pgx.Tx, c *run.Claim, r *run.Run, provider, model string) (answered bool, err error) {

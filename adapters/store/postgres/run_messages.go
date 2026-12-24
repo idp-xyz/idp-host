@@ -172,6 +172,8 @@ func (s *Store) takesMessages(ctx context.Context, tx pgx.Tx, r *run.Run, maxSte
 		return fail(codeRunEnding, "the run is being cancelled")
 	case run.Overdue(r.DeadlineAt, now):
 		return fail(codeRunEnding, "the run's time is up")
+	case r.ClosingStep > 0: // D412
+		return fail(codeRunEnding, "the run is writing its last answer: the token budget of the whole task is used up")
 	case r.StepCount >= maxSteps(doc.Effective()):
 		return fail(codeRunEnding, "the run is at its last step")
 	}

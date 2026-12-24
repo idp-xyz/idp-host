@@ -964,12 +964,12 @@ func (s *Store) AppendAssistantTurn(ctx context.Context, c *run.Claim, msg agui.
 }
 
 // StartStep increments the step counter and records the step's start, emitting STEP_STARTED, and gives the step the messages of the member that wait for
-// the run (D401), unless a cancel is pending. It returns run.ErrStepLimit when the release's limit is reached, and whether a cancel is pending. tree
-// (at most one) is what the run's release says of the ceiling over its tree, and is told what the step is (D410 to D412).
-func (s *Store) StartStep(ctx context.Context, c *run.Claim, maxSteps int, maxTokensPerRun int64, provider, model string, tree ...*run.TreeBudget) (start run.StepStart, cancelRequested bool, err error) {
-	budget := &run.TreeBudget{}
-	if len(tree) > 0 {
-		budget = tree[0]
+// the run (D401), unless a cancel is pending. It returns run.ErrStepLimit when the release's limit is reached, and whether a cancel is pending.
+// maxTokensPerTree (at most one, 0 without it) is the ceiling over a tree in the run's own release (D410); the step may be the run's closing one (D412).
+func (s *Store) StartStep(ctx context.Context, c *run.Claim, maxSteps int, maxTokensPerRun int64, provider, model string, maxTokensPerTree ...int64) (start run.StepStart, cancelRequested bool, err error) {
+	var ownTree int64
+	if len(maxTokensPerTree) > 0 {
+		ownTree = maxTokensPerTree[0]
 	}
 	err = s.InTenant(ctx, c.TenantID, func(tx pgx.Tx) error {
 		r, err := s.owned(ctx, tx, c)
@@ -1009,14 +1009,17 @@ func (s *Store) StartStep(ctx context.Context, c *run.Claim, maxSteps int, maxTo
 			}
 		}
 		if again {
-			start.Step, budget.Closing = r.ClosingStep, true
-			budget.Answered, err = closeAgain(ctx, tx, c, r, provider, model)
+			start.Step, start.Closing = r.ClosingStep, true
+			if start.Answered, err = closeAgain(ctx, tx, c, r, provider, model); err != nil || start.Answered || cancelRequested {
+				return err
+			}
+			start.Messages, err = deliverMessages(ctx, tx, c, r, start.Step) // D401: what the attempt before was given is on the thread
 			return err
 		}
-		if budget.Closing, err = closes(ctx, tx, r, budget.Max, policy); err != nil {
+		if start.Closing, err = closes(ctx, tx, r, ownTree, policy); err != nil {
 			return err
 		}
-		if err := tx.QueryRow(ctx, `UPDATE runs SET step_count = step_count + 1, closing_step = CASE WHEN $2 THEN step_count + 1 END WHERE id = $1 RETURNING step_count`, c.RunID, budget.Closing).Scan(&start.Step); err != nil {
+		if err := tx.QueryRow(ctx, `UPDATE runs SET step_count = step_count + 1, closing_step = CASE WHEN $2 THEN step_count + 1 END WHERE id = $1 RETURNING step_count`, c.RunID, start.Closing).Scan(&start.Step); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO run_steps (tenant_id, run_id, step, provider, model, worker) VALUES ($1, $2, $3, $4, $5, $6)`, c.TenantID, c.RunID, start.Step, provider, model, c.WorkerID); err != nil {

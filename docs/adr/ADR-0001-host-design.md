@@ -3606,10 +3606,10 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 
 | 条目 | 决定 | 来源 |
 | --- | --- | --- |
-| D400 | **接口：`POST /v1/runs/{id}/messages`，只收属主本人的纯文本。** `Idempotency-Key` 必填（1–128 个字符），体只有 `content`（1–16,000 个字符，不含 NUL，是 UTF-8；字节在解码之前就查，因为 JSON 解码器会悄悄把坏字节换成 U+FFFD，成员说的就成了别的话）。属主按 `p.Subject` 查，管理员也是 404：不能替成员说话，与 D315 相同。**重发先答，再看运行的状态**：发送方没收到答复时，问的是"我那条怎样了"，运行结束了也得答得出。检查的次序：422、404、重发、`RUN_ENDED`、`MESSAGE_NOT_TAKEN`、`RUN_ENDING`、`MESSAGE_LIMIT`。`RUN_ENDING` 防的是收下了却必然送不到：已要求取消、过了时限（数据库的时钟）、已在最后一步。最后一步是第几步，由 `model.StepLimit` 说，harness 用的也是它：会思考而不能带工具的模型（D137、D192）发布件写 10 步、实际只走 1 步，两处各算一遍就会不一致。运行的发布件打不开（或已不是 APPROVED）也答 `RUN_ENDING`：接手它的 worker 会让它失败。不带附件、上下文、前端工具：数据流向的规则（D347–D357）因此一个字都不用改。每次运行累计 20 条，时限、步数、token 上限都不因插话延长。 | 设计 §1.2 |
+| D400 | **接口：`POST /v1/runs/{id}/messages`，只收属主本人的纯文本。** `Idempotency-Key` 必填（1–128 个字符），体只有 `content`（1–16,000 个字符，不含 NUL，是 UTF-8；字节在解码之前就查，因为 JSON 解码器会悄悄把坏字节换成 U+FFFD，成员说的就成了别的话）。属主按 `p.Subject` 查，管理员也是 404：不能替成员说话，与 D315 相同。**重发先答，再看运行的状态**：发送方没收到答复时，问的是"我那条怎样了"，运行结束了也得答得出。检查的次序：422、404、重发、`RUN_ENDED`、`MESSAGE_NOT_TAKEN`、`RUN_ENDING`、`MESSAGE_LIMIT`。`RUN_ENDING` 防的是收下了却必然送不到：已要求取消、过了时限（数据库的时钟）、已在最后一步，或收尾步已经开始（D412）。最后一步是第几步，由 `model.StepLimit` 说，harness 用的也是它：会思考而不能带工具的模型（D137、D192）发布件写 10 步、实际只走 1 步，两处各算一遍就会不一致。运行的发布件打不开（或已不是 APPROVED）也答 `RUN_ENDING`：接手它的 worker 会让它失败。不带附件、上下文、前端工具：数据流向的规则（D347–D357）因此一个字都不用改。每次运行累计 20 条，时限、步数、token 上限都不因插话延长。 | 设计 §1.2 |
 | D401 | **存放与送达。** 新表 `run_messages`（迁移 0023，授权与行级安全照 0022）。收下是一个事务：先锁运行行，再检查，再插入，并写 `idp.host/message.received`。送达在 `StartStep` 的事务里，步数与预算都通过之后，而且没有要求取消（`StartStep` 遇到取消照样加一步再把标志交回，所以是一条显式的条件）：按次序写进线程（`role: user`，`kind: "interjection"`，id 是收下时 HOST 给的那个），记 `delivered_at` 与步号，清空 `content`（重发靠哈希比对），在 `STEP_STARTED` 之后写 `idp.host/message.delivered`。同一个事务加 fencing，所以换 worker 不会送两遍，死在提交之后也不会丢。`StartStep` 返回一个小结构（步号与送达的消息）。**"成员发起的"只有一处实现**：存储层的 SQL 片段 `memberStarted`（没有父运行、`execution_ref`、`purpose`，幂等键不以 `a2a:` 开头），`DataFlow`（D355）、收下、送达三处共用，所以送达的必然是成员写的，harness 只把消息号加进 `t.flow.member`；没有受管工具的运行那个 map 是 nil，就不加。模型怎么知道这是半路来的：预算注记里一句固定的话，条数由线程推出（最后一条助手消息或普通用户消息之后的插话），换 worker 不丢；不改成员的原文，也不说"上面"——Anthropic 与 Gemini 的适配器把注记并进系统提示，没有位置。 | 设计 §1.3 |
 | D402 | **哪些运行收。** 根运行、由成员发起、回答不是结构化输出的，在 `QUEUED`、`RUNNING`、`AWAITING_INPUT`、`AWAITING_SUBAGENT` 时收。子运行、流程、A2A、评测、结构化输出、`toolExecution: caller` 答 `MESSAGE_NOT_TAKEN`，文字说明是哪一种：结构化输出与 `caller` 只有一步，前四种的"用户消息"不是成员写的。**插话从来不是确认**：不碰 `tool_calls`，等确认的调用只有 `decide` 能改。不转给子智能体（话是对这次运行说的），也不提前叫醒父运行。 | 设计 §1.4 |
-| D403 | **与"正要结束"抢先后。** 单步的聊天智能体几乎每次都是在写最后一个回答时收到插话，所以有消息在等就不结束，回到循环顶端再走一步。`complete()` 的第一件事是不加锁地看一眼：有就直接回头，不计数、不取凭据、不核对引用（`CheckSources` 自成事务、发 `idp.host/run.sources`，两个消费方都把它当成"运行完成了"）。真正算数的检查在 `Store.FinishUnlessWaiting`：锁住运行行之后查，有就什么都不写，返回 `ErrMessagesWaiting`。同一把行锁：要么消息先提交、它看见；要么它先提交、发送方得到 `RUN_ENDED`。已要求取消时不看，照常完成（D46：取消来得比存下的回答晚）。**只在还能往下走时回头**：有回答；还有步数——有工具的至少两步（只剩一步时模型若去调工具，下一步就是 `STEP_LIMIT`，已经答完的运行变成失败），没有工具的至少一步；没过时限；不是死路收尾（D171、D173），不是以前端工具的调用结束。**已经有了完整回答的运行，不因为送不到插话而失败**：回头之后、下一步开始之前遇到时限、停止、步数、预算或取消，照常 `COMPLETED`。这只是 worker 内存里的一个标记：唯一的窗口是死在"存下回答"与"下一步开始"之间，与今天死在"存下回答"与"结束"之间是同一回事。`idp_host_runs_finished_total` 移到真的结束之后才计，否则回头的运行计两次。 | 设计 §1.5 |
+| D403 | **与"正要结束"抢先后。** 单步的聊天智能体几乎每次都是在写最后一个回答时收到插话，所以有消息在等就不结束，回到循环顶端再走一步。`complete()` 的第一件事是不加锁地看一眼：有就直接回头，不计数、不取凭据、不核对引用（`CheckSources` 自成事务、发 `idp.host/run.sources`，两个消费方都把它当成"运行完成了"）。真正算数的检查在 `Store.FinishUnlessWaiting`：锁住运行行之后查，有就什么都不写，返回 `ErrMessagesWaiting`。同一把行锁：要么消息先提交、它看见；要么它先提交、发送方得到 `RUN_ENDED`。已要求取消时不看，照常完成（D46：取消来得比存下的回答晚）。**只在还能往下走时回头**：有回答；还有步数——有工具的至少两步（只剩一步时模型若去调工具，下一步就是 `STEP_LIMIT`，已经答完的运行变成失败），没有工具的至少一步；没过时限；不是死路收尾（D171、D173），不是以前端工具的调用结束，不是收尾步（D412）。**已经有了完整回答的运行，不因为送不到插话而失败**：回头之后、下一步开始之前遇到时限、停止、步数、预算或取消，照常 `COMPLETED`。这只是 worker 内存里的一个标记：唯一的窗口是死在"存下回答"与"下一步开始"之间，与今天死在"存下回答"与"结束"之间是同一回事。`idp_host_runs_finished_total` 移到真的结束之后才计，否则回头的运行计两次。 | 设计 §1.5 |
 | D404 | **"未送达"是推出来的，不是写进去的。** 运行到了终态而 `delivered_at` 为空就是；不写状态、不发事件。结束运行的路径有好几条（完成、失败、取消、清扫、级联），靠每一条都记得写，迟早漏一条。`AgentRun.undeliveredMessages` 只在终态而且有的时候出现，`GetRun` 与线程的运行列表里都有，一个列表一次查询。 | 设计 §1.6 |
 | D405 | **被它牵动的。** 长期记忆（D33）的问题是开场消息加它之后的插话，回答是这次运行里每个没有工具调用的助手消息，各以空行相连；以前只取最后一条用户消息，会把原来的问题丢掉。引用核对（D49）读同一段回答。"这次运行的"从线程里第几条开始，由存储随运行交给 worker（`run.Context.RunFrom`）。`onStale: refresh` 的问题是开场消息，不因换了 worker 变成插话。`run_messages` 进净化的表清单，擦除自己的全表扫描照样查它。指标 `idp_host_run_messages_total{outcome}`；日志只有运行号、消息号、字符数。 | 设计 §1.7 |
 | D406 | **交给模型的视图里，每个调用后面都按次序紧跟恰好一个回答。** 毛病：成员在等确认时停止运行，那个调用在线程里永远没有回答；`repairLastTurn`（D47）只看最后一步，下一次运行的最后一条是新的用户消息，于是这段会话从此每次都是 `MODEL_ERROR status_400`。等确认时超时、父运行在等子智能体时被取消，同理；一步里既有前端工具又有要确认的工具，确认之后前端那个还没有回答就调了模型，也是。改法（`answersInPlace`，在 `guardedMessages` 里）：回答在后面别处的移过来；没有的补一句 HOST 的固定话；重复的只留前面的；找不到调用的丢掉。**只改视图，不改线程**：已经坏掉的会话因此恢复，调用方之后补交的结果会替换那句话；补进线程则要在每条结束运行的路径上都记得写，也救不了已经坏掉的。有了它，"插话不会落在调用与结果之间"由构造保证。整齐的线程一条不动：对改动之前的代码录下的四种供应商的请求逐字节相同（`testdata/requests.golden`），供应商的前缀缓存不受影响。 | 设计 §1.3a |
@@ -3674,11 +3674,20 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 
 **与设计不同的地方：** 设计说 `shape()` 改为"只有没有内容的错误才永不缩短"。照做会让网关工具很长的报错也开始被缩短，没有新字段的发布件发出去的请求就变了，与"逐字节不变"矛盾；所以只对 `agent__*` 的结果这样。
 
+**与运行中插话相接的地方（D400–D406）：**
+
+- **收尾步是最后一步。** 它开始时等着的消息照常送达，模型在这一步读到；答完不回头（`mayGoOn`），剩几步都一样。收尾步一开始，`AddRunMessage` 就答 409 `RUN_ENDING`：收下了也不会有哪一步去读。两边都锁运行行，所以一条消息要么由收尾步读到，要么发送方当场知道。
+- **换 worker 重做收尾步时**，上次送达的已在线程里，不再送；上次之后才有的照常送达，步号还是那一步。要求取消了就不送。
+- **"已经答完"看的是线程最后一条**：运行先有了一个回答、为一条插话接着走、收尾步里死掉，线程最后一条是那条插话，所以不会把前一个回答当成收尾步的。没有插话而线程最后一条就是前一步的回答时，直接以它结束。
+- **存着的收尾回答直接结束运行**：不送达、不回头；这时才来的取消也不算，与存下回答的那个 worker 自己结束时一样（D46）。
+- **上限不收回已经给出的回答**：运行有了回答、为一条插话回头时发现额度用完，没委派过的照常 `COMPLETED`，那条消息未送达；委派过的进收尾步，回答那条消息。
+- **没有回答的 `agent__*` 调用**在视图里得到 D406 的那句固定话：它不是子智能体的结果，不包裹、不缩短、没有注记。收尾步丢掉的调用不在线程里，不用补。护栏要不要抬高看线程，不看视图。
+
 **知道的限度：** (1) 软上限，见 D411。(2) 远端 A2A 智能体用了多少 token 不知道，不计。(3) 收尾步只交得出文字：留在沙箱工作区里还没交付的文件不会被交付。(4) 第一次委派就被上限拒绝的运行没有委派过，下一步失败。(5) 收尾步写到输出上限被截断，照旧是 `MODEL_ERROR`（D40）。(6) `brief: text` 的引用一切照旧，包括远端智能体失败时它的错误原文（至多 200 字节）会出现在错误字段里、在包裹之外；要避免就用 `structured`。(7) 注记说"完成"只表示子运行正常结束，不表示它答对了。
 
 **升级须知：** 迁移 0024 给 `tenant_policies` 与 `runs` 各加一列，不回填、不重写表。**0023 与 0024 必须同时发**：迁移只跑比库里最大版本号更大的文件，先发 0024 的库会一声不响地跳过后来的 0023。旧程序不能在新库上启动，也打不开写了新字段的发布件，退回上一版要恢复数据库备份。`PUT /api/v1/policy` 是整份替换：不带 `maxTokensPerTree` 就归零，与别的字段一样。
 
-**护栏，写新代码之前在基线上取的：** TestAReleaseWithoutTheNewFieldsIsByteForByteWhatItWas（`internal/harness/testdata/delegation_text.golden`：两个发布件的摘要，五条线路上第一个与最后一个请求的全文）。**不许改动而仍绿的：** D347–D357 的全部测试。新的测试：`internal/agent/delegation_test.go`、`internal/harness/{brief,closing,delegation_golden}_test.go`、`tests/integration/tree_budget_test.go`、`internal/run/contract_test.go` 的三条拒绝。
+**护栏，写新代码之前在基线上取的：** TestAReleaseWithoutTheNewFieldsIsByteForByteWhatItWas（`internal/harness/testdata/delegation_text.golden`：两个发布件的摘要，五条线路上第一个与最后一个请求的全文）。**不许改动而仍绿的：** D347–D357 的全部测试。新的测试：`internal/agent/delegation_test.go`、`internal/harness/{brief,closing,delegation_golden}_test.go`、`tests/integration/tree_budget_test.go`、`internal/run/contract_test.go` 的三条拒绝。与插话相接的：`internal/harness/closing_messages_test.go`、`tests/integration/closing_messages_test.go`。
 
 **移除行（跑过：拿掉控制，指定的测试变红，再恢复）：**
 
@@ -3711,3 +3720,13 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 | 步数与调用数；其中失败的 | TestAStructuredBriefOnPostgres |
 | 失败的子智能体的文字可以缩短；别的错误仍不缩短 | TestOnlyTheTextOfAFailedSubAgentIsShortenedLikeAResult |
 | D352 的标记传给子运行 | TestTheMarkOfTheParentGoesWithAStructuredBriefToo、TestAChildIsToldWhetherItsParentHadReadInternalData |
+| **与插话相接：** 收尾步答完不回头 | TestNoMessageTurnsAClosingStepBack（数向存储要过几次步；结果本身两样都是 `COMPLETED`，因为回头也会发现回答已存着） |
+| 存着的收尾回答直接结束；先于取消来看 | TestAStoredClosingAnswerEndsTheRunWhateverWaits、TestAStoredClosingAnswerIsTheEndOnPostgres |
+| 已有回答的收尾步不送达 | TestAStoredClosingAnswerIsTheEndOnPostgres |
+| 收尾步开始时送达（存储；harness 放上线程） | TestTheClosingStepIsTheLastThatIsGivenAMessage；TestTheClosingStepReadsAMessageThatWaits |
+| 重做的收尾步送达后来的；送达过的不再送；"答完"看线程最后一条 | TestAClosingStepTakenAgainIsGivenWhatCameSince |
+| 要求取消了，重做的收尾步不送达 | TestACancelledClosingStepIsGivenNoMessage |
+| 收尾步开始后答 409 `RUN_ENDING` | TestTheClosingStepIsTheLastThatIsGivenAMessage、TestAClosingStepTakenAgainIsGivenWhatCameSince |
+| 上限不收回已给出的回答 | TestARunThatTurnedBackAtTheCeiling、TestTheCeilingDoesNotTakeAnAnswerBack |
+| 收尾步丢掉的调用不进线程 | TestDroppedCallsOfAClosingStepNeedNoAnswer |
+| 没有回答的调用那句话不包裹；失败的子智能体的文字在挪动过的视图里仍缩短；护栏看线程 | TestAnUnansweredSubAgentCallIsNoResult |

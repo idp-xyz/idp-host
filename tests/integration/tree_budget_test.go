@@ -454,9 +454,8 @@ func TestTheDailyBudgetIsOverForAClosingStepToo(t *testing.T) {
 	if err != nil || c == nil || c.RunID != id {
 		t.Fatal(err, c)
 	}
-	tree := &run.TreeBudget{Max: 1500}
-	if start, _, err := e.store.StartStep(ctx, c, 10, 0, "fake", "fake-1", tree); err != nil || start.Step != 2 || !tree.Closing || tree.Answered {
-		t.Fatalf("%+v %v %+v", start, err, tree)
+	if start, _, err := e.store.StartStep(ctx, c, 10, 0, "fake", "fake-1", 1500); err != nil || start.Step != 2 || !start.Closing || start.Answered {
+		t.Fatalf("%+v %v", start, err)
 	}
 	e.exec(`UPDATE runs SET lease_until = now() - interval '1 second' WHERE id = $1`, id)
 	e.treePolicy(map[string]any{"tokensPerDay": 1500})
@@ -504,7 +503,7 @@ func TestARootRunWithoutACeilingCostsNoQuery(t *testing.T) {
 	e.exec(`ALTER TABLE agent_releases DISABLE TRIGGER USER`)
 	e.exec(`UPDATE agent_releases SET document = '{"definition":{"limits":{"maxTokensPerTree":"no number"}}}'`)
 	ask := func() (errs []error) {
-		_, _, err := e.store.StartStep(ctx, c, 100, 0, "fake", "fake-1", &run.TreeBudget{})
+		_, _, err := e.store.StartStep(ctx, c, 100, 0, "fake", "fake-1", 0)
 		errs = append(errs, err)
 		_, _, err = e.store.BudgetLeft(ctx, c, 0, 0)
 		errs = append(errs, err)

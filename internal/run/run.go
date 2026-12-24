@@ -444,16 +444,6 @@ type Claim struct {
 	Epoch    int64
 }
 
-// TreeBudget is what StartStep is told and says of the ceiling over a run's whole tree (D410 to D412).
-type TreeBudget struct {
-	Max int64 // limits.maxTokensPerTree of the run's own release, which counts where the run is the root of its tree; 0 = not set
-	// Closing is set when the step is the run's closing step (D412): the ceiling is reached, the run has delegated, and it writes its answer without tools.
-	Closing bool
-	// Answered is set when the closing step was made by a worker that died before it ended the run: its answer is the last message of the thread, and no step
-	// was started.
-	Answered bool
-}
-
 // The words of a tree whose ceiling is reached (D412): how a run ends that has never delegated, and what a new delegation is refused with.
 const (
 	TreeSpentMessage = "the task's token cap is reached"

@@ -218,7 +218,7 @@ paths:
         '200': {description: a repeat; the message as it is now (waiting, delivered with its step, or undelivered), content: {application/json: {schema: {$ref: '#/components/schemas/RunMessage'}}}}
         '400': {description: 'BAD_REQUEST: not JSON, or another field than content', content: {application/json: {schema: {type: object}}}}
         '404': {description: 'NOT_FOUND: no such run, or not the caller''s own (an administrator is told the same)', content: {application/json: {schema: {type: object}}}}
-        '409': {description: 'CONFLICT (the key was used for another message), RUN_ENDED, RUN_ENDING (cancelled, past its deadline or at its last step), MESSAGE_NOT_TAKEN (sub-agent, flow, A2A and evaluation runs, structured output, toolExecution caller; the text says which) or MESSAGE_LIMIT (20 messages of one run)', content: {application/json: {schema: {type: object}}}}
+        '409': {description: 'CONFLICT (the key was used for another message), RUN_ENDED, RUN_ENDING (cancelled, past its deadline, at its last step, or in the closing step it got when the token budget of its tree was used up, D412), MESSAGE_NOT_TAKEN (sub-agent, flow, A2A and evaluation runs, structured output, toolExecution caller; the text says which) or MESSAGE_LIMIT (20 messages of one run)', content: {application/json: {schema: {type: object}}}}
         '422': {description: 'INVALID: content blank, over 16000 characters, not UTF-8 or with U+0000; no Idempotency-Key or one over 128 characters', content: {application/json: {schema: {type: object}}}}
   /v1/runs/{id}/cancel:
     parameters: [{$ref: '#/components/parameters/id'}]

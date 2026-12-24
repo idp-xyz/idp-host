@@ -45,4 +45,8 @@ type UndeliveredMessage struct {
 type StepStart struct {
 	Step     int
 	Messages []agui.Message // the member's messages that this step delivered, as they are on the thread now (D401)
+	// Closing says that the step is the run's closing step (D412): the ceiling over its tree is reached, the run has delegated, and it writes its answer without tools.
+	Closing bool
+	// Answered says that a worker which died before it ended the run had made the closing step: its answer is on the thread, no step was started, and nothing was delivered.
+	Answered bool
 }

@@ -46,8 +46,9 @@ type Store interface {
 	Context(ctx context.Context, c *run.Claim) (*run.Context, error)
 	AppendEvents(ctx context.Context, c *run.Claim, events []agui.Event) error
 	AppendMessages(ctx context.Context, c *run.Claim, msgs []agui.Message, events []agui.Event) error
-	// StartStep starts the next step and gives it the member's messages that wait for the run (D401), none when a cancel is pending.
-	StartStep(ctx context.Context, c *run.Claim, maxSteps int, maxTokensPerRun int64, provider, model string, tree ...*run.TreeBudget) (start run.StepStart, cancelRequested bool, err error)
+	// StartStep starts the next step and gives it the member's messages that wait for the run (D401), none when a cancel is pending. maxTokensPerTree (at most one) is
+	// the ceiling over a tree in the run's own release (D410); the step may be the run's closing one (D412).
+	StartStep(ctx context.Context, c *run.Claim, maxSteps int, maxTokensPerRun int64, provider, model string, maxTokensPerTree ...int64) (start run.StepStart, cancelRequested bool, err error)
 	// TreeSpent reports whether the ceiling over the run's whole tree is reached (D412); own is the one of the run's own release.
 	TreeSpent(ctx context.Context, c *run.Claim, own int64) (bool, error)
 	// CancelRequested reads whether the owner asked to cancel the run, without taking it; run.ErrFenced for a lost claim (D46).
@@ -1964,8 +1965,7 @@ func (t *turn) loop() error {
 			return errStopped // boundary 2 (D47): every earlier step is stored and answered; no step is started
 		}
 		primary := t.def.Model
-		tree := &run.TreeBudget{Max: t.def.Limits.MaxTokensPerTree}
-		start, cancelRequested, err := h.Store.StartStep(t.ctx, t.claim, t.def.Limits.MaxSteps, t.def.Limits.MaxTokensPerRun, primary.Provider, primary.Model, tree)
+		start, cancelRequested, err := h.Store.StartStep(t.ctx, t.claim, t.def.Limits.MaxSteps, t.def.Limits.MaxTokensPerRun, primary.Provider, primary.Model, t.def.Limits.MaxTokensPerTree)
 		if over, ferr := t.refusedAnswered(start, cancelRequested, err); over {
 			return ferr // D403
 		}
@@ -1986,12 +1986,12 @@ func (t *turn) loop() error {
 			return err
 		}
 		step := start.Step
-		t.step, t.closing = step, tree.Closing
+		t.step, t.closing = step, start.Closing
+		if start.Answered {
+			return t.end(h.finish) // D412: the worker before this one stored the answer of the closing step and died before it ended the run; a cancel comes too late for it (D46)
+		}
 		if cancelRequested {
 			return t.canceled()
-		}
-		if tree.Answered {
-			return t.complete() // D412: the worker before this one stored the answer of the closing step and died before it ended the run
 		}
 		t.deliver(start) // D401
 		if step > 1 {

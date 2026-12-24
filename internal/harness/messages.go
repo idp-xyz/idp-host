@@ -31,11 +31,11 @@ func (t *turn) deliver(start run.StepStart) {
 }
 
 // mayGoOn says whether a run that has its answer may take another step for a message that waits (D403): it said something (an ending in the words of an earlier message, and one
-// that asks the caller to run a tool, are not answers of this kind), its time is not up, and there are steps enough: with tools two, because the model may use the next one for
-// a call, and a run that was answered must not fail at the step limit.
+// that asks the caller to run a tool, are not answers of this kind), this was not its closing step, which is the last whatever is left (D412), its time is not up, and there are
+// steps enough: with tools two, because the model may use the next one for a call, and a run that was answered must not fail at the step limit.
 func (t *turn) mayGoOn() bool {
 	last := t.messages[len(t.messages)-1]
-	if t.endText != "" || last.Role != agui.RoleAssistant || len(last.ToolCalls) > 0 || strings.TrimSpace(last.Content) == "" {
+	if t.closing || t.endText != "" || last.Role != agui.RoleAssistant || len(last.ToolCalls) > 0 || strings.TrimSpace(last.Content) == "" {
 		return false
 	}
 	need := 1

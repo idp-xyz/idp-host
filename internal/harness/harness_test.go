@@ -251,20 +251,21 @@ func (m *memStore) Release(context.Context, *run.Claim) error {
 	return nil
 }
 
-func (m *memStore) StartStep(_ context.Context, _ *run.Claim, maxSteps int, _ int64, provider, mdl string, tree ...*run.TreeBudget) (run.StepStart, bool, error) {
+func (m *memStore) StartStep(_ context.Context, _ *run.Claim, maxSteps int, _ int64, provider, mdl string, tree ...int64) (run.StepStart, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.check(); err != nil {
 		return run.StepStart{}, false, err
 	}
-	if len(tree) == 0 {
-		tree = []*run.TreeBudget{{}}
-	}
-	m.treeMax = append(m.treeMax, tree[0].Max)
+	m.treeMax = append(m.treeMax, tree...)
 	if m.rc.Run.ClosingStep > 0 { // the real store's rule for a closing step a worker died in (D412)
 		last := m.rc.Messages[len(m.rc.Messages)-1]
-		tree[0].Closing, tree[0].Answered = true, last.Role == agui.RoleAssistant && last.Content != "" && len(last.ToolCalls) == 0
-		return run.StepStart{Step: m.rc.Run.ClosingStep}, m.rc.Run.CancelRequested, nil
+		start := run.StepStart{Step: m.rc.Run.ClosingStep, Closing: true, Answered: last.Role == agui.RoleAssistant && last.Content != "" && len(last.ToolCalls) == 0}
+		if start.Answered {
+			return start, m.rc.Run.CancelRequested, nil
+		}
+		err := m.appendEvents(m.give(&start))
+		return start, m.rc.Run.CancelRequested, err
 	}
 	if m.rc.Run.StepCount >= maxSteps {
 		return run.StepStart{}, false, run.ErrStepLimit
@@ -274,20 +275,27 @@ func (m *memStore) StartStep(_ context.Context, _ *run.Claim, maxSteps int, _ in
 		if !slices.ContainsFunc(m.events, started) {
 			return run.StepStart{}, false, &run.Failure{Code: run.FailBudget, Message: run.TreeSpentMessage}
 		}
-		tree[0].Closing, m.rc.Run.ClosingStep = true, m.rc.Run.StepCount+1
+		m.rc.Run.ClosingStep = m.rc.Run.StepCount + 1
 	}
 	m.rc.Run.StepCount++
 	m.steps = append(m.steps, run.Step{Step: m.rc.Run.StepCount, Provider: provider, Model: mdl})
-	start := run.StepStart{Step: m.rc.Run.StepCount}
+	start := run.StepStart{Step: m.rc.Run.StepCount, Closing: m.rc.Run.ClosingStep == m.rc.Run.StepCount}
 	events := []agui.Event{agui.StepStarted(run.StepName(start.Step))}
-	if !m.rc.Run.CancelRequested { // D401
-		start.Messages, m.waiting = m.waiting, nil
-		m.rc.Messages = append(m.rc.Messages, start.Messages...)
-		for _, msg := range start.Messages {
-			events = append(events, agui.Custom(agui.CustomMessageDelivered, map[string]any{"messageId": msg.ID, "step": start.Step}))
-		}
+	err := m.appendEvents(append(events, m.give(&start)...))
+	return start, m.rc.Run.CancelRequested, err
+}
+
+// give puts what waits on the thread and in the step, unless a cancel is pending (D401); the events of it are the caller's to write.
+func (m *memStore) give(start *run.StepStart) (events []agui.Event) {
+	if m.rc.Run.CancelRequested {
+		return nil
 	}
-	return start, m.rc.Run.CancelRequested, m.appendEvents(events)
+	start.Messages, m.waiting = m.waiting, nil
+	m.rc.Messages = append(m.rc.Messages, start.Messages...)
+	for _, msg := range start.Messages {
+		events = append(events, agui.Custom(agui.CustomMessageDelivered, map[string]any{"messageId": msg.ID, "step": start.Step}))
+	}
+	return events
 }
 
 func (m *memStore) MessagesWaiting(context.Context, *run.Claim) (bool, error) {
