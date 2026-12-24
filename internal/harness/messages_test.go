@@ -58,13 +58,13 @@ func (s *steered) Credential(ctx context.Context, c *run.Claim) (string, error) 
 	return s.memStore.Credential(ctx, c)
 }
 
-func (s *steered) StartStep(ctx context.Context, c *run.Claim, maxSteps int, tokens int64, provider, model string) (run.StepStart, bool, error) {
+func (s *steered) StartStep(ctx context.Context, c *run.Claim, maxSteps int, tokens int64, provider, model string, tree ...*run.TreeBudget) (run.StepStart, bool, error) {
 	if s.startStep != nil {
 		if err := s.startStep(s.rc.Run.StepCount + 1); err != nil {
 			return run.StepStart{}, false, err
 		}
 	}
-	return s.memStore.StartStep(ctx, c, maxSteps, tokens, provider, model)
+	return s.memStore.StartStep(ctx, c, maxSteps, tokens, provider, model, tree...)
 }
 
 // ends counts how the runs ended, and the messages delivered.

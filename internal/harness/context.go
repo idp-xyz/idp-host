@@ -133,12 +133,12 @@ type batchState struct {
 
 // shape decides what the model reads of the thread. base is the estimate of everything else in the request. The
 // system part, the context entries, the user's messages and the assistant's text are never shortened; neither is an
-// error result, and neither are the newest tool results (the last KeepResults, and at the deepest levels the last
+// error result (but for the text of a sub-agent that did not complete, D422), and neither are the newest tool results (the last KeepResults, and at the deepest levels the last
 // FloorKeep) and the calls that asked for them.
 func (t *turn) shape(base, wrapTokens, noteTokens float64) *threadView {
 	lim := t.limits
 	v := &threadView{results: map[string]string{}, args: map[string]string{}}
-	resource := map[string]bool{}
+	resource, delegated := map[string]bool{}, map[string]bool{}
 	rankOfCall := map[string]int{}
 	seen := 0
 	for i := len(t.messages) - 1; i >= 0; i-- {
@@ -154,12 +154,13 @@ func (t *turn) shape(base, wrapTokens, noteTokens float64) *threadView {
 			if c.Function.Name == agent.ResourceReadTool {
 				resource[c.ID] = true
 			}
+			delegated[c.ID] = strings.HasPrefix(c.Function.Name, agent.SubagentToolPrefix)
 		}
 		switch {
 		case m.Role == agui.RoleTool && m.Content != "":
 			it := &shortItem{kind: "result", id: m.ID, full: m.Content, rank: rankOfCall[m.ToolCallID], resource: resource[m.ToolCallID], cur: m.Content}
-			if m.Error != "" {
-				it.rank = -1 // an error is the host's own text and small: never shortened
+			if m.Error != "" && !delegated[m.ToolCallID] {
+				it.rank = -1 // an error is the host's own text and small: never shortened (D422: not so the text a sub-agent left behind when it failed, which is as long as any result)
 			}
 			it.tokens = ctxwin.Tokens(it.full) + wrapTokens
 			total += ctxwin.PerMessage + it.tokens

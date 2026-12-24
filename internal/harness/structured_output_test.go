@@ -276,7 +276,7 @@ type budgetStore struct {
 	left int64
 }
 
-func (b *budgetStore) BudgetLeft(context.Context, *run.Claim, int64) (int64, bool, error) {
+func (b *budgetStore) BudgetLeft(context.Context, *run.Claim, int64, int64) (int64, bool, error) {
 	return b.left, true, nil
 }
 

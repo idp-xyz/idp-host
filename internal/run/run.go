@@ -235,6 +235,8 @@ type ChildRunInput struct {
 	Traceparent string
 	// InternalDataRead: the parent had read internal data when it delegated (D352). The task text may carry it, so the child starts marked.
 	InternalDataRead bool
+	// MaxTokensPerTree is the ceiling of the parent's own release (D410), which counts where the parent is the root of its tree; 0 = not set.
+	MaxTokensPerTree int64
 }
 
 // ChildOutcome is what a parent learns of a finished (or still running) child run.
@@ -245,6 +247,8 @@ type ChildOutcome struct {
 	FailureMessage string
 	Output         string       // the child's last assistant message
 	Sources        *SourceBatch // D49: what the child recorded, for the parent to add to its own list
+	// What the run did, for the HOST's note to a parent that gave a structured brief (D422): its model steps, its tool calls and those that did not succeed.
+	Steps, ToolCalls, ToolCallsFailed int
 }
 
 // ChildRunID derives the deterministic id of the child run a tool call delegates to, so a retried
@@ -324,6 +328,7 @@ type Run struct {
 	LeaseOwner       string    `json:"-"`
 	LeaseUntil       time.Time `json:"-"`
 	CancelRequested  bool      `json:"cancelRequested"`
+	ClosingStep      int       `json:"-"` // the step in which the run wrote, or is writing, its answer because its tree's ceiling was reached (D412); 0 = none
 	FailureCode      string    `json:"failureCode,omitempty"`
 	FailureMessage   string    `json:"failureMessage,omitempty"`
 	ExecutionRef     string    `json:"executionRef,omitempty"`
@@ -438,6 +443,22 @@ type Claim struct {
 	WorkerID string
 	Epoch    int64
 }
+
+// TreeBudget is what StartStep is told and says of the ceiling over a run's whole tree (D410 to D412).
+type TreeBudget struct {
+	Max int64 // limits.maxTokensPerTree of the run's own release, which counts where the run is the root of its tree; 0 = not set
+	// Closing is set when the step is the run's closing step (D412): the ceiling is reached, the run has delegated, and it writes its answer without tools.
+	Closing bool
+	// Answered is set when the closing step was made by a worker that died before it ended the run: its answer is the last message of the thread, and no step
+	// was started.
+	Answered bool
+}
+
+// The words of a tree whose ceiling is reached (D412): how a run ends that has never delegated, and what a new delegation is refused with.
+const (
+	TreeSpentMessage = "the task's token cap is reached"
+	TreeSpentRefusal = "the task's token budget is used up; go on with what you have"
+)
 
 // SweepResult is what one pass of the sweeper did (D245): the runs it ended (past their deadline, at rest), the runs it queued again because a
 // confirmation expired inside the run's time, the runs it could not deal with (an error in the run's own transaction: it goes on to the next), and the

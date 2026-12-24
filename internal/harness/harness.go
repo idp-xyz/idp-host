@@ -47,7 +47,9 @@ type Store interface {
 	AppendEvents(ctx context.Context, c *run.Claim, events []agui.Event) error
 	AppendMessages(ctx context.Context, c *run.Claim, msgs []agui.Message, events []agui.Event) error
 	// StartStep starts the next step and gives it the member's messages that wait for the run (D401), none when a cancel is pending.
-	StartStep(ctx context.Context, c *run.Claim, maxSteps int, maxTokensPerRun int64, provider, model string) (start run.StepStart, cancelRequested bool, err error)
+	StartStep(ctx context.Context, c *run.Claim, maxSteps int, maxTokensPerRun int64, provider, model string, tree ...*run.TreeBudget) (start run.StepStart, cancelRequested bool, err error)
+	// TreeSpent reports whether the ceiling over the run's whole tree is reached (D412); own is the one of the run's own release.
+	TreeSpent(ctx context.Context, c *run.Claim, own int64) (bool, error)
 	// CancelRequested reads whether the owner asked to cancel the run, without taking it; run.ErrFenced for a lost claim (D46).
 	CancelRequested(ctx context.Context, c *run.Claim) (bool, error)
 	FinishStep(ctx context.Context, c *run.Claim, st run.Step, events []agui.Event) error
@@ -319,6 +321,7 @@ type turn struct {
 	cred           *credential.Token                    // the run's delegated gateway credential, as last loaded or renewed (D38)
 	tickets        *run.FileTickets                     // loaded at the first file-taking call
 	step           int                                  // the model step in progress (D41)
+	closing        bool                                 // it is the run's closing step (D412): the answer, without tools, and then the end
 	lastResult     *mcpclient.CallResult                // the gateway result of the call execute just finished
 	limits         ctxwin.Limits                        // the thresholds of the model this run asks, from its window (D52)
 	corr           ctxwin.Correction                    // the estimate's correction by the provider's usage reports (D52)
@@ -942,8 +945,11 @@ func (t *turn) prepareTools() error {
 		if _, ok := t.subagents[name]; !ok {
 			continue
 		}
-		t.tools = append(t.tools, model.ToolSpec{Name: name, Description: ref.Description,
-			Parameters: json.RawMessage(`{"type":"object","properties":{"input":{"type":"string","description":"The task for the agent, with everything it needs to know."}},"required":["input"],"additionalProperties":false}`)})
+		parameters := textBriefParameters
+		if ref.Brief == agent.BriefStructured {
+			parameters = briefParameters // D421
+		}
+		t.tools = append(t.tools, model.ToolSpec{Name: name, Description: ref.Description, Parameters: json.RawMessage(parameters)})
 	}
 	if len(t.resources) > 0 {
 		var names []string
@@ -1351,16 +1357,33 @@ func (t *turn) collect(tc run.ToolCall) error {
 		return nil
 	}
 	name := strings.TrimPrefix(tc.Tool, agent.SubagentToolPrefix)
+	errText := ""
 	switch out.Status {
 	case run.StatusCompleted:
 		// D49: what the sub-agent found is a source of this run too, so that a number in this run's answer that came from the
 		// sub-agent's text can be looked up here; the sub-agent's own list stays with its run
-		return t.answerSourced(tc, run.CallDone, out.Output, "", out.Sources)
+		if !t.structuredBrief(name) {
+			return t.answerSourced(tc, run.CallDone, out.Output, "", out.Sources)
+		}
 	case run.StatusCanceled:
-		return t.answer(tc, run.CallFailed, "", "sub-agent "+name+" was canceled")
+		errText = "sub-agent " + name + " was canceled"
 	default:
-		return t.answer(tc, run.CallFailed, "", fmt.Sprintf("sub-agent %s failed: %s: %s", name, out.FailureCode, out.FailureMessage))
+		errText = fmt.Sprintf("sub-agent %s failed: %s: %s", name, out.FailureCode, out.FailureMessage)
 	}
+	if !t.structuredBrief(name) {
+		return t.answer(tc, run.CallFailed, "", errText)
+	}
+	return t.answerBrief(tc, errText, out, false)
+}
+
+// answerBrief answers a call with a structured brief from how the sub-agent's run ended (D422): with what it said last, also when it failed or was cancelled half-way, the sources of it, and
+// the HOST's note.
+func (t *turn) answerBrief(tc run.ToolCall, errText string, out *run.ChildOutcome, remote bool) error {
+	state := run.CallDone
+	if errText != "" {
+		state = run.CallFailed
+	}
+	return t.answerNote(tc, state, out.Output, errText, hostNote{advice: briefNote(out, remote)}, out.Sources)
 }
 
 // delegate creates the child run of a sub-agent call. The call rests as DELEGATED; a store refusal
@@ -1369,22 +1392,26 @@ func (t *turn) collect(tc run.ToolCall) error {
 // before this call: the task text may carry it, so the child starts marked (D352).
 func (t *turn) delegate(tc run.ToolCall, marked bool) error {
 	sub := t.subagents[tc.Tool]
-	var args struct {
-		Input string `json:"input"`
-	}
-	if err := json.Unmarshal([]byte(tc.Arguments), &args); err != nil || strings.TrimSpace(args.Input) == "" {
-		return t.answer(tc, run.CallFailed, "", "the input argument is required")
+	structured := t.structuredBrief(sub.Name)
+	task, err := briefText(tc.Arguments, structured)
+	if err != nil {
+		return t.answer(tc, run.CallFailed, "", err.Error())
 	}
 	if sub.A2A != nil {
 		if t.h.A2A == nil {
 			return t.answer(tc, run.CallFailed, "", "remote agents are not enabled on this host")
+		}
+		if spent, err := t.h.Store.TreeSpent(t.ctx, t.claim, t.def.Limits.MaxTokensPerTree); err != nil {
+			return err
+		} else if spent { // D412 (for an agent of the tenant, CreateChildRun says so)
+			return t.answer(tc, run.CallFailed, "", "delegation refused: "+run.TreeSpentRefusal)
 		}
 		if err := t.h.Store.UpdateToolCall(t.ctx, t.claim, tc.ID, run.CallExecuting, "", false, []agui.Event{agui.Custom(agui.CustomSubagentStarted, map[string]any{"toolCallId": tc.ID, "agent": sub.Name, "remote": sub.A2A.CardURL})}); err != nil {
 			return err
 		}
 		cctx, cancel := context.WithTimeout(t.callCtx, a2a.Deadline(t.h.Now(), t.rc.Run.DeadlineAt))
 		start := t.h.Now()
-		res, err := t.h.A2A.Send(cctx, sub.A2A.CardURL, run.ChildRunID(t.rc.Run.ID, tc.ID), "m_"+tc.ID, args.Input)
+		res, err := t.h.A2A.Send(cctx, sub.A2A.CardURL, run.ChildRunID(t.rc.Run.ID, tc.ID), "m_"+tc.ID, task)
 		cancel()
 		if t.h.Metrics != nil {
 			outcome := "ok"
@@ -1397,16 +1424,19 @@ func (t *turn) delegate(tc run.ToolCall, marked bool) error {
 			if t.callCtx.Err() != nil {
 				return t.interruptedCall(&tc)
 			}
+			if structured {
+				return t.remoteFailed(tc, sub.Name, res, err)
+			}
 			return t.answer(tc, run.CallFailed, "", "remote agent "+sub.Name+": "+sanitize(err))
 		}
-		answer := res.Text
-		if t.numbering() { // D72: a remote agent's numbers are not this thread's (a local sub-agent's are, and are not neutralised)
-			answer = run.NeutraliseText(answer, t.limits.ToolResultBytes)
+		answer := t.remoteText(res.Text)
+		if structured {
+			return t.answerBrief(tc, "", &run.ChildOutcome{Status: run.StatusCompleted, Output: answer}, true)
 		}
 		return t.answer(tc, run.CallDone, answer, "")
 	}
-	if _, err := t.h.Store.CreateChildRun(t.ctx, t.claim, run.ChildRunInput{ToolCallID: tc.ID, Agent: sub, Input: args.Input, Gateway: t.def.Tools.Gateway, ExternalTools: t.externalToolPatterns(),
-		Traceparent: observability.Traceparent(t.ctx), InternalDataRead: marked}); err != nil { // D57: the child's turn continues from this turn's span
+	if _, err := t.h.Store.CreateChildRun(t.ctx, t.claim, run.ChildRunInput{ToolCallID: tc.ID, Agent: sub, Input: task, Gateway: t.def.Tools.Gateway, ExternalTools: t.externalToolPatterns(),
+		Traceparent: observability.Traceparent(t.ctx), InternalDataRead: marked, MaxTokensPerTree: t.def.Limits.MaxTokensPerTree}); err != nil { // D57: the child's turn continues from this turn's span
 		if errors.Is(err, run.ErrFenced) || t.ctx.Err() != nil {
 			return err
 		}
@@ -1418,6 +1448,28 @@ func (t *turn) delegate(tc run.ToolCall, marked bool) error {
 	}
 	t.waiting = true
 	return nil
+}
+
+// remoteText is what a remote agent wrote, as this thread may hold it.
+func (t *turn) remoteText(text string) string {
+	if t.numbering() { // D72: a remote agent's numbers are not this thread's (a local sub-agent's are, and are not neutralised)
+		return run.NeutraliseText(text, t.limits.ToolResultBytes)
+	}
+	return text
+}
+
+// remoteFailed answers a call with a structured brief whose remote agent did not complete the task (D422). The state and the error it gave are words of its own, so they come as the
+// result, which is untrusted, and the error is the HOST's.
+func (t *turn) remoteFailed(tc run.ToolCall, name string, res *a2a.Result, err error) error {
+	out := &run.ChildOutcome{Status: run.StatusFailed}
+	if res != nil {
+		out.Output = t.remoteText(res.Text)
+	}
+	note := hostNote{advice: briefNote(out, true)}
+	if out.Output == "" {
+		out.Output = t.remoteText(sanitize(err))
+	}
+	return t.answerNote(tc, run.CallFailed, out.Output, "remote agent "+name+" did not complete the task", note, nil)
 }
 
 // readResource answers a resource__read call from the release's own content.
@@ -1912,7 +1964,8 @@ func (t *turn) loop() error {
 			return errStopped // boundary 2 (D47): every earlier step is stored and answered; no step is started
 		}
 		primary := t.def.Model
-		start, cancelRequested, err := h.Store.StartStep(t.ctx, t.claim, t.def.Limits.MaxSteps, t.def.Limits.MaxTokensPerRun, primary.Provider, primary.Model)
+		tree := &run.TreeBudget{Max: t.def.Limits.MaxTokensPerTree}
+		start, cancelRequested, err := h.Store.StartStep(t.ctx, t.claim, t.def.Limits.MaxSteps, t.def.Limits.MaxTokensPerRun, primary.Provider, primary.Model, tree)
 		if over, ferr := t.refusedAnswered(start, cancelRequested, err); over {
 			return ferr // D403
 		}
@@ -1933,9 +1986,12 @@ func (t *turn) loop() error {
 			return err
 		}
 		step := start.Step
-		t.step = step
+		t.step, t.closing = step, tree.Closing
 		if cancelRequested {
 			return t.canceled()
+		}
+		if tree.Answered {
+			return t.complete() // D412: the worker before this one stored the answer of the closing step and died before it ended the run
 		}
 		t.deliver(start) // D401
 		if step > 1 {
@@ -2079,6 +2135,13 @@ func (t *turn) loop() error {
 			resp.Message.ToolCalls = nil
 			events = append(events, agui.Custom(agui.CustomModelCutOff, map[string]any{"step": step, "finishReason": model.StopLength, "toolCalls": cutCalls, "tools": names}))
 		}
+		if t.closing && len(resp.Message.ToolCalls) > 0 {
+			// D412: no tool could be called in the closing step, and not every server keeps to that (D171). The calls are neither run, recorded nor streamed, as D55's are
+			// not: the run ends here, and a stored call nobody answers would make the next request of the thread invalid.
+			cutCalls = len(resp.Message.ToolCalls)
+			resp.Message.ToolCalls = nil
+			h.Log.Warn("the model called tools in the closing step; they are not run", "run", t.claim.RunID, "step", step, "calls", cutCalls)
+		}
 		resp.Message.ToolCalls = t.freshCallIDs(resp.Message.ToolCalls)  // D323: before anything is remembered of a call by its id
 		resp.Message.ToolCalls = t.precheckCalls(resp.Message.ToolCalls) // D237: before anything of the calls is written or shown
 		for _, call := range resp.Message.ToolCalls {
@@ -2131,6 +2194,9 @@ func (t *turn) loop() error {
 					msg += fmt.Sprintf("; it was writing %d tool call(s), which were not run", cutCalls)
 				}
 				return h.fail(t.ctx, t.claim, run.FailModel, msg)
+			}
+			if t.closing && strings.TrimSpace(resp.Message.Content) == "" {
+				return h.fail(t.ctx, t.claim, run.FailBudget, run.TreeSpentMessage) // D412: the one closing step brought no answer
 			}
 			if err := t.complete(); !errors.Is(err, run.ErrMessagesWaiting) {
 				return err
@@ -3169,13 +3235,17 @@ func (t *turn) guardedMessages() ([]agui.Message, error) {
 	// untrusted. A release is immutable while the HOST's configuration is not, so the release's "off" is overridden here
 	// and not refused when the release is published.
 	// D65: so are the results of the knowledge tools, which are document text
-	if (t.hasOutwardTools() || t.hasKnowledgeTools() || t.historyHasKnowledge()) && in.ToolResults == guard.ModeOff {
+	// D422: and those of a run that briefs a sub-agent in structure: its text could imitate the HOST's note that follows it
+	if knowledge := t.hasKnowledgeTools() || t.historyHasKnowledge(); in.ToolResults == guard.ModeOff && (t.hasOutwardTools() || knowledge || t.briefed()) {
 		in.ToolResults = guard.ModeWrap
 		if !t.flagged["raised"] {
 			t.flagged["raised"] = true
 			why := "the run has tools that send content outside the enterprise"
 			if !t.hasOutwardTools() {
 				why = "the run has knowledge tools, or the thread holds results of them, which are document text"
+				if !knowledge {
+					why = "the run gives a sub-agent a structured brief, or the thread holds the result of one, whose text could imitate the HOST's note on it"
+				}
 			}
 			raised := map[string]any{"configured": guard.ModeOff, "applied": guard.ModeWrap, "reason": why}
 			if marked := t.callableMarked(); len(marked) > 0 { // D51: say when it is the gateway's marker

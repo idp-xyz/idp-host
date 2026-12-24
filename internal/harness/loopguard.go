@@ -640,8 +640,8 @@ func (t *turn) allWithdrawn() bool {
 }
 
 // forbidAll reports whether this step tells the provider that no tool may be called (D165): all the definitions stay, because the thread holds
-// tool blocks, and none is offered to call.
-func (t *turn) forbidAll() bool { return !t.wrappingUp() && t.allWithdrawn() }
+// tool blocks, and none is offered to call. The closing step of a run whose tree has used its tokens is one (D412).
+func (t *turn) forbidAll() bool { return t.closing || !t.wrappingUp() && t.allWithdrawn() }
 
 // loopDeadEnd reports whether the run is stuck on withdrawn tools: every tool is withdrawn and the model went on calling them (D165). It does
 // not matter whether the provider was told to call none: an adapter can send it and a server can ignore it (D171).

@@ -56,6 +56,8 @@ type memStore struct {
 	notMember  map[string]bool // the user messages that no member wrote (D355)
 	waiting    []agui.Message  // what the member said to the run in progress, not given to a step yet (D401)
 	atFinish   func()          // D403: runs when the end of the run is asked for, before the store looks at what waits
+	treeSpent  bool            // the ceiling over the run's tree is reached (D410)
+	treeMax    []int64         // what each StartStep was told of the release's own ceiling
 }
 
 func newMem(def agent.Definition, msgs []agui.Message, input run.Input) *memStore {
@@ -249,14 +251,30 @@ func (m *memStore) Release(context.Context, *run.Claim) error {
 	return nil
 }
 
-func (m *memStore) StartStep(_ context.Context, _ *run.Claim, maxSteps int, _ int64, provider, mdl string) (run.StepStart, bool, error) {
+func (m *memStore) StartStep(_ context.Context, _ *run.Claim, maxSteps int, _ int64, provider, mdl string, tree ...*run.TreeBudget) (run.StepStart, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.check(); err != nil {
 		return run.StepStart{}, false, err
 	}
+	if len(tree) == 0 {
+		tree = []*run.TreeBudget{{}}
+	}
+	m.treeMax = append(m.treeMax, tree[0].Max)
+	if m.rc.Run.ClosingStep > 0 { // the real store's rule for a closing step a worker died in (D412)
+		last := m.rc.Messages[len(m.rc.Messages)-1]
+		tree[0].Closing, tree[0].Answered = true, last.Role == agui.RoleAssistant && last.Content != "" && len(last.ToolCalls) == 0
+		return run.StepStart{Step: m.rc.Run.ClosingStep}, m.rc.Run.CancelRequested, nil
+	}
 	if m.rc.Run.StepCount >= maxSteps {
 		return run.StepStart{}, false, run.ErrStepLimit
+	}
+	if m.treeSpent {
+		started := func(e agui.Event) bool { return e["name"] == agui.CustomSubagentStarted }
+		if !slices.ContainsFunc(m.events, started) {
+			return run.StepStart{}, false, &run.Failure{Code: run.FailBudget, Message: run.TreeSpentMessage}
+		}
+		tree[0].Closing, m.rc.Run.ClosingStep = true, m.rc.Run.StepCount+1
 	}
 	m.rc.Run.StepCount++
 	m.steps = append(m.steps, run.Step{Step: m.rc.Run.StepCount, Provider: provider, Model: mdl})
@@ -289,6 +307,12 @@ func (m *memStore) FinishUnlessWaiting(ctx context.Context, c *run.Claim, events
 		return run.ErrMessagesWaiting
 	}
 	return m.Finish(ctx, c, run.StatusCompleted, "", "", events)
+}
+
+func (m *memStore) TreeSpent(context.Context, *run.Claim, int64) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.treeSpent, m.check()
 }
 
 func (m *memStore) CancelRequested(context.Context, *run.Claim) (bool, error) {

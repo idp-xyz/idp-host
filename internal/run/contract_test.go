@@ -169,6 +169,19 @@ func exampleStructured() *agent.Document {
 				Schema: json.RawMessage(`{"additionalProperties":false,"properties":{"id":{"type":"integer"},"title":{"description":"the heading","type":"string"}},"required":["id","title"],"type":"object"}`)}}}
 }
 
+// exampleLead is a release that delegates with a structured brief, to an agent of the tenant and to a remote one, under a ceiling over the whole tree (1.25.0, D410, D420).
+func exampleLead() *agent.Document {
+	card := &agent.A2ARef{CardURL: "https://agents.carrier.example/a2a/agents/desk/.well-known/agent-card.json"}
+	return &agent.Document{SchemaVersion: agent.SchemaVersion, ReleaseID: "8e9f0a1b-5b6d-4c8e-9f01-23456789abd3", TenantID: "1a2b3c4d-0000-4000-8000-000000000001",
+		AgentID: "c8d9e0f1-0000-4000-8000-000000000007", AgentName: "clearance-lead", Version: 1, CreatedAt: "2026-12-24T09:00:00Z", CreatedBy: "alice", ApprovedBy: "bob",
+		Definition: agent.Definition{Instructions: "Split a clearance question into parts, delegate them, check what comes back and write the conclusion.",
+			Model:  agent.ModelProfile{Provider: "local", Model: "qwen3.8-flash"},
+			Limits: agent.Limits{MaxSteps: 12, MaxToolCallsPerStep: 8, RunTimeoutSeconds: 900, ConfirmationTimeoutSeconds: 900, MaxTokensPerRun: 200000, MaxTokensPerTree: 1000000, MaxSubagentDepth: 1},
+			Subagents: []agent.SubagentRef{{Name: "tariff-expert", Version: 4, Description: "Delegate tariff classification questions (HS codes, duty rates) to the tariff expert.", Brief: agent.BriefStructured},
+				{Name: "carrier-desk", Description: "Ask the carrier's own agent about pickup slots and surcharges.", A2A: card, Brief: agent.BriefStructured}}},
+		Subagents: []agent.EmbeddedSubagent{{Name: "tariff-expert", AgentID: "5a6b7c8d-0000-4000-8000-000000000005", Version: 4, Digest: "sha256:" + strings.Repeat("7e", 32)}, {Name: "carrier-desk", A2A: card}}}
+}
+
 func exampleRuns(releaseID, digest string) []run.Run {
 	at := time.Date(2026, 11, 3, 13, 0, 0, 0, time.UTC)
 	return []run.Run{
@@ -304,6 +317,11 @@ func buildExamples(t *testing.T) []byte {
 		t.Fatal(err)
 	}
 	add("AgentRelease", json.RawMessage(surfaceEnv.Document))
+	leadEnv, err := agent.Seal(exampleLead())
+	if err != nil {
+		t.Fatal(err)
+	}
+	add("AgentRelease", json.RawMessage(leadEnv.Document))
 	skillEnv, err := agent.SealSkill(exampleSkill())
 	if err != nil {
 		t.Fatal(err)
@@ -559,6 +577,9 @@ func TestContractRejectsWhatOpenRejects(t *testing.T) {
 		"subagent ref bad name":         {"definition.subagents.0.name", "Tariff Expert"},
 		"merge rule unknown":            {"definition.skillMerge.tools", "mix"},
 		"depth out of range":            {"definition.limits.maxSubagentDepth", 9},
+		"tree ceiling out of range":     {"definition.limits.maxTokensPerTree", 1_000_000_001},
+		"tree ceiling negative":         {"definition.limits.maxTokensPerTree", -1},
+		"brief of another kind":         {"definition.subagents.0.brief", "yaml"},
 		"resource bad media type":       {"skills.0.definition.resources.0.mediaType", "image/png"},
 		"resource empty content":        {"skills.0.definition.resources.0.content", ""},
 		"resource bad name":             {"skills.0.definition.resources.0.name", "has space"},

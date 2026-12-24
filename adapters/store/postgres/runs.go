@@ -56,7 +56,7 @@ type CreateRunInput struct {
 
 const runCols = `tenant_id::text, id, thread_id, agent_id::text, release_id::text, release_digest, owner, status, idempotency_key, input, step_count, event_seq,
 	fencing_epoch, coalesce(lease_owner, ''), lease_until, cancel_requested, coalesce(failure_code, ''), coalesce(failure_message, ''), coalesce(execution_ref, ''),
-	credential_expires_at, coalesce(trace_id, ''), deadline_at, created_at, started_at, finished_at, coalesce(parent_run_id, ''), depth, coalesce(purpose, ''), coalesce(evaluation_id::text, ''), coalesce(context_package_id, ''), coalesce(traceparent, '')`
+	credential_expires_at, coalesce(trace_id, ''), deadline_at, created_at, started_at, finished_at, coalesce(parent_run_id, ''), depth, coalesce(purpose, ''), coalesce(evaluation_id::text, ''), coalesce(context_package_id, ''), coalesce(traceparent, ''), coalesce(closing_step, 0)`
 
 // activeStatuses are the statuses of a run that holds its thread and a place in the tenant's concurrency.
 const activeStatuses = `('QUEUED', 'RUNNING', 'AWAITING_INPUT', 'AWAITING_SUBAGENT')`
@@ -93,7 +93,7 @@ func scanRun(row pgx.Row) (*run.Run, error) {
 	var leaseUntil, credExp, startedAt, finishedAt *time.Time
 	if err := row.Scan(&r.TenantID, &r.ID, &r.ThreadID, &r.AgentID, &r.ReleaseID, &r.ReleaseDigest, &r.Owner, &r.Status, &r.IdempotencyKey, &input, &r.StepCount, &r.EventSeq,
 		&r.FencingEpoch, &r.LeaseOwner, &leaseUntil, &r.CancelRequested, &r.FailureCode, &r.FailureMessage, &r.ExecutionRef,
-		&credExp, &r.TraceID, &r.DeadlineAt, &r.CreatedAt, &startedAt, &finishedAt, &r.ParentRunID, &r.Depth, &r.Purpose, &r.EvaluationID, &r.ContextPackageID, &r.Traceparent); err != nil {
+		&credExp, &r.TraceID, &r.DeadlineAt, &r.CreatedAt, &startedAt, &finishedAt, &r.ParentRunID, &r.Depth, &r.Purpose, &r.EvaluationID, &r.ContextPackageID, &r.Traceparent, &r.ClosingStep); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, fail("NOT_FOUND", "run not found")
 		}
@@ -964,15 +964,21 @@ func (s *Store) AppendAssistantTurn(ctx context.Context, c *run.Claim, msg agui.
 }
 
 // StartStep increments the step counter and records the step's start, emitting STEP_STARTED, and gives the step the messages of the member that wait for
-// the run (D401), unless a cancel is pending. It returns run.ErrStepLimit when the release's limit is reached, and whether a cancel is pending.
-func (s *Store) StartStep(ctx context.Context, c *run.Claim, maxSteps int, maxTokensPerRun int64, provider, model string) (start run.StepStart, cancelRequested bool, err error) {
+// the run (D401), unless a cancel is pending. It returns run.ErrStepLimit when the release's limit is reached, and whether a cancel is pending. tree
+// (at most one) is what the run's release says of the ceiling over its tree, and is told what the step is (D410 to D412).
+func (s *Store) StartStep(ctx context.Context, c *run.Claim, maxSteps int, maxTokensPerRun int64, provider, model string, tree ...*run.TreeBudget) (start run.StepStart, cancelRequested bool, err error) {
+	budget := &run.TreeBudget{}
+	if len(tree) > 0 {
+		budget = tree[0]
+	}
 	err = s.InTenant(ctx, c.TenantID, func(tx pgx.Tx) error {
 		r, err := s.owned(ctx, tx, c)
 		if err != nil {
 			return err
 		}
 		cancelRequested = r.CancelRequested
-		if r.StepCount >= maxSteps {
+		again := r.ClosingStep > 0 // D412: a worker stopped in the closing step; it is that step, already admitted, that is taken
+		if r.StepCount >= maxSteps && !again {
 			return run.ErrStepLimit
 		}
 		// budgets (D15): the tenant's daily tokens and the run's own cap, checked before every model call
@@ -993,7 +999,7 @@ func (s *Store) StartStep(ctx context.Context, c *run.Claim, maxSteps int, maxTo
 		if maxTokensPerRun > 0 {
 			cap = maxTokensPerRun
 		}
-		if cap > 0 {
+		if cap > 0 && !again {
 			var used int64
 			if err := tx.QueryRow(ctx, `SELECT tokens_used FROM runs WHERE id = $1`, c.RunID).Scan(&used); err != nil {
 				return err
@@ -1002,7 +1008,15 @@ func (s *Store) StartStep(ctx context.Context, c *run.Claim, maxSteps int, maxTo
 				return &run.Failure{Code: run.FailBudget, Message: "the run's token cap is reached"}
 			}
 		}
-		if err := tx.QueryRow(ctx, `UPDATE runs SET step_count = step_count + 1 WHERE id = $1 RETURNING step_count`, c.RunID).Scan(&start.Step); err != nil {
+		if again {
+			start.Step, budget.Closing = r.ClosingStep, true
+			budget.Answered, err = closeAgain(ctx, tx, c, r, provider, model)
+			return err
+		}
+		if budget.Closing, err = closes(ctx, tx, r, budget.Max, policy); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `UPDATE runs SET step_count = step_count + 1, closing_step = CASE WHEN $2 THEN step_count + 1 END WHERE id = $1 RETURNING step_count`, c.RunID, budget.Closing).Scan(&start.Step); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO run_steps (tenant_id, run_id, step, provider, model, worker) VALUES ($1, $2, $3, $4, $5, $6)`, c.TenantID, c.RunID, start.Step, provider, model, c.WorkerID); err != nil {
@@ -1085,8 +1099,10 @@ func stepUsage(ctx context.Context, tx pgx.Tx, c *run.Claim, st run.Step, fenced
 	if fenced {
 		args = append(args, c.WorkerID)
 	}
-	// D54: nil pointers are stored as NULL ("not known"), never as 0
-	_, err := tx.Exec(ctx, `UPDATE run_steps SET provider = $3, model = $4, prompt_tokens = $5, completion_tokens = $6, latency_ms = $7, stop_reason = $8, error_code = $9, finished_at = now(),
+	// D54: nil pointers are stored as NULL ("not known"), never as 0. An open row holds no tokens, but for a closing step that is taken again (closeAgain): what
+	// its earlier attempt used is not lost to the tenant's day.
+	_, err := tx.Exec(ctx, `UPDATE run_steps SET provider = $3, model = $4, prompt_tokens = $5 + CASE WHEN finished_at IS NULL THEN prompt_tokens ELSE 0 END,
+		completion_tokens = $6 + CASE WHEN finished_at IS NULL THEN completion_tokens ELSE 0 END, latency_ms = $7, stop_reason = $8, error_code = $9, finished_at = now(),
 		first_output_ms = $10, first_text_ms = $11, after_first_ms = $12, cached_tokens = $13, cache_creation_tokens = $14,
 		server_prompt_n = $15, server_prompt_ms = $16, server_cache_n = $17, server_predicted_n = $18, server_predicted_ms = $19,
 		failed_candidates = $20, usage_estimated = $21
@@ -1348,6 +1364,11 @@ func (s *Store) CreateChildRun(ctx context.Context, c *run.Claim, in run.ChildRu
 			if err := s.checkQuota(ctx, tx, c.TenantID, parent.Owner, policy, true); err != nil {
 				return err
 			}
+			if limit, used, err := treeTokens(ctx, tx, parent, in.MaxTokensPerTree, policy); err != nil {
+				return err
+			} else if limit > 0 && used >= limit {
+				return fail(run.FailBudget, run.TreeSpentRefusal) // D412
+			}
 			if _, err := tx.Exec(ctx, `INSERT INTO threads (tenant_id, id, owner, agent_id) VALUES ($1, $2, $3, $4)`, c.TenantID, childID, parent.Owner, ag.ID); err != nil {
 				return err
 			}
@@ -1467,6 +1488,10 @@ func (s *Store) ChildOutcome(ctx context.Context, c *run.Claim, childID string) 
 		}
 		if !run.Terminal(child.Status) {
 			return nil
+		}
+		out.Steps = child.StepCount // D422: what the parent's note says of the run
+		if err := tx.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE is_error OR state IN ('FAILED', 'DENIED', 'REJECTED', 'EXPIRED')) FROM tool_calls WHERE run_id = $1`, child.ID).Scan(&out.ToolCalls, &out.ToolCallsFailed); err != nil {
+			return err
 		}
 		var raw []byte
 		err = tx.QueryRow(ctx, `SELECT message FROM thread_messages WHERE thread_id = $1 AND message->>'role' = 'assistant' AND coalesce(message->>'content', '') <> '' ORDER BY seq DESC LIMIT 1`, child.ThreadID).Scan(&raw)
@@ -1881,10 +1906,10 @@ func (s *Store) CMICredential(ctx context.Context, c *run.Claim) (*credential.To
 	return out, err
 }
 
-// BudgetLeft is how many tokens the run may still spend before a budget of D15 stops it: the lesser of what is left of the tenant's day and of
-// the run's own cap, counted from what the store has recorded; limited is false when neither is set. A structured answer that did not hold is
+// BudgetLeft is how many tokens the run may still spend before a budget of D15 or D410 stops it: the least of what is left of the tenant's day, of the
+// run's own cap and of the ceiling over its tree, counted from what the store has recorded; limited is false when none is set. A structured answer that did not hold is
 // asked again within its step (D131), where the check StartStep makes before a step does not apply.
-func (s *Store) BudgetLeft(ctx context.Context, c *run.Claim, maxTokensPerRun int64) (left int64, limited bool, err error) {
+func (s *Store) BudgetLeft(ctx context.Context, c *run.Claim, maxTokensPerRun, maxTokensPerTree int64) (left int64, limited bool, err error) {
 	err = s.InTenant(ctx, c.TenantID, func(tx pgx.Tx) error {
 		policy, err := policyOf(ctx, tx, c.TenantID)
 		if err != nil {
@@ -1906,14 +1931,19 @@ func (s *Store) BudgetLeft(ctx context.Context, c *run.Claim, maxTokensPerRun in
 		if maxTokensPerRun > 0 {
 			cap = maxTokensPerRun
 		}
+		r := run.Run{TenantID: c.TenantID, ID: c.RunID}
+		var used int64
+		if err := tx.QueryRow(ctx, `SELECT tokens_used, coalesce(parent_run_id, '') FROM runs WHERE id = $1`, c.RunID).Scan(&used, &r.ParentRunID); err != nil {
+			return err
+		}
 		if cap > 0 {
-			var used int64
-			if err := tx.QueryRow(ctx, `SELECT tokens_used FROM runs WHERE id = $1`, c.RunID).Scan(&used); err != nil {
-				return err
-			}
 			note(cap - used)
 		}
-		return nil
+		limit, used, err := treeTokens(ctx, tx, &r, maxTokensPerTree, policy)
+		if limit > 0 {
+			note(limit - used)
+		}
+		return err
 	})
 	return left, limited, err
 }

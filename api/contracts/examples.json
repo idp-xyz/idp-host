@@ -399,6 +399,83 @@
       }
     },
     {
+      "definition": "AgentRelease",
+      "value": {
+        "agentId": "c8d9e0f1-0000-4000-8000-000000000007",
+        "agentName": "clearance-lead",
+        "approvedBy": "bob",
+        "createdAt": "2026-12-24T09:00:00Z",
+        "createdBy": "alice",
+        "definition": {
+          "confirmation": {
+            "default": "auto"
+          },
+          "guards": {
+            "input": {
+              "context": "wrap",
+              "toolResults": "wrap"
+            }
+          },
+          "instructions": "Split a clearance question into parts, delegate them, check what comes back and write the conclusion.",
+          "limits": {
+            "confirmationTimeoutSeconds": 900,
+            "maxSteps": 12,
+            "maxSubagentDepth": 1,
+            "maxTokensPerRun": 200000,
+            "maxTokensPerTree": 1000000,
+            "maxToolCallsPerStep": 8,
+            "runTimeoutSeconds": 900
+          },
+          "model": {
+            "model": "qwen3.8-flash",
+            "provider": "local"
+          },
+          "skillMerge": {
+            "confirmation": "strictest",
+            "instructions": "append",
+            "tools": "union"
+          },
+          "subagents": [
+            {
+              "brief": "structured",
+              "description": "Delegate tariff classification questions (HS codes, duty rates) to the tariff expert.",
+              "name": "tariff-expert",
+              "version": 4
+            },
+            {
+              "a2a": {
+                "cardUrl": "https://agents.carrier.example/a2a/agents/desk/.well-known/agent-card.json"
+              },
+              "brief": "structured",
+              "description": "Ask the carrier's own agent about pickup slots and surcharges.",
+              "name": "carrier-desk"
+            }
+          ],
+          "tools": {
+            "allow": []
+          }
+        },
+        "releaseId": "8e9f0a1b-5b6d-4c8e-9f01-23456789abd3",
+        "schemaVersion": "idp.host.agent/v1",
+        "subagents": [
+          {
+            "agentId": "5a6b7c8d-0000-4000-8000-000000000005",
+            "digest": "sha256:7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e",
+            "name": "tariff-expert",
+            "version": 4
+          },
+          {
+            "a2a": {
+              "cardUrl": "https://agents.carrier.example/a2a/agents/desk/.well-known/agent-card.json"
+            },
+            "name": "carrier-desk"
+          }
+        ],
+        "tenantId": "1a2b3c4d-0000-4000-8000-000000000001",
+        "version": 1
+      }
+    },
+    {
       "definition": "SkillRelease",
       "value": {
         "approvedBy": "bob",

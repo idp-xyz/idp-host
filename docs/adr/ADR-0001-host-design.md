@@ -3656,3 +3656,58 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 | 没有回答的补一句；按调用次序；先到的回答算数；在调用之前的不算它的 | TestEveryCallIsAnsweredInItsPlace、TestTheViewOfAnyThread，次序那条还有 TestEveryProviderIsSentAnAnswerForEveryCall |
 | 留下的注记（D59）不插进一组里 | TestAKeptNoteDoesNotStandBetweenACallAndItsAnswer |
 | 补的那句话不包成不可信 | TestAMessageAfterAStepWithACallersToolAndAConfirmation |
+
+## 整棵运行树的 token 上限与结构化委派（ST-2；D410–D412、D420–D422；设计在平台仓库 `docs/adr/host-steering-delegation-design.md` v2 第 2、3 节；契约 1.24.0 → 1.25.0 只增不改，迁移 0024）
+
+起因：负责人 2026-12-24 要求做完"多智能体协同"分析里的四条建议，这里是其中两条。(一) `maxTokensPerRun` 按每次运行单独算：一次带 8 个子智能体的任务能花掉单个上限的许多倍，只有租户的每日预算兜底，一个成员的一次提问可以吃掉全租户一天的量。(二) `agent__<名字>` 只收一段 `input`，父智能体常写得含糊；收回来的只是子智能体最后一段话，失败时只有错误码，它已经写出来的东西丢掉。
+
+| 条目 | 决定 | 理由 |
+| --- | --- | --- |
+| D410 | **新的上限 `maxTokensPerTree`：一次运行和它下面所有子运行一起能用多少 token。** 写在两处：发布件的 `limits.maxTokensPerTree`（1…1,000,000,000，只对以它为根的运行生效）与租户策略的同名项（迁移 0024）。发布件写了用发布件的，没写用策略的，0 是不限。子智能体自己发布件里的这一项，在它作为子运行时不看。`maxTokensPerRun` 的含义不变。 | 缺省 0，现有的发布件、摘要与租户行为都不变。取值规则与 `maxTokensPerRun` 相同，管理员不用学第二套。子运行听自己的发布件，等于每一层各有一份额度，就不是整棵树的上限了。 |
+| D411 | **用量是算出来的，不是记在根上的**（`treeTokensSQL`）：一条 SQL 从本运行沿 `parent_run_id` 找到根，从根的 `agent_releases.document` 读上限（子运行认领的是子智能体的发布件，根的不在手上），再对根下所有运行的 `tokens_used` 求和。用在 `StartStep`、`BudgetLeft`（结构化答案的重问，D131）和每次新委派之前。根运行在两处都没设上限时**不查**。不加锁。 | 在根上放计数器，并行的子运行每一步都要排队等同一行，还多一种加锁次序。代价是**软上限**：并行的子运行各自可能多跑一步，与现有的两种上限同一性质。实测（一个租户 20,000 次运行、一棵 50 次运行的树、服务角色带行级安全）：两次索引查找加 50 次 `runs_children` 查找，126 页全在缓存里，执行 0.3 毫秒。 |
+| D412 | **到了上限怎么收场。** 从没委派过的运行照旧以 `BUDGET_EXCEEDED` 失败（"the task's token cap is reached"）。**委派过的运行得到一次收尾步**：定义都留着，但告诉提供方一个都不能调（D165 的办法），预算注记说明额度已用完、用手头已有的写出最好的回答并说明缺什么；答完即结束。中间那一层的运行也有自己的一次。模型仍写出的调用不执行、不入库、不进事件流（不是每个服务器都听 `tool_choice: none`，D171；harness-worker 的协议里没有这一项）；一个字都没写就以上限失败。到上限后的新委派（本地的、远端的）是工具错误 `delegation refused: the task's token budget is used up; go on with what you have`，运行继续。每日预算照旧能拦，收尾步也拦。 | 子智能体花光额度时，父运行手里已经有它们的结果，让它失败等于全部作废。没委派过的运行没有这种结果，保持与别的上限一致。不用"给根留一成"：用量在步骤结束时才计入，并行的子运行多跑一步就能把那一成吃掉。 |
+| | **收尾步记在运行上**（`runs.closing_step`，与这一步的开始写在同一个事务里）。换了 worker：线程最后一条已经是没有调用的回答，就直接结束运行；否则把**同一步**再做一次——同一个步号、同一行 `run_steps`、不再写 `STEP_STARTED`，不受步数上限和单次运行上限约束（这一步已经放行过），只受每日预算约束。上一次尝试已经记下的 token 留在那一行里，不从租户当天的用量里消失。 | 只看"步数"或"用量"分不清"还没有收尾步"与"收尾步做到一半"：前者会给出第二次收尾，后者会让一个本可以答完的运行因为步数用完而失败。"委派过"从事件 `idp.host/subagent.started` 判断：创建了子运行、或发给了远端，才有这一条，被拒绝的委派没有。 |
+| D420 | **按引用选用：`subagents[].brief: "text" \| "structured"`**，缺省 `text`。`Normalize` 把写明的 `"text"` 清成空，序列化时省略。 | 发布件不可变，不能因为 HOST 升级就换了行为；等价的定义要得到同一个摘要。要不要改缺省，由单智能体与多智能体的对比评测（ST-5）决定。 |
+| D421 | **`structured` 时工具有四个参数**：`goal`（必填）、`context`、`boundaries`、`expected`（必填），各至多 8,000 个字符，别的键拒绝。HOST 排成固定标题（`## Goal`、`## Context`、`## Boundaries`、`## Expected result`，没写的不出现）的一段文字，末尾一句固定的话：只答所要的；没找到或没把握的直说；最后一条消息就是会被带回去的全部。`input` 仍收，但只在四个都没写的时候。远端 A2A 智能体收到同一段文字。 | 任务说明不清是多智能体出错的主要类别之一（MAST，arXiv 2503.13657）。子智能体看不到父运行的对话，也不知道自己的哪句话会被带回去，这两件事由 HOST 说。`input` 是给跨升级重试的旧调用留的。 |
+| D422 | **`structured` 时结果外面有一条 HOST 写的注记**（`HostMeta.Advice`，D157，在不可信包裹之外）：完成与否、错误码、步数、工具调用数与失败数，并要求对照所要的内容核对，缺了只补缺的。里面没有子智能体的任何文字。子运行失败或被取消而写过文字：它最后写下的那段话作为结果带回，连同来源。远端智能体失败时，它的状态与错误原文只出现在包裹里面，错误字段是 HOST 的固定句子。 | 两个 OpenAI 适配器在有内容时会丢掉错误字段（Anthropic 只剩 `is_error`，Gemini 与 harness-worker 两样都带），所以"没有完成"只有这条注记能在每条线路上说清。 |
+| | **由此两处改动**：`shape()` 不再把失败的子智能体留下的文字当作"HOST 的短错误"而永不缩短；发布件把 `toolResults` 写成 `off` 时，有 `structured` 引用的运行、或线程里有这种注记的运行，抬高到 `wrap`（与 D44、D65 同一处）。 | 几段很长的半成品会一直留在每一步的请求里。没有包裹，子智能体就能在自己的文字后面仿写一条 `[HOST]` 注记。线程里留着以前运行的注记，所以后来的、发布件已经改掉的运行也要包。 |
+
+**与设计不同的地方：** 设计说 `shape()` 改为"只有没有内容的错误才永不缩短"。照做会让网关工具很长的报错也开始被缩短，没有新字段的发布件发出去的请求就变了，与"逐字节不变"矛盾；所以只对 `agent__*` 的结果这样。
+
+**知道的限度：** (1) 软上限，见 D411。(2) 远端 A2A 智能体用了多少 token 不知道，不计。(3) 收尾步只交得出文字：留在沙箱工作区里还没交付的文件不会被交付。(4) 第一次委派就被上限拒绝的运行没有委派过，下一步失败。(5) 收尾步写到输出上限被截断，照旧是 `MODEL_ERROR`（D40）。(6) `brief: text` 的引用一切照旧，包括远端智能体失败时它的错误原文（至多 200 字节）会出现在错误字段里、在包裹之外；要避免就用 `structured`。(7) 注记说"完成"只表示子运行正常结束，不表示它答对了。
+
+**升级须知：** 迁移 0024 给 `tenant_policies` 与 `runs` 各加一列，不回填、不重写表。**0023 与 0024 必须同时发**：迁移只跑比库里最大版本号更大的文件，先发 0024 的库会一声不响地跳过后来的 0023。旧程序不能在新库上启动，也打不开写了新字段的发布件，退回上一版要恢复数据库备份。`PUT /api/v1/policy` 是整份替换：不带 `maxTokensPerTree` 就归零，与别的字段一样。
+
+**护栏，写新代码之前在基线上取的：** TestAReleaseWithoutTheNewFieldsIsByteForByteWhatItWas（`internal/harness/testdata/delegation_text.golden`：两个发布件的摘要，五条线路上第一个与最后一个请求的全文）。**不许改动而仍绿的：** D347–D357 的全部测试。新的测试：`internal/agent/delegation_test.go`、`internal/harness/{brief,closing,delegation_golden}_test.go`、`tests/integration/tree_budget_test.go`、`internal/run/contract_test.go` 的三条拒绝。
+
+**移除行（跑过：拿掉控制，指定的测试变红，再恢复）：**
+
+| 拿掉 | 变红 |
+| --- | --- |
+| 根运行没有上限就不查 | TestARootRunWithoutACeilingCostsNoQuery |
+| 发布件的值；发布件没写时策略的值；读根的而不是自己的发布件；对整棵树求和 | TestWhoseCeilingATreeHas；第三、四项还有 TestEveryRunThatDelegatedHasOneClosingStep |
+| 没委派过就失败；委派过就给收尾步 | TestWhoseCeilingATreeHas、TestSubAgentsThatPassTheCeilingTogetherLeaveTheParentItsAnswer |
+| `closing_step` 存下来；存着的那一步再做一次而不是另给一步；再做时不看步数上限；不看单次运行上限；答案已在线程里就结束；重开那一行；那一行原有的 token | TestAWorkerThatDiesInTheClosingStep |
+| 再做时仍看每日预算 | TestTheDailyBudgetIsOverForAClosingStepToo |
+| 到上限后不建子运行（存储；harness 把上限交给存储） | TestADelegationAtTheCeilingIsRefusedOnPostgres |
+| 到上限后不发给远端 | TestARemoteDelegationAtTheCeilingIsRefused |
+| `BudgetLeft` 算上整棵树 | TestWhatIsLeftOfATree |
+| 策略不收负数；`PUT` 写入上限 | TestThePolicyHasATreeCeiling |
+| harness 把发布件的上限交给 `StartStep`；预算注记里收尾步的那句；说"这是最后一步" | TestTheClosingStepAsksForAnAnswerWithoutTools |
+| 收尾步告诉提供方不许调工具 | TestTheClosingStepAsksForAnAnswerWithoutTools、TestAClosingStepIsNoWrapUp |
+| 收尾步里模型写出的调用丢掉；一个字没写就失败 | TestTheCallsOfAClosingStepAreDropped |
+| 存着的回答直接结束运行（harness） | TestAClosingStepIsTakenAgainNotASecondTime |
+| 收尾步不是 D41 的收尾 | TestAClosingStepIsNoWrapUp |
+| `"text"` 清成空 | TestABriefOfTextIsNoField |
+| 别的 `brief` 值拒绝；上限的范围 | TestTheNewFieldsAreChecked |
+| 两个新字段的 `omitempty`；`text` 引用的失败照旧回答 | TestAReleaseWithoutTheNewFieldsIsByteForByteWhatItWas |
+| 四个参数的工具定义 | TestAStructuredReferenceIsOfferedWithFourArguments |
+| 必填；8,000 字符；别的键；`input` 仍收；末尾那句 | TestTheTaskOfAStructuredBrief |
+| 远端收到同一段文字；远端的错误原文只在包裹里 | TestARemoteAgentTakesAStructuredBrief |
+| 远端失败时的文字也去掉编号（D72） | TestTheNumbersOfARemoteAgentWithAStructuredBriefAreNotTheThreads |
+| 有 `structured` 引用时抬高到 `wrap` | TestTheNoteOnAStructuredResultIsTheHostsAlone、TestAResultOfAnEarlierStructuredBriefStaysWrapped、TestARemoteAgentTakesAStructuredBrief |
+| 线程里有这种注记时也抬高 | TestAResultOfAnEarlierStructuredBriefStaysWrapped |
+| 半途的文字；注记；失败的子运行的来源 | TestTheNoteOnAStructuredResultIsTheHostsAlone |
+| 步数与调用数；其中失败的 | TestAStructuredBriefOnPostgres |
+| 失败的子智能体的文字可以缩短；别的错误仍不缩短 | TestOnlyTheTextOfAFailedSubAgentIsShortenedLikeAResult |
+| D352 的标记传给子运行 | TestTheMarkOfTheParentGoesWithAStructuredBriefToo、TestAChildIsToldWhetherItsParentHadReadInternalData |

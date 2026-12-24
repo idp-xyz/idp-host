@@ -27,10 +27,10 @@ type ProcessInput struct {
 	Output          json.RawMessage // the validated, re-encoded answer
 }
 
-// budgetReader is the part of a store that can say how many tokens a run may still spend (the tenant's day and the run's cap): the step's
+// budgetReader is the part of a store that can say how many tokens a run may still spend (the tenant's day, the run's cap and the ceiling over its tree): the step's
 // own check is made before the call, and a structured answer that does not hold is asked again within the step.
 type budgetReader interface {
-	BudgetLeft(ctx context.Context, c *run.Claim, maxTokensPerRun int64) (left int64, limited bool, err error)
+	BudgetLeft(ctx context.Context, c *run.Claim, maxTokensPerRun, maxTokensPerTree int64) (left int64, limited bool, err error)
 }
 
 // ActivityMessageID is the id of the activity of a run, and of the thread message that holds its answer: the HOST's, from the run's id.
@@ -134,7 +134,7 @@ func (t *turn) budgetAllows(spent spentUsage) bool {
 	if !ok {
 		return true
 	}
-	left, limited, err := br.BudgetLeft(t.ctx, t.claim, t.def.Limits.MaxTokensPerRun)
+	left, limited, err := br.BudgetLeft(t.ctx, t.claim, t.def.Limits.MaxTokensPerRun, t.def.Limits.MaxTokensPerTree)
 	if err != nil || !limited {
 		return err == nil
 	}

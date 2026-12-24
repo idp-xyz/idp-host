@@ -177,7 +177,16 @@ type SubagentRef struct {
 	Version     int     `json:"version,omitempty"`
 	Description string  `json:"description"`
 	A2A         *A2ARef `json:"a2a,omitempty"` // a remote agent reached through its A2A agent card (D30)
+	// Brief is how the task is given to the agent (D420): BriefStructured, or empty for one text. Normalize clears BriefText, so that a release from before
+	// the field and one that says "text" have the same digest.
+	Brief string `json:"brief,omitempty"`
 }
+
+// The values of SubagentRef.Brief (D420).
+const (
+	BriefText       = "text"       // the model writes the task as one text (input)
+	BriefStructured = "structured" // the model writes goal, context, boundaries and expected; the HOST lays them out and says how the sub-agent's run ended (D421, D422)
+)
 
 // A2ARef points at a remote A2A agent. Delegation sends a blocking message/send to the card's
 // URL with the credential the HOST configuration holds for that peer; a remote task that ends
@@ -282,7 +291,8 @@ func (c ConfirmationPolicy) For(tool string) string {
 	return c.Default
 }
 
-// Limits bound a run. MaxTokensPerRun 0 means "the tenant policy's default" (ADR-0001 D15).
+// Limits bound a run. MaxTokensPerRun 0 means "the tenant policy's default" (ADR-0001 D15), and so does MaxTokensPerTree (D410): the ceiling over what a run
+// and every sub-agent run below it use together. It holds for the runs that are the root of their tree; the one of a sub-agent's own release is not looked at.
 // MaxSubagentDepth is how deep delegation may nest below a run of this release: a run at depth d
 // may delegate only while d < MaxSubagentDepth (D22).
 type Limits struct {
@@ -291,6 +301,7 @@ type Limits struct {
 	RunTimeoutSeconds          int   `json:"runTimeoutSeconds"`
 	ConfirmationTimeoutSeconds int   `json:"confirmationTimeoutSeconds"`
 	MaxTokensPerRun            int64 `json:"maxTokensPerRun,omitempty"`
+	MaxTokensPerTree           int64 `json:"maxTokensPerTree,omitempty"`
 	MaxSubagentDepth           int   `json:"maxSubagentDepth,omitempty"`
 }
 
@@ -319,6 +330,11 @@ func (d *Definition) Normalize() {
 	}
 	if d.Limits.MaxSubagentDepth == 0 {
 		d.Limits.MaxSubagentDepth = DefaultLimits.MaxSubagentDepth
+	}
+	for i := range d.Subagents {
+		if d.Subagents[i].Brief == BriefText { // D420: the default, said aloud
+			d.Subagents[i].Brief = ""
+		}
 	}
 	if d.SkillMerge.Instructions == "" {
 		d.SkillMerge.Instructions = MergeAppend
@@ -436,6 +452,9 @@ func (d *Definition) Validate() error {
 				bad("subagents[%d]: a2a.cardUrl must be an http(s) URL (at most 512 characters)", i)
 			}
 		}
+		if s.Brief != "" && s.Brief != BriefText && s.Brief != BriefStructured {
+			bad("subagents[%d]: brief must be text or structured", i)
+		}
 		subs[s.Name] = true
 	}
 	if m := d.SkillMerge; m.Instructions != MergeAppend && m.Instructions != MergePrepend && m.Instructions != MergePlaceholder ||
@@ -539,7 +558,7 @@ func (d *Definition) Validate() error {
 	l := d.Limits
 	if l.MaxSteps < 1 || l.MaxSteps > 200 || l.MaxToolCallsPerStep < 1 || l.MaxToolCallsPerStep > 64 ||
 		l.RunTimeoutSeconds < 1 || l.RunTimeoutSeconds > 86400 || l.ConfirmationTimeoutSeconds < 1 || l.ConfirmationTimeoutSeconds > 86400 ||
-		l.MaxTokensPerRun < 0 || l.MaxTokensPerRun > 100_000_000 || l.MaxSubagentDepth < 1 || l.MaxSubagentDepth > MaxSubagentDepth {
+		l.MaxTokensPerRun < 0 || l.MaxTokensPerRun > 100_000_000 || l.MaxTokensPerTree < 0 || l.MaxTokensPerTree > 1_000_000_000 || l.MaxSubagentDepth < 1 || l.MaxSubagentDepth > MaxSubagentDepth {
 		bad("limits out of range")
 	}
 	if len(errs) > 0 {

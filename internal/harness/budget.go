@@ -39,10 +39,17 @@ type keptNote struct {
 // there at the next steps, unchanged, so each one says which step it is and that only the last one is current.
 const keptNoteRule = " Note dated step %d: only the last budget note of the conversation is current; earlier ones are history."
 
+// closingNote is what the budget note adds in the closing step of a run that has delegated, when its tree has used its tokens (D412).
+const closingNote = " The token budget of the whole task, sub-agents included, is used up: no tool can be called any more, and the run ends with this answer. " +
+	"Write the best answer you can from what you already have, and say plainly what is missing or was not checked."
+
 // budgetNote is what the model reads about the run's budget this step. It is not stored on the thread.
 func (t *turn) budgetNote() string {
 	max := t.def.Limits.MaxSteps
 	left := max - t.step
+	if t.closing {
+		left = 0 // D412: whatever the limit says, the run ends with this answer
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Budget: this is step %d of %d. ", t.step, max)
 	if left <= 0 {
@@ -64,6 +71,9 @@ func (t *turn) budgetNote() string {
 	if n := t.waited(); n > 0 { // D401: not "above": some providers are given the notes apart from the conversation
 		fmt.Fprintf(&b, " While you were working the member sent more: the last %d user message(s) of the conversation. Take them into account and go on; they do not cancel the earlier request unless they say so.", n)
 	}
+	if t.closing {
+		b.WriteString(closingNote)
+	}
 	b.WriteString(t.hint) // D52: set by guardedMessages when the context is filling; empty otherwise
 	if t.wrappingUp() {
 		b.WriteString(" Wrap-up: only file delivery is available now. Deliver each file the user should receive, with target output. Do not inspect, edit or run code.")
@@ -77,7 +87,7 @@ func (t *turn) budgetNote() string {
 // wrappingUp reports whether this step may only deliver a file.
 func (t *turn) wrappingUp() bool {
 	max := t.def.Limits.MaxSteps
-	if t.step == 0 || max < wrapUpSteps+1 || t.step <= max-wrapUpSteps {
+	if t.closing || t.step == 0 || max < wrapUpSteps+1 || t.step <= max-wrapUpSteps { // (D412: a closing step delivers nothing)
 		return false
 	}
 	if !t.rc.Run.Input.Delivery {
