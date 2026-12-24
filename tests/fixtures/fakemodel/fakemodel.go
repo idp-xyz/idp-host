@@ -469,6 +469,110 @@ func callFlow(messages []Message, has func(string) bool, toolName func(string) s
 	return Turn{}, false
 }
 
+// the steps flow: "steps: <JSON>" is a list of steps, each a list of calls {"tool": "...", "args": {...}} (tool as in the call flow, no args: {}). Every
+// time the model is asked it makes ALL calls of the next step, in their order, whatever the ones before came to; when no step is left the answer is
+// the last result, written as the call flow writes it. The arguments are passed on byte for byte but for two placeholders, which stand for what a
+// script cannot know: $SESSION is the browsing session that the latest tool result of the conversation names, $REF(text) the ref of the first link in that
+// result whose text contains text (idp-browser's snapshot, internal/manager/text.go there). One that stands for nothing, and a tool that is not
+// offered, end the run with a sentence that says so, and none of the step's calls is made.
+type scriptedCall struct {
+	Tool string          `json:"tool"`
+	Args json.RawMessage `json:"args"`
+}
+
+var (
+	placeholderRE = regexp.MustCompile(`\$SESSION|\$REF\(([^)"]*)\)`)
+	sessionLineRE = regexp.MustCompile(`(?m)^Browsing session ([0-9a-f]{32})$`)
+	linkLineRE    = regexp.MustCompile(`(?m)^\[(e[0-9]+)\] link "([^"\n]*)"`)
+)
+
+func stepsFlow(messages []Message, has func(string) bool, toolName func(string) string) (Turn, bool) {
+	made, script, ok := 0, "", false
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role == "assistant" && len(messages[i].ToolCalls) > 0 {
+			made++
+		}
+		if messages[i].Role == "user" {
+			script, ok = strings.CutPrefix(messages[i].Content, "steps:")
+			break
+		}
+	}
+	if !ok {
+		return Turn{}, false
+	}
+	var steps [][]scriptedCall
+	dec := json.NewDecoder(strings.NewReader(script))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&steps); err != nil || dec.More() {
+		return Turn{Text: "The steps are not a list of lists of {tool, args}: " + strings.TrimSpace(script)}, true
+	}
+	if made >= len(steps) {
+		last := messages[len(messages)-1]
+		if last.Role != "tool" {
+			return Turn{Text: "There are no steps."}, true
+		}
+		if strings.HasPrefix(last.Content, "error") {
+			return Turn{Text: last.Content}, true
+		}
+		return Turn{Text: "Result: " + last.Content}, true
+	}
+	if len(steps[made]) == 0 {
+		return Turn{Text: fmt.Sprintf("Step %d has no call.", made+1)}, true
+	}
+	var calls []Call
+	for _, c := range steps[made] {
+		if !has(c.Tool) {
+			return Turn{Text: "The tool " + c.Tool + " is not offered."}, true
+		}
+		args, missing := fillPlaceholders(string(c.Args), messages)
+		if missing != "" {
+			return Turn{Text: fmt.Sprintf("Step %d stops: nothing in the results stands for %s.", made+1, missing)}, true
+		}
+		var v map[string]any
+		if args == "" {
+			args = "{}"
+		}
+		if json.Unmarshal([]byte(args), &v) != nil {
+			return Turn{Text: "The arguments are not a JSON object: " + args}, true
+		}
+		calls = append(calls, Call{Name: toolName(c.Tool), Args: args})
+	}
+	return Turn{Reasoning: fmt.Sprintf("step %d of %d", made+1, len(steps)), ToolCalls: calls}, true
+}
+
+// fillPlaceholders is args with the placeholders of the steps flow replaced, or the first one that stands for nothing.
+func fillPlaceholders(args string, messages []Message) (filled, missing string) {
+	session, page := "", ""
+	for i := len(messages) - 1; i >= 0 && session == ""; i-- {
+		if messages[i].Role != "tool" {
+			continue
+		}
+		if m := sessionLineRE.FindStringSubmatch(messages[i].Content); m != nil {
+			session, page = m[1], messages[i].Content
+		}
+	}
+	filled = placeholderRE.ReplaceAllStringFunc(args, func(p string) string {
+		if p == "$SESSION" {
+			if session != "" {
+				return session
+			}
+		} else {
+			want := placeholderRE.FindStringSubmatch(p)[1]
+			_ = json.Unmarshal([]byte(`"`+want+`"`), &want) // it is written inside a JSON string
+			for _, l := range linkLineRE.FindAllStringSubmatch(page, -1) {
+				if want != "" && strings.Contains(l[2], want) {
+					return l[1]
+				}
+			}
+		}
+		if missing == "" {
+			missing = p
+		}
+		return p
+	})
+	return filled, missing
+}
+
 func firstRunes(s string, n int) string {
 	if r := []rune(s); len(r) > n {
 		return string(r[:n])
@@ -741,6 +845,9 @@ func DefaultScript(messages []Message, tools []string) Turn {
 		return t
 	}
 	if t, ok := callFlow(messages, has, toolName); ok {
+		return t
+	}
+	if t, ok := stepsFlow(messages, has, toolName); ok {
 		return t
 	}
 	switch last.Role {

@@ -3565,6 +3565,8 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 
 **各种来源（设计 §6.2 的表）对应的测试：** 附件、扣下的附件、以前的图、上下文条目、发布件指令与成员自己的字、非 `user` 消息、`executionRef`、A2A：TestWhatARunStartsWithIsStoredOnPostgres；CMI 的包（有条目、空、空而会刷新）：TestAPackageOfTheCMIMarksARunOnPostgres；以前的轮次（什么都没做、只上网、内部调用成功/失败/被否决、前端工具、旧版本）：TestARunStartsFromTheThreadsEarlierRunsOnPostgres；网关工具、连接器、内部工具的报错与超时、`web__*`：TestAnInternalCallMarksWhateverBecomesOfIt；知识工具、`resource__read`、子智能体：TestTheHostsOwnToolsAreInternal；前端工具：TestTheCallsOfOneMessageAreJudgedTogether。
 
+**模型替身的流程（L2-4b，给平台验收）：** `steps: <JSON>`，步的数组，每步是调用的数组 `{"tool", "args"}`；模型每一轮照次序发一步里的全部调用，步用完了把最后一个结果写成答案。参数里的 `$SESSION` 换成对话的工具结果里最近一个浏览会话标识，`$REF(文字)` 换成那份快照里链接文字含这几个字的编号；换不出来、工具没有给它，都停下并说出来。单元测试在 `tests/fixtures/fakemodel/stepsflow_test.go`。
+
 **知道的限度：** (1) 规则只管受管的工具，别的出口见上。(2) 在公网地址上、却信任平台出口地址的网站，`web_fetch` 仍可能抓回内部页面，算公开。(3) 替模型解码它送去的东西的网页能把模型的地址说成自己的（D355）。(4) 地址按 ASCII 断开：文字里 `https://x.example/产品` 中的 `https://x.example/` 算完整的地址（受管的工具本来就拒绝非 ASCII 的地址）。(5) 只看参数顶层的字符串，没写 `http:` 或 `https:` 的不算地址。(6) 成员记忆照旧写入（`remember`），不受 `package: off` 影响。(7) 请求里调用方的前端工具的**定义**（名字、说明、参数的说明）也是给模型读的文字，不标记：调用方的责任，不往里面写内部数据；设计的来源表没有列它。
 
 **升级须知：** 没有迁移，退回上一版直接换程序（旧程序不认识 `internalData`，忽略它；写了 `context.package` 的发布件旧程序打不开，写了三张名单的配置旧程序拒绝启动）。升级之前的线程没有存过这个值，一律按已标记：要自由浏览得开一段新对话。先升 HOST，再登记浏览器工具。
