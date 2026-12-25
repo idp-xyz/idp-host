@@ -86,6 +86,9 @@ const (
 	AddressAgent    = "agent"    // nobody had it: the model put it together
 )
 
+// ArgumentShort is what a string among the arguments can be besides the Address* words (D424): too short for where it stands to say anything.
+const ArgumentShort = "short"
+
 var originRank = map[string]int{AddressAgent: 1, AddressInternal: 2, AddressPage: 3, AddressMember: 4}
 
 // WeakerOrigin is the one of two origins that asks for more care; "" is no address.

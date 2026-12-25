@@ -417,6 +417,8 @@ func Custom(name string, value any) Event {
 
 // Custom event names the HOST emits.
 const (
+	// CustomConfirmationRequired: a call waits for the member: {toolCallId, tool, arguments, expiresAt, requiredBy?: host}, and for a guarded tool also internalDataRead,
+	// addressOrigin? (D355) and argumentOrigins? (D424): who wrote each string of the arguments, by JSON Pointer; left out when that cannot be said of all of them.
 	CustomConfirmationRequired = "idp.host/confirmation.required"
 	CustomConfirmationDecided  = "idp.host/confirmation.decided"
 	CustomUsage                = "idp.host/model.usage"

@@ -15,9 +15,9 @@ test: vet
 	$(MAKE) test-timing
 
 # The timing tests of the check of a delivered file (D279-D281): they are skipped under the race detector, which makes the regular expressions twenty times
-# slower, so they run here without it. CI runs this step on its own as well.
+# slower, so they run here without it; and that of saying who wrote the arguments of a call (D424). CI runs this step on its own as well.
 test-timing:
-	go test -count=1 -run 'TestCheckingFourMiB|TestTheWorstCaseThatTheBoundAllows' ./internal/harness
+	go test -count=1 -run 'TestCheckingFourMiB|TestTheWorstCaseThatTheBoundAllows|TestWhatTheBoundOfTheOriginsAllows' ./internal/harness
 
 # Starts a throwaway PostgreSQL on a random loopback port, runs the integration tests against it and
 # removes it again.

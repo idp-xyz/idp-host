@@ -3732,3 +3732,46 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 | 上限不收回已给出的回答 | TestARunThatTurnedBackAtTheCeiling、TestTheCeilingDoesNotTakeAnAnswerBack |
 | 收尾步丢掉的调用不进线程 | TestDroppedCallsOfAClosingStepNeedNoAnswer |
 | 没有回答的调用那句话不包裹；失败的子智能体的文字在挪动过的视图里仍缩短；护栏看线程 | TestAnUnansweredSubAgentCallIsNoResult |
+
+## 等成员确认的参数里，每个值是谁写的（浏览器第 2 层 W-b，Wb-3；D424；设计在平台仓库 `docs/adr/browser-forms-design.md` v3，以它的 5.1 为准；契约 1.25.0 → 1.26.0 只增不改，没有迁移、没有设置）
+
+起因：平台要让智能体替成员填网页上的表单，每次提交都由成员确认。D355 只说参数顶层的地址是谁写的；表单的值在更深处，一张卡片几十项，成员点多了就不看了。能做的最小的事是在每一项旁边写明它在哪里出现过。HOST 仍然不认识任何工具的名字，也不认识表单：凡是受管的工具（D347）等确认，参数里的每个字符串都说。（D423 用在一件撤回的事上，不再用。）
+
+| 条目 | 决定 | 理由 |
+| --- | --- | --- |
+| D424 | **`confirmation.required` 对受管的工具多一个键 `argumentOrigins`**（`turn.argumentOrigins`）：一个对象，键是指向同一事件 `arguments` 的 JSON Pointer（RFC 6901），每个非空的字符串一项，多深都算；值按这个次序取第一个成立的：`short`（去掉两头空白之后不足 4 个字符）、`internal`（内部工具的结果或运行的上下文里有）、`member`（成员的消息里有）、`page`（公开的结果里有，而且在那个结果之前模型没有写过）、`agent`（都没有）。谁的文字算谁的，与 D355 用同一份（`turn.heard`）。数、布尔、键的名字不列。没有非空的字符串时是空对象。`addressOrigin` 与靠它的一切（D356 的 10 次）一字不动。 | `internal` 先于别的：同一段文字在别处也有，不会使它不是内部数据。对地址相反（D355 里成员、网页在前），因为那里问的是"这个去处成员见过没有"，这里问的是"交出去的是什么"。短的值到处都有，说不出来历。 |
+| | **比的是整个数、整个词**（`continues`）。字符分三类：数字；用空格分词的文字的字母（拉丁、希腊、西里尔、亚美尼亚、格鲁吉亚、希伯来、阿拉伯）；其余（汉字、假名、谚文、泰文、标点、没列到的文字）。挨着的字符与值自己那一头同是数字、或同是第二类字母，这一处才不算。 | 按"包含"比，一个写着一万位数字的网页就有了所有的四位数。汉字这一类没有词的边界，按包含来比；`unicode.IsLetter('部')` 是真，照它写，`代号K7Q2是` 里的 `K7Q2` 就找不到，丢掉 `internal`。 |
+| | **空白**：值与所有的文字都把一串空白（含换行、全角空格）收成一个空格，不删掉；模型说过的那些也一样。 | 删掉的话，写着 `1 2 3 4 …` 的网页又有了所有的四位数。模型的话不收，换了一种换行的回声就成了 `page`。 |
+| | **"模型先写过"照 D355**：在公开的结果之前，模型的话或调用的参数（原文，与解码后的字符串）里有它，就不是 `page`；这里按包含来比，在更长的词里也算。 | 拿不准就算模型写的。 |
+| | **内部结果既按原样找，也把 JSON 的转义读出来找**（`unescaped`，至多两层），`\n`、`\t` 之类当空白。不要求整段是 JSON。 | 内部工具大多回 JSON，有的把汉字全写成 `\u5f20`。D40 会把长的结果从中间截断，截断的 JSON 解不开（`leafStrings` 就什么都找不到），前面带一句话的也是；所以读的是转义，不是文档。原样的那份留着：文字里真的有反斜杠时只有它对。公开的结果不这样读：读不出来的是 `agent`，更要小心。 |
+| | **有上限，碰到就整个不给**：512 个字符串；指针合计 64 KiB（一个很长的键会在它下面每个字符串的指针里重复一遍）；一条消息里的调用合起来约 32 MiB 的比对（读过的字节，加上仔细看过的每一处）。从不只给一部分。查找一遍过完一段文字，不管要找多少个字符串（按开头三个字节分组）。 | 没有给的，卡片按"看不出来历，请当心"写。比了一半就说 `agent` 或 `page`，是猜的。网页能让上限碰到（反复写同一个字），得到的只是更醒目的卡片。 |
+| | **只在事件上**，`RUN_FINISHED` 的中断里没有。 | `addressOrigin` 与 `internalDataRead` 就是这样。 |
+
+**它说的是什么：** 这段文字在哪里有，不是它可不可以给出去。成员在对话里写的秘密是 `member`。它是给看卡片的人的，不拦任何东西。
+
+**知道的限度：** (1) 换了写法就认不出：内部是 `8841`、填的是 `8,841`；大小写、全角半角、译名、删掉空格的电话号码（内部是 `138 1234 5678`）——都是 `agent`。(2) 几段拼起来的值是 `agent`，哪怕其中一段是内部的。读过内部数据的运行里，卡片把 `agent` 写得醒目。(3) 网页可以把所有的四位数列出来，或把所有的数倒过来写，那时模型挑的数就"在网页上"：读过内部数据的运行里，卡片对 `page` 也要醒目。(4) 整个词的两头只看字母与数字：`138-1234-5678` 里有 `1234`，`PO1234kg` 里也有。(5) 汉字按包含：成员写了"上海海关学院"，"上海海关"是 `member`。(6) 一个 http(s) 地址在这里照字符串比，比 `addressOrigin` 松（成员写过更长的地址，它的开头是 `member`）：管去处的仍是 `addressOrigin`。(7) 被截断的结果末尾可能是半个数，照样比；图片里的字、已经被 `onStale: refresh` 换掉的上下文，比不到。(8) 公开的结果里写成 JSON 转义的值（表单工具的答复把 `[` 写成 `\u005b`）不读出来：网页预先填好的、带方括号或换行的值可能是 `agent`。(9) 数与布尔没有来历：展示的一方遇到不是字符串的值要自己当心。
+
+**花多少时间**（开发机）：512 个字符串对 8 MiB 的线程 0.07 秒，对上限那么长的线程 0.17 秒；找到的最坏的形状（同一个数字反复写，几十个只由它组成的字符串）0.3 秒。一步其余的部分在 8 MiB 的线程上是 1 秒左右，有没有这个键量不出差别。TestWhatTheBoundOfTheOriginsAllowsIsQuick 守着 1 秒，在没有竞态检测的那一步里跑（`make test-timing`）。
+
+**升级须知：** 没有迁移，没有新的设置，退回上一版直接换程序。先升 HOST，再升认识这个键的 Workspace。
+
+**先跑红的测试：** `internal/harness/origins_test.go` 里除 TestALongThreadIsLookedThroughOrNotSpokenOf 与 TestWhatTheBoundOfTheOriginsAllowsIsQuick（上限写在实现之后）的全部。集成：TestWhoWroteTheArgumentsIsSaidOnPostgres（写在实现之后，拿掉这个键是红的）。**不许改动而仍绿的：** D347–D357 的全部测试。
+
+**移除行（跑过：拿掉控制，指定的测试变红，再恢复并逐字节比对）：**
+
+| 拿掉 | 变红 |
+| --- | --- |
+| `internal` 最先判；`short`；按字符数而不是字节数；先去掉两头的空白 | TestWhoWroteEachStringIsSaid |
+| 整个词（改成包含）；只看前头；只看后头 | TestWhoWroteEachStringIsSaid |
+| 数字与字母分两类；汉字、假名、谚文、泰文不算第二类（改用 `unicode.IsLetter`）；希腊、西里尔、带重音的算（改成只认 ASCII） | TestWhoWroteEachStringIsSaid |
+| 空白收成一个（文字不收；值不收；改成删掉） | TestWhoWroteEachStringIsSaid |
+| 模型说过的话也收空白；模型先写过的不是 `page`；只看那个结果之前的；在更长的词里也算写过 | TestAStringTheModelWroteFirstIsNotThePages |
+| 内部结果按原样找；读转义；读两层；截断的也读（改成 `leafStrings`）；两半合成一个字；`\n` 当空白 | TestWhoWroteEachStringIsSaid |
+| 512（放开；改成 511）；指针的总长 | TestMoreStringsThanTheLimitHaveNoOrigins |
+| 空的不列；`~` 与 `/` 的转义，和它们的次序；没有字符串时给空对象 | TestEveryStringOfTheArgumentsIsPointedAt |
+| 进到下面的对象与列表里 | TestEveryStringOfTheArgumentsIsPointedAt、TestWhoWroteEachStringIsSaid |
+| 比对的上限；碰到就整个不给；一条消息合用一份；只有短的就不读线程；一遍找完所有的字符串 | TestALongThreadIsLookedThroughOrNotSpokenOf |
+| 仔细看过的每一处也算 | TestALongThreadIsLookedThroughOrNotSpokenOf、TestWhatTheBoundOfTheOriginsAllowsIsQuick（3.6 秒） |
+| 碰到上限之后不再读转义 | TestWhatTheBoundOfTheOriginsAllowsIsQuick（3.8 秒） |
+| 只对受管的工具；中断里没有 | TestOnlyAGuardedToolHasOrigins |
+| 事件上有这个键（经存储读回，换 worker 之后也一样） | TestWhoWroteTheArgumentsIsSaidOnPostgres |

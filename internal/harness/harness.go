@@ -2963,7 +2963,8 @@ func (t *turn) classify(step int, msg agui.Message) ([]run.ToolCall, []agui.Even
 	var events []agui.Event
 	var interrupts []map[string]any
 	now := h.Now()
-	internalBefore := false // D351: a call of this message that comes before is an internal one and was not refused
+	internalBefore := false  // D351: a call of this message that comes before is an internal one and was not refused
+	toCompare := maxCompared // D424: what saying who wrote the arguments of this message's calls may cost
 	for i, call := range msg.ToolCalls {
 		args := call.Function.Arguments
 		if strings.TrimSpace(args) == "" {
@@ -3041,6 +3042,9 @@ func (t *turn) classify(step int, msg agui.Message) ([]run.ToolCall, []agui.Even
 				required["internalDataRead"] = read
 				if origin != "" {
 					required["addressOrigin"] = origin
+				}
+				if origins := t.argumentOrigins(canon, &toCompare); origins != nil {
+					required["argumentOrigins"] = origins // D424
 				}
 			}
 			events = append(events, agui.Custom(agui.CustomConfirmationRequired, required))

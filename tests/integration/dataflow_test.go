@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -435,6 +436,38 @@ func TestTheRuleHoldsOverTheClaimsOfARunOnPostgres(t *testing.T) {
 	if got := e.mark(id); got != "clean" { // what it started with; the calls say the rest
 		t.Errorf("%s", got)
 	}
+}
+
+// D424: whose a message is comes from the stored rows, the event is read back as it was made, and a worker that takes the run again says the same.
+func TestWhoWroteTheArgumentsIsSaidOnPostgres(t *testing.T) {
+	e := browsing(newEnv(t))
+	e.publish("browse", browsingAgent())
+	const args = `{"url":"https://x.example/form","fields":[{"a/b":"ACME Trading"},{"a/b":"sandbox__run answered"},{"a/b":["web__web_search answered","made up"]},{"a/b":"abc"},{"a/b":""}]}`
+	want := map[string]any{"/url": "agent", "/fields/0/a~1b": "member", "/fields/1/a~1b": "internal", "/fields/2/a~1b/0": "page", "/fields/2/a~1b/1": "agent", "/fields/3/a~1b": "short"}
+	step := 0
+	e.model.Script = func([]fakemodel.Message, []string) fakemodel.Turn {
+		switch step++; step {
+		case 1:
+			return fakemodel.Turn{ToolCalls: []fakemodel.Call{{Name: webSearch, Args: `{}`}, {Name: sandbox, Args: `{}`}}}
+		case 2, 3:
+			return fakemodel.Turn{ToolCalls: []fakemodel.Call{{Name: bNavigate, Args: args}}}
+		}
+		return fakemodel.Turn{Text: "done"}
+	}
+	id := e.start("browse", "carol", "thr-origins", "write to ACME Trading, not to sandbox__run answered", nil)
+	e.drive()
+	e.decideAll(id, "carol", "confirm")
+	e.drive()
+	req := e.wrote(id, "carol", agui.CustomConfirmationRequired)
+	if len(req) != 2 {
+		t.Fatalf("%d confirmations", len(req))
+	}
+	for i, r := range req {
+		if got, _ := r["argumentOrigins"].(map[string]any); !maps.Equal(got, want) || r["addressOrigin"] != "agent" || r["internalDataRead"] != true {
+			t.Errorf("claim %d: %v", i+1, r)
+		}
+	}
+	e.must(200, "POST", "/v1/runs/"+id+"/cancel", "carol", nil)
 }
 
 // D350: a worker that died with the internal call in flight, and a row an older worker left CONFIRMED behind it.
