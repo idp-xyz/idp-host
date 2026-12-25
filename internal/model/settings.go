@@ -35,7 +35,7 @@ type StructuredPolicy struct {
 
 // Transform is the provider view's transformation.
 func (p StructuredPolicy) Transform() structout.Transform {
-	return structout.Transform{Drop: p.Drop, InlineRefs: p.InlineRefs, MaxBytes: p.Limits.MaxBytes}
+	return structout.Transform{Drop: p.Drop, InlineRefs: p.InlineRefs, Typed: p.Strict, MaxBytes: p.Limits.MaxBytes}
 }
 
 // Constrains says whether the provider is asked to constrain its output (the schema is sent apart from the prompt).

@@ -3016,7 +3016,7 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 2. 终态运行的刷新令牌没有吊销（C7）：本批只清掉库里的密封列，不通知网关吊销。
 3. **待决定人回答：** 其他工具（不是成员文字、不交付文件的工具）的参数与结果要不要同样遮蔽，目前原样写入。
 4. 升级前已写入的被拒文字仍留在 `run_events` 里，本批不回溯清理。
-5. RUNBOOK：CHECK（`runs_terminal_purged`）在之后的迁移里加，等不再有旧二进制运行。
+5. RUNBOOK：CHECK（`runs_terminal_purged`）在之后的迁移里加，等不再有旧二进制运行。（**已做：** 迁移 0025，D429。）
 6. 去格式字符会损伤交付文字里合法的 ZWJ/ZWNJ（设计如此，§9.4 第 1 项）。
 
 ## 成员文本与凭据，评审之后（D253–D260；修订 D236、D238、D239、D240、D241、D244、D247、D249；设计 §9.4 第 1 项修订如下）
@@ -3032,7 +3032,7 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 - **D257 `document_export` 与沙箱对齐。** HOST 把沙箱 `ExportName` 的规则原样搬来（`exportName`：去不显示字符与 U+FFFD、换扩展名为 `.pdf`、去首尾空白与点、120 字节截断），检查并传出的是这一结果（也是 NFKC 之后再算一遍的不动点）；沙箱的 `document_export` 仅当 `ExportName(name) == name` 才接受。`sandbox_export_file` 也一样：沙箱仅当 `SafeName(name) == name`（`files.NameUnchanged`）才接受：丢字符、目录部分、首尾空白、前导点、200 字节截断都算"改变"，一律拒绝。于是被检查的名字与被交付的名字逐字节相同。沙箱的拒绝信息不带名字（`ExportName` 的结果可能正是那个词）。HOST 与沙箱的 `exportName` 是两份拷贝，规则必须相同；两边各有测试（HOST 的不动点测试，沙箱的拒绝测试）。
 - **D258 小改动。** (a) 名字命中脱敏则拒绝，不是脱敏成另一个名字（R8）：在 `foldValue` 改写之前就看原名。(b) 流式检查对三份文本逐块跑所有模式，现在与原文相同的那份不再扫（纯文本只扫一份；出现不显示字符之后才扫去除后的，NFKC 与去除后的不同时才扫 NFKC 的）。(c) `canonicalOf` 编码出错时拒绝该调用，不再带着占位符执行。(d) 去掉 `foldName` 里永远走不到的 `else if`。
 - **D259 清扫用数据库的时钟，并锁子运行。** `sweepOne` 与选取用 `Store.clock`（库的 `now()`；测试设了 `Store.Now` 时用它），不再拿库里的 `lease_until` 与本进程的时钟比；`endResting` 读子运行时本来就是 `FOR UPDATE`（评审说没有，核对过：有），并有测试：另一个事务持有子运行的行时，结束父运行要等。
-- **D260 后续的 CHECK 迁移要先再清一遍。** 旧二进制的 `Finish` 终态时只清 5 个密封列，其余 6 个仍可能被写进去。所以那条迁移在 `ADD CONSTRAINT ... NOT VALID` 之前（或同一事务里）要把终态运行的 11 列再清一遍，然后 `VALIDATE`。**RUNBOOK 文字（BOM 里写）：** "升级到带 0021 的版本后，旧版本的实例若还在跑，会让已结束的运行再带上凭据列。加 `runs_terminal_purged` 的迁移要等没有旧实例，并先 `UPDATE runs SET <11 列> = NULL WHERE status IN ('COMPLETED','FAILED','CANCELED')`，再加约束。"
+- **D260 后续的 CHECK 迁移要先再清一遍。**（**已做：** 迁移 0025，D429；没有用 `NOT VALID`，清理与约束在同一个事务里。）旧二进制的 `Finish` 终态时只清 5 个密封列，其余 6 个仍可能被写进去。所以那条迁移在 `ADD CONSTRAINT ... NOT VALID` 之前（或同一事务里）要把终态运行的 11 列再清一遍，然后 `VALIDATE`。**RUNBOOK 文字（BOM 里写）：** "升级到带 0021 的版本后，旧版本的实例若还在跑，会让已结束的运行再带上凭据列。加 `runs_terminal_purged` 的迁移要等没有旧实例，并先 `UPDATE runs SET <11 列> = NULL WHERE status IN ('COMPLETED','FAILED','CANCELED')`，再加约束。"
 
 **测试修正（原来什么也证明不了的）：** 全角字母的那一例原来用要确认的 release，网关根本不会被调到，不设模式也通过（R7）；现在用不要确认的 release，并有 `TestTheFullWidthCaseOfTheLookalikesTestReachesTheGateway` 证明没有模式时调用确实到网关。"JSON 转义拆开的词"那一例原来没有转义，现在是真的 `B`；摘要那一行原来以 `&& false` 结尾，现在真比对占位符的摘要。
 
@@ -3775,3 +3775,59 @@ C：worker 的 `TestTheSweepRunsWhileEveryWorkerIsBusy`、`TestAProcessHasOneSwe
 | 碰到上限之后不再读转义 | TestWhatTheBoundOfTheOriginsAllowsIsQuick（3.8 秒） |
 | 只对受管的工具；中断里没有 | TestOnlyAGuardedToolHasOrigins |
 | 事件上有这个键（经存储读回，换 worker 之后也一样） | TestWhoWroteTheArgumentsIsSaidOnPostgres |
+
+## 浏览器第 2 层之后留下的几件（第 35 批；D425–D430；设计在平台仓库 `docs/adr/leftovers-3-design.md` v1 第 1、2、3、3a 节；契约不变，迁移 0025）
+
+起因：(1) 2026-12-25 用真实接口量到，OpenAI 的严格模式拒绝界面智能体的输出格式，而 HOST 的日志里只有 `HTTP 400`，看不出原因。(2) 远端智能体的错误原文进上下文时没有"不可信"标记。(3) 库里缺了一个较早的迁移，`Migrate` 一声不响。(4) D260 推迟的约束可以加了。四件互不相干。
+
+| 条目 | 决定 | 理由 |
+| --- | --- | --- |
+| D425 | **供应商视图多一个开关 `Transform.Typed`，由 `structuredOutput.strict` 打开**：有 `const` 或 `enum`、而没有 `type`、`$ref`、`anyOf` 的子 schema，末尾补上由那些值得出的 `type`。字符串、布尔、null、整数、小数；几种类型按出现的次序写成数组；整数与小数混着写 `number`；两样都有时看 `const`；值里有对象或数组的不补。开关不开，视图与以前逐字节相同。HOST 仍按完整的 schema 校验。 | OpenAI 严格模式要求每个子 schema 都有类型，缺了整个请求答 400；只补上类型、别的一字不改，答 200（`internal/structout/testdata/` 里是那两份，7,687 与 7,943 字节）。值已经定死了，补上类型不改变意思。值里有对象的，严格模式本来就不收，补了只是换一个 400。 |
+| | **补在 `drop` 之前。** | 运营者让去掉 `const` 或 `enum` 时，剩下的空子 schema 仍然有类型。 |
+| | **`limits` 与 `Bytes` 量的是补过的那一份**，编译与批准时的检查也是。 | 那才是发出去的。 |
+| | **模型替身在 `strict: true` 时照样拒绝**，两个接口都查，400 的形状照量到的那次；计入 `Strict400s`，日志一行 `strict-400 invalid_json_schema`。严格模式的别的规则不查。 | 真实接口拒绝的，替身以前都收。`/v1/chat/completions` 的 `param` 没有量过，写的是那里的字段名 `response_format`。 |
+| D426 | **HTTP 答的不是 200 时，错误正文里的短名字记进那一次失败的日志行**：`provider_code`、`provider_param`、`provider_type`，取自 `error.code`、`error.param`、`error.type`（没有 `type` 时取 Gemini 的 `error.status`）。每一项只在它是字符串、只含 `[A-Za-z0-9_.\[\]-]`、不超过 80 个字符时才取，否则是空。`message` 从不取。只进日志：不进事件、`failure_message`、步骤行。 | 只有状态码查不出原因（起因就是这样）。这三项是接口文档里的名字，不是话；原话可能带着成员的内容，日志又没法擦（H6）。整项不合就不要，不截一段。 |
+| | **取到了名字就有 `model call failed` 这一行**，不再只在 `Detail` 非空时才有；四处（三张安全网与一般的失败）用同一个 `logFailed`。名字与 `Detail` 都没有的失败仍然没有。 | `Detail` 只有流里的错误才有，HTTP 的 400 以前根本没有这一行。结果是 429、5xx 每试一次也有一行。 |
+| | **事实提取失败的那一行 `facts not learned` 也带这三项**，只在失败来自模型调用时。 | 另外只有这一处带着状态码记模型调用的失败；问题改写没有日志行。 |
+| D427 | **远端智能体的错误原文按不可信内容交给模型**：以一段文字委派（缺省）时，工具消息的 `Signal` 写 `remote`，`upstreamError` 认得它，于是与网关的错误（D168、D172）同一条路：`error: <untrusted source="tool_error">…</untrusted>`，护栏看它，`block` 模式扣下它。**不计数**：`loopOutcome` 不认识这一类，与以前没有 `Signal` 时一样。 | 错误里有对方的话（JSON-RPC 的 `message`、任务的状态文字）。成功的结果与结构化委派（D422）早就包着，只有这一条路漏了。计不计数是另一件事，不顺手改。 |
+| | **编号按 `remoteText` 去掉**（D72）；**`sanitize` 的 200 字节切在字符边界上**。 | 对方写的 `[2]` 不是这个线程的 2 号。切在汉字中间会留下坏的字节。 |
+| | **包好的文字也写进视图里消息的 `error` 字段。** | 查视图时发现的：Gemini 的 `functionResponse` 与 harness-worker 把 `error` 单独发一份，原文就在包裹外面又出现一次，`block` 模式也扣不住。网关的错误（D168）在这两种接口上本来就有这个漏洞，一起补上。存储的消息不变。 |
+| D428 | **`Migrate` 先比对再动手**：库里已有的版本与程序带的文件相比，比库里最大的版本小、却没有跑过的，报错并写出文件名，一个也不跑（`missingMigrations`；拿到锁、建好 `schema_migrations` 之后）。不自动补跑。库里有而程序没有的，照旧不管。单元测试守着文件编号从 1 起不缺不重。 | 以前只跑比最大版本号更大的文件，缺了的那个永远不会跑，服务照常启动，到用到那张表时才出错（0023 与 0024 差一点就这样）。补跑一个早于现有结构的文件会做出什么，程序不知道，要人看。 |
+| D429 | **迁移 0025：结束了的运行不带凭据，由数据库保证**（D260 推迟的）。先照 0021 的写法逐租户再清一遍 11 个封存列（`set_config`，语句里带 `tenant_id`，只碰还存着东西的行），再加约束 `runs_terminal_purged`，内容与集成测试一直用的那一条相同；一个文件，一个事务。测试不再自己加这条约束。 | 带 0021 的版本 2026-12-16 已发布，之后又发过几版；集成测试从那时起就挂着这条约束跑。清理与约束分两次提交没有好处：中间写进来的照样让约束加不上，在一个事务里失败就整个退回。 |
+| D430 | **`Harness` 的缺省值只补一次**（`sync.Once`）。 | 一个 worker 的几个运行共用一个 `Harness`，每个运行开始时都会补缺省值，没有锁：头两个运行同时开始就是数据竞争（2026-12-25 在一台很忙的机器上，`-race` 的集成测试 TestCreationsOfEveryKindAtOnceDoNotDeadlock 碰上了；从一开始就在）。写的是同样的值，没有见过后果。 |
+
+**本地子智能体的失败查过，不改。** 那条路的文字是 `sub-agent X failed: 代码: failure_message`，`failure_message` 都是 HOST 自己写的句子。外来的只有两处，至多 200 字节，都来自运营者自己配置的设施：`tools/list failed:` 后面可能有网关答的 `Content-Type`；凭据续期失败时可能有授权服务器的 OAuth `error` 代码。没有对方智能体、工具、成员或模型供应商的话，不是同一个漏洞。
+
+**知道的限度：** (1) **升级前存下的远端错误没有标记**，后来的运行读到时仍不包裹，不回溯：旧消息里只有文字，分不出是不是远端的。(2) D426 只管 HTTP 非 200。流里报的错误（`Detail`）照旧只记长度；正文超过 64 KiB、不是 JSON、或把名字放在最外层的（vLLM 的旧形状）取不到。(3) 供应商把成员的一个词单独写进 `code` 或 `param`、又恰好合乎那个样子，会进日志；没见过这样的接口。(4) D425 只补类型。严格模式的别的规则（全部必填、`additionalProperties: false`、不收的关键字）仍由写 schema 的人与 `drop` 负责，编译时不检查；不认识这些规则的，运行时看 D426 的那一行。(5) 发出去的 JSON 把 `<`、`>`、`&` 写成转义，含有它们的 schema 实际比 `Bytes` 略长；以前就是这样。(6) 0025 的约束要扫一遍 `runs`，扫的时候这张表是锁着的。
+
+**升级须知：** 迁移 0025。**0021 之前的程序（2026-12-16 以前的版本）还在跑时不能执行它：** 那样的程序结束运行时只清 5 列，会被约束拦下，运行结束不了（执行之后它也启动不了，启动时比对版本）。从那么旧的版本来，先升到中间的一版，等旧实例都停了再升到这一版。没有新的设置。`migrate` 报 `migrations missing from the database although later ones ran: …` 时什么都没有动过：先查清那个文件为什么没跑（多半是后发的版本先上了），由人对着现有的结构补上它的内容，并在 `schema_migrations` 里补一行，再执行 `migrate`；或者恢复备份。用 `strict: true` 的部署不用改配置。旧程序不能在版本 25 的库上启动；退回上一版（迁移 0024）不用恢复备份：以属主执行 `ALTER TABLE runs DROP CONSTRAINT runs_terminal_purged; DELETE FROM schema_migrations WHERE version = 25;`（2026-12-25 用两版程序在同一个库上试过：之后旧程序打得开，再升级时 0025 照常重跑）。
+
+**先跑红的测试：** `internal/structout/typed_test.go`、`internal/model` 的 TestAStrictProviderIsSentATypeForEveryLiteral 与 TestTheNamesOfARefusalAreKeptAndItsWordsAreNot、两个适配器的 TestTheSchemaOfASurfaceIsTakenInStrictMode、替身的 TestStrictRefusesASubschemaWithoutAType、`internal/harness/provider_names_test.go`、`internal/harness/remote_error_test.go`（除 TestTheFailuresOfARemoteAgentAreNotCounted：它守的是不变的东西，本来就绿）、`missingMigrations` 的单元测试、集成的 TestMigration25KeepsTheSealedColumnsOffAnEndedRun。TestTheEmbeddedMigrationsAreNumberedWithoutAGap 本来就绿。TestMigrateRefusesADatabaseThatLacksAnEarlierMigration 写在实现之前，第一次跑在实现之后（拿掉比对是红的）。
+
+**移除行（跑过：拿掉控制，指定的测试变红，再恢复并逐字节比对）：**
+
+| 拿掉 | 变红 |
+| --- | --- |
+| 补类型；补在 `drop` 之前 | TestTheStrictViewIsTheOneOpenAITook |
+| 已有 `type`、`$ref`、`anyOf` 的不补（三条各一次）；混着小数写 `number`；有对象或数组的不补；`const` 先于 `enum` | TestATypeIsTheOneOfTheValues |
+| `strict` 打开开关；不是 `strict` 就不开 | TestAStrictProviderIsSentATypeForEveryLiteral |
+| 同上，在发出去的请求里（两个适配器） | TestTheSchemaOfASurfaceIsTakenInStrictMode |
+| 替身的拒绝（两个接口各一次）；只在 `strict: true` 时 | TestStrictRefusesASubschemaWithoutAType |
+| 名字里没有空格 | TestTheNamesOfARefusalAreKeptAndItsWordsAreNot、TestTheNamesOfARefusalAreInTheLogAndNowhereElse |
+| 至多 80 个字符；Gemini 的 `status` | TestTheNamesOfARefusalAreKeptAndItsWordsAreNot |
+| 有名字就有这一行；什么都没有就没有这一行；一般失败的那一行 | TestTheNamesOfARefusalAreInTheLogAndNowhereElse |
+| 三张安全网各自的那一行 | TestTheNamesAreOnTheLineOfEveryRefusalThatIsAskedAgain |
+| 事实提取那一行的三项 | TestTheNamesOfARefusedExtractionAreInItsLine |
+| `Signal`；`upstreamError` 认得它；`error` 字段也包好 | TestTheErrorOfARemoteAgentIsReadAsUntrusted（后两条还有 TestTheInputGuardSeesTheErrorOfARemoteAgent） |
+| 不计数（把类名改成会计数的 `http`） | TestTheFailuresOfARemoteAgentAreNotCounted |
+| 编号去掉 | TestTheNumbersInTheErrorOfARemoteAgentAreNotTheThreads |
+| 切在字符边界 | TestAnErrorIsCutBetweenCharacters |
+| 缺省值只补一次 | TestTheDefaultsAreSetOnceForRunsThatStartTogether（带竞态检测） |
+| 远端的错误先截断（去掉那一行里的 `sanitize`） | TestTheErrorOfARemoteAgentIsCut |
+| 找出缺的；只算比最大版本小的 | TestMissingMigrationsAreTheOnesALaterOneRanWithout |
+| `Migrate` 先比对 | TestMigrateRefusesADatabaseThatLacksAnEarlierMigration |
+| 拿走 0024 这个文件 | TestTheEmbeddedMigrationsAreNumberedWithoutAGap |
+| 0025 的清理（迁移失败）；绑定租户；只清结束了的；只碰存着东西的；每一列都查（去掉 `file_tickets`） | TestMigration25KeepsTheSealedColumnsOffAnEndedRun |
+| 0025 的约束 | TestMigration25KeepsTheSealedColumnsOffAnEndedRun、TestTheDatabaseRefusesATerminalRunWithASealedColumn |
+
+0025 的语句里的 `tenant_id = t` 没有单独变红的测试：清过的行不再合乎"还存着东西"，以超级用户执行时去掉它也只是每一轮多看一遍别的租户的行，不会重写。

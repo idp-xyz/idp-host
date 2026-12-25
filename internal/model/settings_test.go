@@ -1,6 +1,68 @@
 package model
 
-import "testing"
+import (
+	"encoding/json"
+	"testing"
+
+	"idp-host/internal/agent"
+	"idp-host/internal/structout"
+)
+
+// D425: strict is what turns the types of the view on, and the check of a release measures the view the provider is sent. The schema is the one the vendored idp-eii gives a surface.
+func TestAStrictProviderIsSentATypeForEveryLiteral(t *testing.T) {
+	def := agent.Definition{Model: agent.ModelProfile{Provider: "p", Model: "m"}, Output: &agent.Output{Format: "json", Delivery: agent.DeliverActivity,
+		Surface: &agent.Surface{Catalog: "https://idp.xyz/eii/catalogs/profit-lab/v2", Spec: "profit-lab", Currency: "CNY",
+			Sources: map[string]agent.SurfaceSource{"shipment_profit": {Tool: "fin__shipment_profit"}}, Session: map[string]any{"legalEntity": "SH01"}}}}
+	schema, err := def.Output.AnswerSchema()
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := map[bool]int{}
+	for _, strict := range []bool{false, true} {
+		pol := StructuredPolicy{Mode: StructuredJSONSchema, Strict: strict}
+		view, st, err := structout.View(schema, pol.Transform())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var tree any
+		_ = json.Unmarshal(view, &tree)
+		if n := untypedLiterals(tree); (n == 0) != strict {
+			t.Errorf("strict %v: %d subschemas have a const or an enum and no type", strict, n)
+		}
+		size[strict] = len(view)
+		views, err := CheckOutput(map[string]ProviderSettings{"p": {Structured: pol}}, def)
+		if err != nil || len(views) != 1 || views[0].Bytes != len(view) || st.Bytes != len(view) {
+			t.Errorf("strict %v: %v %+v, %d bytes are sent", strict, err, views, len(view))
+		}
+	}
+	// a limit between the two is passed by the view with the types only
+	for strict, refused := range map[bool]bool{false: false, true: true} {
+		pol := StructuredPolicy{Mode: StructuredJSONSchema, Strict: strict, Limits: structout.ViewLimits{MaxBytes: size[true] - 1}}
+		if _, err := CheckOutput(map[string]ProviderSettings{"p": {Structured: pol}}, def); (err != nil) != refused {
+			t.Errorf("strict %v: a limit of %d bytes: %v", strict, size[true]-1, err)
+		}
+	}
+}
+
+// untypedLiterals counts the objects with a const or an enum and nothing that says a type (no value of this schema's is an object).
+func untypedLiterals(v any) (n int) {
+	switch x := v.(type) {
+	case []any:
+		for _, e := range x {
+			n += untypedLiterals(e)
+		}
+	case map[string]any:
+		_, c := x["const"]
+		_, e := x["enum"].([]any)
+		if (c || e) && x["type"] == nil && x["$ref"] == nil && x["anyOf"] == nil {
+			n++
+		}
+		for _, e := range x {
+			n += untypedLiterals(e)
+		}
+	}
+	return n
+}
 
 // Review 1 nit: the reserved keys are matched without regard to case, and the parameters a server owns are reserved too
 func TestReservedKeysAreCaseInsensitiveAndComplete(t *testing.T) {

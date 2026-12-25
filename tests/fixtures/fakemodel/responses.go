@@ -53,6 +53,7 @@ type respRequest struct {
 	Text            *struct {
 		Format *struct {
 			Type string `json:"type"`
+			answerSchema
 		} `json:"format"`
 	} `json:"text"`
 	Stream  bool     `json:"stream"`
@@ -280,6 +281,12 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(LogOut, "strict-400 %s\n", code)
 		respError(w, 400, code, message)
 		return
+	}
+	if req.Text != nil && req.Text.Format != nil {
+		if why := req.Text.Format.refusal(); why != "" {
+			s.refuseSchema(w, "text.format.schema", why)
+			return
+		}
 	}
 	chat, msgs := req.chatShape()
 	if len(msgs) == 0 {

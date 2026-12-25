@@ -1191,6 +1191,9 @@ type oaiRequest struct {
 	StreamOptions *struct {
 		IncludeUsage bool `json:"include_usage"`
 	} `json:"stream_options"`
+	ResponseFormat struct {
+		JSONSchema answerSchema `json:"json_schema"`
+	} `json:"response_format"`
 }
 
 func (s *Server) openai(w http.ResponseWriter, r *http.Request) {
@@ -1253,6 +1256,10 @@ func (s *Server) openai(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, code, map[string]any{"error": map[string]any{"message": "scripted status", "type": "invalid_request_error"}})
 			return
 		}
+	}
+	if why := req.ResponseFormat.JSONSchema.refusal(); why != "" {
+		s.refuseSchema(w, "response_format", why)
+		return
 	}
 	visionReply, visionStatus, visionBody := s.vision(&req)
 	if visionStatus != 0 {

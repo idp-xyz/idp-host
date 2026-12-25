@@ -86,16 +86,6 @@ func scratchDB(t *testing.T) (ownerURL, serviceURL string) {
 	if merr != nil {
 		t.Fatal(merr)
 	}
-	// D250: the constraint of a later migration is on in every scratch database, so that every test of this release proves that the code clears the sealed
-	// columns of a run that ends
-	if oc, err := pgx.Connect(ctx, ownerURL); err != nil {
-		t.Fatal(err)
-	} else {
-		if _, err := oc.Exec(ctx, terminalCheck); err != nil {
-			t.Fatal(err)
-		}
-		oc.Close(ctx)
-	}
 	// the login roles are the cluster's, not the database's: one of its own per scratch database, so that test processes can run side by side
 	svc := roleOf(ownerURL, "svc")
 	if err := postgres.EnsureLogin(ctx, ownerURL, svc, "it-service-password"); err != nil {

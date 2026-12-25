@@ -66,7 +66,7 @@ const StateReasoning = "reasoning_content"
 // HostMeta is the HOST's own note on a tool message.
 type HostMeta struct {
 	Run    string `json:"run,omitempty"`    // the run that wrote the message
-	Signal string `json:"signal,omitempty"` // class[:code] of a failure; empty for a call that did not fail in a way the loop guard counts
+	Signal string `json:"signal,omitempty"` // class[:code] of a failure, which says whose words the error holds and whether the loop guard counts it; empty for a call that did not fail so
 	Advice string `json:"advice,omitempty"` // read by the model after the (untrusted) result, never inside it
 	// AdviceKind is AdviceProgress for the progress check's advice (D211): it is read only in the run that wrote it. The advice of a failure
 	// (D157) has none and stays in every later run's view.

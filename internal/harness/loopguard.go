@@ -30,6 +30,9 @@ const (
 	loopToolCap    = 8  // failures of any key that withdraw a tool that is not open-world
 	loopTypeCap    = 12 // failures of one (class, code), whatever the arguments, that withdraw an open-world tool
 
+	// signalRemote is the signal of a remote (A2A) agent's failure: it says whose words the error holds (upstreamError, D427), and does not count.
+	signalRemote = "remote"
+
 	// formatMemberText marks a property of a tool's input whose value is text the member will read (design 6.3).
 	formatMemberText = "idp-member-text"
 
@@ -253,7 +256,7 @@ func loopOutcome(tool string, openWorld bool, args, content, errText, signal str
 			code = shortHash(normalise(content, args))
 		}
 	case "host":
-	default: // "ignored", and a message the HOST did not annotate
+	default: // "ignored", a remote agent's, and a message the HOST did not annotate
 		return loopIgnored, loopFail{}
 	}
 	key := tool + "\x00" + class + "\x00" + code
@@ -617,13 +620,13 @@ func (t *turn) mayOffer(name string) bool {
 	return t.rc.Run.Input.Delivery || !t.delivers(name)
 }
 
-// upstreamError reports whether the words of a stored error came from the gateway or the tool's service (D168): the signal says where.
+// upstreamError reports whether the words of a stored error came from the gateway, the tool's service (D168) or a remote agent (D427): the signal says where.
 func upstreamError(h *agui.HostMeta) bool {
 	if h == nil {
 		return false
 	}
 	class, _, _ := strings.Cut(h.Signal, ":")
-	return class == "rpc" || class == "http" || class == "transient"
+	return class == "rpc" || class == "http" || class == "transient" || class == signalRemote
 }
 
 // allWithdrawn reports whether every tool the run is offered has been withdrawn.

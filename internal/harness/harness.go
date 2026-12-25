@@ -161,6 +161,7 @@ type Harness struct {
 	// CheckBudget is how long the HOST may take, from the staged delivery it receives to the commit it sends, to check the file (default 60 s, D268).
 	CheckBudget time.Duration
 	checkOnce   sync.Once
+	defaultOnce sync.Once
 	dropWarned  sync.Map // gateway + tool already warned of as withheld (D288): a warning once per process, not one per turn
 	checkSem    chan struct{}
 	Store       Store
@@ -250,7 +251,10 @@ func (t *turn) noTools() bool {
 	return model.NoTools(t.h.ProviderSettings, &t.def)
 }
 
-func (h *Harness) defaults() {
+// defaults fills in what was not set, once: the runs of a worker share the harness and may start together (D430).
+func (h *Harness) defaults() { h.defaultOnce.Do(h.setDefaults) }
+
+func (h *Harness) setDefaults() {
 	if h.CancelPoll == 0 {
 		h.CancelPoll = time.Second
 	}
@@ -1299,7 +1303,11 @@ func sanitize(err error) string {
 	}
 	s := err.Error()
 	if len(s) > 200 {
-		s = s[:200]
+		cut := 200
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut]
 	}
 	return s
 }
@@ -1428,7 +1436,7 @@ func (t *turn) delegate(tc run.ToolCall, marked bool) error {
 			if structured {
 				return t.remoteFailed(tc, sub.Name, res, err)
 			}
-			return t.answer(tc, run.CallFailed, "", "remote agent "+sub.Name+": "+sanitize(err))
+			return t.answerNote(tc, run.CallFailed, "", "remote agent "+sub.Name+": "+t.remoteText(sanitize(err)), hostNote{signal: signalRemote}, nil)
 		}
 		answer := t.remoteText(res.Text)
 		if structured {
@@ -2329,7 +2337,11 @@ func (h *Harness) remember(x cmiclient.Exchange, subject string) {
 				}
 			}
 			if err != nil {
-				h.Log.Warn("facts not learned", "run", x.RunID, "outcomes", outcomes, "error", sanitize(err))
+				line := []any{"run", x.RunID, "outcomes", outcomes, "error", sanitize(err)}
+				if me := (*model.Error)(nil); errors.As(err, &me) {
+					line = append(line, providerNames(me)...)
+				}
+				h.Log.Warn("facts not learned", line...)
 			}
 		}
 	}()
@@ -2651,9 +2663,7 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 				// ... nor from a request that shows an image of an earlier run again (D340): the same bad picture would come back in the next run, and one
 				// member's conversation would turn vision off for the whole tenant.
 				t.imgs().probe[k] = imageProbe{items: ci.sent, code: st.ErrorCode, learn: slices.Contains(agui.ImageRefusalCodes, st.ErrorCode) && !carriesEarlier(ci.sent)} // (said refused once the retry shows that they were, D223)
-				if me.Detail != "" {
-					h.Log.Warn("model call failed", "run", t.claim.RunID, "step", step, "attempt", attempt, "provider", ref.Provider, "model", ref.Model, "code", st.ErrorCode, "detail_bytes", len(me.Detail))
-				}
+				t.logFailed(step, attempt, ref, st.ErrorCode, me)
 				evs := []agui.Event{agui.Custom(agui.CustomModelError, map[string]any{"step": step, "provider": ref.Provider, "model": ref.Model, "attempt": attempt, "code": st.ErrorCode, "outcome": "retry_images_off"})}
 				if aerr := h.Store.AppendEvents(t.ctx, t.claim, evs); aerr != nil {
 					return nil, st, aerr
@@ -2664,9 +2674,7 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 				// D332: the items are a help, never a condition: a request that had some and was answered 400 is made once more without them, at the same
 				// effort. That it had them decides; the provider's words are not read.
 				t.dropItems(ref)
-				if me.Detail != "" {
-					h.Log.Warn("model call failed", "run", t.claim.RunID, "step", step, "attempt", attempt, "provider", ref.Provider, "model", ref.Model, "code", st.ErrorCode, "detail_bytes", len(me.Detail))
-				}
+				t.logFailed(step, attempt, ref, st.ErrorCode, me)
 				if aerr := h.Store.AppendEvents(t.ctx, t.claim, []agui.Event{agui.Custom(agui.CustomModelError, map[string]any{"step": step, "provider": ref.Provider, "model": ref.Model, "attempt": attempt, "code": st.ErrorCode, "outcome": "retry_reasoning_items_off"})}); aerr != nil {
 					return nil, st, aerr
 				}
@@ -2678,9 +2686,7 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 				// the shape of the request decide; the provider's words are not read.
 				offRetried, forceOff = true, true
 				t.learnedThinks[ref.Provider+"/"+ref.Model] = true // D198: the candidate thinks, whatever the configuration says; the steps after this one do not find out by a 400
-				if me.Detail != "" {                               // the first 400 stays on record, as for any other error (D50, H6): the size of what was said, never what
-					h.Log.Warn("model call failed", "run", t.claim.RunID, "step", step, "attempt", attempt, "provider", ref.Provider, "model", ref.Model, "code", st.ErrorCode, "detail_bytes", len(me.Detail))
-				}
+				t.logFailed(step, attempt, ref, st.ErrorCode, me)  // the first 400 stays on record, as for any other error
 				if aerr := h.Store.AppendEvents(t.ctx, t.claim, []agui.Event{
 					agui.Custom(agui.CustomModelError, map[string]any{"step": step, "provider": ref.Provider, "model": ref.Model, "attempt": attempt, "code": st.ErrorCode, "outcome": "retry_thinking_off"}),
 					agui.Custom(agui.CustomReasoningRejected, map[string]any{"step": step, "provider": ref.Provider, "model": ref.Model})}); aerr != nil {
@@ -2696,11 +2702,7 @@ func (t *turn) callModel(step int) (*model.Response, run.Step, error) {
 					t.runaway.tokens = runaway.Usage.CompletionTokens
 				}
 			}
-			if me.Detail != "" {
-				// D50 as changed by H6 (design 5.4): what the provider said is provider-controlled text that can quote the member's content, and a
-				// log is a copy nobody can erase from; the log says that it said something, and how much, never what
-				h.Log.Warn("model call failed", "run", t.claim.RunID, "step", step, "attempt", attempt, "provider", ref.Provider, "model", ref.Model, "code", st.ErrorCode, "detail_bytes", len(me.Detail))
-			}
+			t.logFailed(step, attempt, ref, st.ErrorCode, me)
 			// what happens after this attempt (D45, D56): "retry" the same candidate, the "next_candidate", or "stop" the step
 			action, wait := "retry", time.Duration(0)
 			switch {
@@ -2818,6 +2820,19 @@ func (t *turn) afterRetries(later []agent.ModelRef, refused int) string {
 		}
 	}
 	return "stop"
+}
+
+// logFailed puts a failed model call on record. What the provider said can quote the member's content, and a log is a copy nobody can erase from (D50 as changed by H6, design
+// 5.4): the line says how much it said and the short names it gave the refusal (D426), never the words. A failure of which neither is known has no line.
+func (t *turn) logFailed(step, attempt int, ref agent.ModelRef, code string, me *model.Error) {
+	if me.Detail == "" && me.ProviderCode+me.ProviderParam+me.ProviderType == "" {
+		return
+	}
+	t.h.Log.Warn("model call failed", append([]any{"run", t.claim.RunID, "step", step, "attempt", attempt, "provider", ref.Provider, "model", ref.Model, "code", code, "detail_bytes", len(me.Detail)}, providerNames(me)...)...)
+}
+
+func providerNames(me *model.Error) []any {
+	return []any{"provider_code", me.ProviderCode, "provider_param", me.ProviderParam, "provider_type", me.ProviderType}
 }
 
 // ownFault decides what a non-retryable error of a candidate means for the next one (D56, the table in the ADR): true when
@@ -3347,14 +3362,14 @@ func (t *turn) guardedMessages() ([]agui.Message, error) {
 			m.Content = body
 		}
 		if m.Role == agui.RoleTool && m.Content == "" && m.Error != "" && upstreamError(m.Host) {
-			// D168: the words of an error that came from the gateway or the tool's service are theirs: untrusted, like a result
+			// D168: the words of an error that came from the gateway, the tool's service or a remote agent (D427) are theirs: untrusted, like a result
 			wrapped := guard.Wrap("tool_error", m.Error)
 			if in.ToolResults != guard.ModeOff { // like a result: the findings are reported, and block mode withholds it
 				var findings []guard.Finding
 				wrapped, findings = guard.ApplyView(in.ToolResults, "tool_error", m.Error, m.Error)
 				report("tool:"+m.ID, "tool_error", m.ToolCallID, findings, in.ToolResults == guard.ModeBlock)
 			}
-			m.Content = "error: " + wrapped
+			m.Content, m.Error = "error: "+wrapped, wrapped // both: the wires of Gemini and of a harness worker send the error apart (D427)
 		}
 		if m.Role == agui.RoleTool && m.Host != nil && m.Host.Advice != "" && (m.Host.AdviceKind == "" || m.Host.Run == t.rc.Run.ID) { // D211: the progress advice is for the run that earned it
 			// D157: the HOST's advice is read after the result and outside what is untrusted, so that no result can write it

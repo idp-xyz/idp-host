@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -27,12 +28,6 @@ import (
 
 var sealedColumns = []string{"credential", "credential_expires_at", "credential_refresh", "credential_ref", "credential_renewing_until", "credential_renew_token",
 	"cmi_credential", "cmi_credential_ref", "cmi_renewing_until", "cmi_renew_token", "file_tickets"}
-
-// terminalCheck is the constraint a later migration adds (the RUNBOOK says when: once no binary that does not clear the columns is running). It is not in
-// migration 21: this release's tests apply it to every scratch database (scratchDB), which proves that the code of this release complies.
-const terminalCheck = `ALTER TABLE runs ADD CONSTRAINT runs_terminal_purged CHECK (status NOT IN ('COMPLETED', 'FAILED', 'CANCELED') OR (
-	credential IS NULL AND credential_expires_at IS NULL AND credential_refresh IS NULL AND credential_ref IS NULL AND credential_renewing_until IS NULL AND
-	credential_renew_token IS NULL AND cmi_credential IS NULL AND cmi_credential_ref IS NULL AND cmi_renewing_until IS NULL AND cmi_renew_token IS NULL AND file_tickets IS NULL))`
 
 const clearAll = `credential = NULL, credential_expires_at = NULL, credential_refresh = NULL, credential_ref = NULL, credential_renewing_until = NULL, credential_renew_token = NULL,
 	cmi_credential = NULL, cmi_credential_ref = NULL, cmi_renewing_until = NULL, cmi_renew_token = NULL, file_tickets = NULL`
@@ -692,7 +687,10 @@ func TestMigration21BackfillsUnderForcedRowLevelSecurity(t *testing.T) { migrati
 // pass rewrites every tenant's rows. Counted by a trigger: no row of runs is updated more than once.
 func TestMigration21AsASuperuserUpdatesEachRowOnce(t *testing.T) { migration21(t, true) }
 
-func migration21(t *testing.T, superuser bool) {
+// oldDatabase is a database with the migrations before the one named, applied by a superuser or by an owner whom the policies hold, and in each of two tenants a run that waits and three that
+// have ended, all of which hold sealed columns.
+func oldDatabase(t *testing.T, superuser bool, before string) (conn *pgx.Conn, ownerURL string, tenants []string, apply func(name string)) {
+	t.Helper()
 	base := os.Getenv("IDP_TEST_PG_OWNER_URL")
 	if base == "" {
 		t.Skip("IDP_TEST_PG_OWNER_URL is not set")
@@ -702,32 +700,33 @@ func migration21(t *testing.T, superuser bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer su.Close(ctx)
-	db := fmt.Sprintf("it_mig21_%d", time.Now().UnixNano())
+	db := fmt.Sprintf("it_mig%s_%d", before, time.Now().UnixNano())
 	if _, err := su.Exec(ctx, `DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'it_mig_owner') THEN CREATE ROLE it_mig_owner LOGIN CREATEROLE NOBYPASSRLS PASSWORD 'o'; END IF; END $$`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := su.Exec(ctx, "CREATE DATABASE "+db+" OWNER it_mig_owner"); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = su.Exec(context.Background(), "DROP DATABASE IF EXISTS "+db+" WITH (FORCE)") })
+	t.Cleanup(func() {
+		defer su.Close(context.Background())
+		_, _ = su.Exec(context.Background(), "DROP DATABASE IF EXISTS "+db+" WITH (FORCE)")
+	})
 	u, _ := url.Parse(base)
 	u.Path = "/" + db
 	if !superuser {
 		u.User = url.UserPassword("it_mig_owner", "o")
 	}
-	conn, err := pgx.Connect(ctx, u.String())
-	if err != nil {
+	if conn, err = pgx.Connect(ctx, u.String()); err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close(ctx)
+	t.Cleanup(func() { conn.Close(context.Background()) })
 	files, _ := migrations.FS.ReadDir(".")
 	var names []string
 	for _, f := range files {
 		names = append(names, f.Name())
 	}
 	sort.Strings(names)
-	apply := func(name string) {
+	apply = func(name string) {
 		b, _ := migrations.FS.ReadFile(name)
 		if _, err := conn.Exec(ctx, string(b)); err != nil {
 			t.Fatalf("%s: %v", name, err)
@@ -737,13 +736,16 @@ func migration21(t *testing.T, superuser bool) {
 		t.Fatal(err)
 	}
 	for _, n := range names {
-		if n < "0021" {
+		if n < before {
 			apply(n)
+			if _, err := conn.Exec(ctx, `INSERT INTO schema_migrations (version, name) VALUES (left($1, 4)::int, $1)`, n); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
-	tenants := []string{"11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"}
+	tenants = []string{"11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"}
 	for i, tn := range tenants {
-		if _, err := conn.Exec(ctx, fmt.Sprintf(`INSERT INTO tenants (id, slug) VALUES ('%s', 'mig21-t%d')`, tn, i)); err != nil {
+		if _, err := conn.Exec(ctx, fmt.Sprintf(`INSERT INTO tenants (id, slug) VALUES ('%s', 'mig-t%d')`, tn, i)); err != nil {
 			t.Fatal(err)
 		}
 		tx, err := conn.Begin(ctx)
@@ -773,6 +775,12 @@ func migration21(t *testing.T, superuser bool) {
 			t.Fatal(err)
 		}
 	}
+	return conn, u.String(), tenants, apply
+}
+
+func migration21(t *testing.T, superuser bool) {
+	ctx := context.Background()
+	conn, _, tenants, apply := oldDatabase(t, superuser, "0021")
 	if superuser {
 		for _, q := range []string{`CREATE TABLE upd_count (id text)`,
 			`CREATE FUNCTION count_upd() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN INSERT INTO upd_count VALUES (NEW.id); RETURN NEW; END $f$`,
@@ -807,9 +815,81 @@ func migration21(t *testing.T, superuser bool) {
 		}
 		_ = tx.Rollback(ctx)
 	}
-	// and the constraint of a later migration can be added now
-	if _, err := conn.Exec(ctx, terminalCheck); err != nil {
+	// and the constraint of migration 25 can be added now, without the clearing that comes before it there
+	b, _ := migrations.FS.ReadFile("0025_terminal_purged.sql")
+	_, check, _ := strings.Cut(string(b), "ALTER TABLE")
+	if _, err := conn.Exec(ctx, "ALTER TABLE"+check); err != nil || !strings.Contains(check, "runs_terminal_purged") {
 		t.Errorf("after the backfill the CHECK applies: %v", err)
+	}
+}
+
+// D429: migration 25 clears what an old program left on runs that have ended, and from then on the database refuses a sealed column there. As an owner whom the policies hold, and as a superuser.
+func TestMigration25KeepsTheSealedColumnsOffAnEndedRun(t *testing.T) {
+	for _, superuser := range []bool{false, true} {
+		t.Run(fmt.Sprintf("superuser %v", superuser), func(t *testing.T) {
+			conn, ownerURL, tenants, _ := oldDatabase(t, superuser, "0025")
+			ctx := context.Background()
+			in := func(i int, q string, args ...any) (rows []string, err error) { // a statement in the tenant's rows
+				err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+					if _, err := tx.Exec(ctx, `SELECT set_config('app.tenant_id', $1, true)`, tenants[i]); err != nil {
+						return err
+					}
+					r, _ := tx.Query(ctx, q, args...)
+					rows, err = pgx.CollectRows(r, pgx.RowTo[string])
+					return err
+				})
+				return rows, err
+			}
+			must := func(i int, q string, args ...any) []string {
+				t.Helper()
+				rows, err := in(i, q, args...)
+				if err != nil {
+					t.Fatalf("%s: %v", q, err)
+				}
+				return rows
+			}
+			held := `SELECT r.id || ' ' || c.key FROM runs r, jsonb_each(to_jsonb(r)) c WHERE r.tenant_id = $1 AND r.status = ANY ($2) AND c.key = ANY ($3) AND c.value <> 'null' ORDER BY 1`
+			ended, waits := []string{"COMPLETED", "FAILED", "CANCELED"}, []string{"AWAITING_INPUT"}
+			kept, place := make([][]string, 2), make([][]string, 2)
+			where := `SELECT id || ctid::text FROM runs WHERE tenant_id = $1 AND (status = 'AWAITING_INPUT' OR id = 'clean') ORDER BY 1`
+			for i, tn := range tenants {
+				must(i, `UPDATE runs SET `+sealAll+` WHERE tenant_id = $1`, tn)
+				// one that holds nothing, and one for each of the columns that holds that alone
+				for _, only := range append([]string{"clean"}, sealedColumns...) {
+					must(i, `INSERT INTO runs (tenant_id, id, thread_id, agent_id, release_id, release_digest, owner, status, idempotency_key, request_sha256, input, deadline_at)
+						SELECT tenant_id, $2, thread_id, agent_id, release_id, release_digest, owner, 'FAILED', $2, 'x', input, now() FROM runs WHERE tenant_id = $1 AND status = 'COMPLETED'`, tn, only)
+					if only != "clean" {
+						must(i, `UPDATE runs r SET `+only+` = w.`+only+` FROM runs w WHERE r.tenant_id = $1 AND r.id = $2 AND w.tenant_id = $1 AND w.status = 'AWAITING_INPUT'`, tn, only)
+					}
+				}
+				if n := len(must(i, held, tn, ended, sealedColumns)); n != 4*len(sealedColumns) {
+					t.Fatalf("the ended runs hold %d values: this test proves nothing", n)
+				}
+				kept[i], place[i] = must(i, `SELECT to_jsonb(r)::text FROM runs r WHERE tenant_id = $1 AND status = 'AWAITING_INPUT'`, tn), must(i, where, tn)
+			}
+			applied, err := postgres.Migrate(ctx, ownerURL)
+			if err != nil || len(applied) == 0 || applied[0] != "0025_terminal_purged.sql" {
+				t.Fatalf("applied %v: %v", applied, err)
+			}
+			for i, tn := range tenants {
+				if left := must(i, held, tn, ended, sealedColumns); len(left) != 0 {
+					t.Errorf("tenant %d: ended runs still hold %v", i, left)
+				}
+				if got := must(i, `SELECT to_jsonb(r)::text FROM runs r WHERE tenant_id = $1 AND status = 'AWAITING_INPUT'`, tn); !slices.Equal(got, kept[i]) || len(must(i, held, tn, waits, sealedColumns)) != len(sealedColumns) {
+					t.Errorf("tenant %d: the run that waits was %v and is %v", i, kept[i], got)
+				}
+				if got := must(i, where, tn); !slices.Equal(got, place[i]) {
+					t.Errorf("tenant %d: a run with nothing to clear was written: %v, before %v", i, got, place[i])
+				}
+				for _, only := range sealedColumns {
+					_, err := in(i, `UPDATE runs r SET `+only+` = w.`+only+` FROM runs w WHERE r.tenant_id = $1 AND r.id = 'clean' AND w.tenant_id = $1 AND w.status = 'AWAITING_INPUT'`, tn)
+					var pe *pgconn.PgError
+					if !errors.As(err, &pe) || pe.ConstraintName != "runs_terminal_purged" {
+						t.Errorf("tenant %d: %s is put back on an ended run: %v", i, only, err)
+					}
+				}
+			}
+		})
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -253,6 +254,9 @@ type Error struct {
 	// message for an error it reported inside a stream, or where an undecodable chunk was. It is provider-controlled
 	// text: it goes to the host log only, never to an event, the failure message or the step row.
 	Detail string
+	// ProviderCode, ProviderParam and ProviderType are the short names the provider gave the refusal in the body of an HTTP answer other than 200 (D426): error.code, error.param and
+	// error.type (Gemini: error.status), "" for one it did not give or that is not a short name. For the host log only, like Detail.
+	ProviderCode, ProviderParam, ProviderType string
 	// Fault says whose problem a non-retryable error is (D56): FaultCandidate for what belongs to the one provider or
 	// model that was asked (its key, its model name, its quota, its size limit), FaultPolicy for a content refusal.
 	// Empty is the request's own problem, or one this host cannot attribute: it would fail at every candidate.
@@ -444,9 +448,32 @@ var contextMarkers = []string{"context_length_exceeded", "maximum context length
 	"exceed context limit", "exceeds the maximum number of tokens allowed"}
 
 // ClassifyBody is Classify for a refusal whose body was read (D40): a 400 that says the request does not fit the
-// model's context window gets its own code, because the caller can do something about that one. Only the code
-// leaves this function; the body is neither kept nor shown.
+// model's context window gets its own code, because the caller can do something about that one. Only the code and the
+// short names of the refusal (D426) leave this function; the body is neither kept nor shown.
 func ClassifyBody(status int, body []byte) *Error {
+	e := classifyBody(status, body)
+	var b struct {
+		Error struct{ Code, Param, Type, Status any }
+	}
+	_ = json.Unmarshal(body, &b) // a body of another shape gives no names
+	e.ProviderCode, e.ProviderParam, e.ProviderType = shortName(b.Error.Code), shortName(b.Error.Param), shortName(b.Error.Type)
+	if e.ProviderType == "" {
+		e.ProviderType = shortName(b.Error.Status)
+	}
+	return e
+}
+
+var shortNameRE = regexp.MustCompile(`^[A-Za-z0-9_.\[\]-]{1,80}$`)
+
+// shortName is v when it is a name and "" when it could be a text: what a provider writes in a sentence can quote the member's content (H6).
+func shortName(v any) string {
+	if s, ok := v.(string); ok && shortNameRE.MatchString(s) {
+		return s
+	}
+	return ""
+}
+
+func classifyBody(status int, body []byte) *Error {
 	text := strings.ToLower(string(body))
 	if status == http.StatusBadRequest {
 		for _, marker := range contextMarkers {

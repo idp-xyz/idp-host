@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io/fs"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -137,6 +138,17 @@ func latest() int {
 	return m[len(m)-1].version
 }
 
+// missingMigrations names the embedded migrations the database lacks although a later one ran (D428): Migrate runs what is later than all it has, so it would never run them.
+func missingMigrations(applied []int, known []migration) []string {
+	var missing []string
+	for _, m := range known {
+		if len(applied) > 0 && m.version < slices.Max(applied) && !slices.Contains(applied, m.version) {
+			missing = append(missing, m.name)
+		}
+	}
+	return missing
+}
+
 // Migrate applies pending migrations as the schema owner, one transaction each, serialized by an
 // advisory lock.
 func Migrate(ctx context.Context, ownerURL string) (applied []string, err error) {
@@ -152,12 +164,17 @@ func Migrate(ctx context.Context, ownerURL string) (applied []string, err error)
 	if _, err := conn.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version int PRIMARY KEY, name text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
 		return nil, err
 	}
-	var current int
-	if err := conn.QueryRow(ctx, `SELECT coalesce(max(version), 0) FROM schema_migrations`).Scan(&current); err != nil {
+	rows, _ := conn.Query(ctx, `SELECT version FROM schema_migrations`)
+	have, err := pgx.CollectRows(rows, pgx.RowTo[int])
+	if err != nil {
 		return nil, err
 	}
-	for _, m := range load() {
-		if m.version <= current {
+	known := load()
+	if missing := missingMigrations(have, known); len(missing) > 0 {
+		return nil, fmt.Errorf("migrations missing from the database although later ones ran: %s (nothing was applied; see ADR-0001 D428)", strings.Join(missing, ", "))
+	}
+	for _, m := range known {
+		if slices.Contains(have, m.version) {
 			continue
 		}
 		tx, err := conn.Begin(ctx)

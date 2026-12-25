@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -12,6 +13,8 @@ import (
 type Transform struct {
 	Drop       []string
 	InlineRefs bool
+	// Typed adds the type of the values to every subschema that has a const or an enum and says no type, $ref or anyOf (D425): OpenAI's strict mode refuses one that says none.
+	Typed bool
 	// MaxBytes bounds the view while it is built (inlining can make it grow exponentially): the provider's declared byte limit, else DefaultViewBytes.
 	MaxBytes int
 }
@@ -75,6 +78,9 @@ func View(raw json.RawMessage, t Transform) (json.RawMessage, ViewStats, error) 
 			return nil, ViewStats{}, err
 		}
 		cur.(*Obj).del("$defs")
+	}
+	if t.Typed { // before the drop: a const that is not sent still says its type
+		addTypes(cur)
 	}
 	drop := map[string]bool{}
 	for _, k := range t.Drop {
@@ -207,6 +213,72 @@ func dropKeys(v any, drop, dropped map[string]bool) any {
 		c.set(k, val)
 	}
 	return c
+}
+
+// addTypes is Transform.Typed, on the view's own tree.
+func addTypes(v any) {
+	o, ok := v.(*Obj)
+	if !ok {
+		return
+	}
+	for _, k := range []string{"properties", "$defs"} {
+		if m, ok := o.Vals[k].(*Obj); ok {
+			for _, name := range m.Keys {
+				addTypes(m.Vals[name])
+			}
+		}
+	}
+	addTypes(o.Vals["items"])
+	list, _ := o.Vals["anyOf"].([]any)
+	for _, x := range list {
+		addTypes(x)
+	}
+	for _, k := range []string{"type", "$ref", "anyOf"} {
+		if _, ok := o.Vals[k]; ok {
+			return
+		}
+	}
+	values, _ := o.Vals["enum"].([]any)
+	if c, ok := o.Vals["const"]; ok {
+		values = []any{c}
+	}
+	switch types := typesOf(values); len(types) {
+	case 0:
+	case 1:
+		o.set("type", types[0])
+	default:
+		o.set("type", types)
+	}
+}
+
+// typesOf is the types of literal values in the order they appear, none when one of them is an object or an array: such a type would need its fields said too.
+func typesOf(values []any) []any {
+	number := "integer"
+	for _, v := range values {
+		if n, ok := v.(json.Number); ok && strings.ContainsAny(n.String(), ".eE") {
+			number = "number" // which an integer is as well
+		}
+	}
+	var types []any
+	for _, v := range values {
+		typ := ""
+		switch v.(type) {
+		case string:
+			typ = "string"
+		case bool:
+			typ = "boolean"
+		case nil:
+			typ = "null"
+		case json.Number:
+			typ = number
+		default:
+			return nil
+		}
+		if !slices.Contains(types, any(typ)) {
+			types = append(types, typ)
+		}
+	}
+	return types
 }
 
 func measure(v any, depth int) (maxDepth, props, enums int) {
